@@ -1,0 +1,1601 @@
+"""Specialized standalone CUDA solver & reference replayer for Certicom ECCp-131
+(challenge-2009.pdf, p. 48).
+
+Architecture highlights:
+  - Hardcoded ECCp-131 prime p with 5x28-bit IMAD.WIDE deferred-carry Montgomery
+    arithmetic (R = 2^140) and ZERO mont_reduce calls in the hot loop
+  - No per-step (a, b) scalar state in the GPU walk loop (initial (a_0, b_0) are
+    staged once per walk start for Shamir init; walk scalars are recovered on CPU
+    via deterministic seed replay only on a DP collision)
+  - Negation map ({P, -P} canonicalized to even y_m) for sqrt(2) fewer steps,
+    with stateless 2-cycle escape + canonical-vertex cycle escape (preserving
+    walk coalescence across walk ages)
+  - Double-buffered warp-specialized producer-consumer kernel (15 walker warps + 1
+    inverter warp per CTA, Ping-Pong fused single-pass, 3-warp symmetric
+    barrier.sync pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee)
+    delivering 29.26 B raw / 41.38 B equiv plain steps/s sustained (10-min soak @
+    600 W, CUDA 13.3; 29.53 B in 30 s bench) on NVIDIA RTX 5090
+  - Per-context 256-entry SMEM walk table (10 KiB) + 5 vectorized uint4 SMEM prefix
+    slots/bank with register high-limb packing (97.5 KiB SMEM <= 99 KiB, 0 global
+    prefix traffic at B = 12); DP-only emission
+"""
+from __future__ import annotations
+
+from collections import deque
+import argparse
+import ctypes
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+import functools
+import hashlib
+import itertools
+import json
+import math
+import os
+import queue
+import secrets
+import struct
+import sys
+import tempfile
+import threading
+import time
+import warnings
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent
+NATIVE_DIR = ROOT_DIR / "native"
+
+
+class ShortWeierstrassCurve:
+    """Minimal self-contained prime-field elliptic curve y^2 = x^3 + a*x + b (mod p)."""
+
+    def __init__(self, p: int, a: int, b: int, n: int, gx: int, gy: int):
+        self.p = p
+        self.a = a % p
+        self.b = b % p
+        self.n = n
+        self.g = (gx % p, gy % p)
+
+    def on_curve(self, pt: tuple[int, int] | None) -> bool:
+        if pt is None:
+            return True
+        x, y = pt
+        if not (0 <= x < self.p and 0 <= y < self.p):
+            return False
+        return (y * y - (x * x * x + self.a * x + self.b)) % self.p == 0
+
+    def neg(self, pt: tuple[int, int] | None) -> tuple[int, int] | None:
+        if pt is None:
+            return None
+        x, y = pt
+        return (x, (-y) % self.p)
+
+    def add(self, p1: tuple[int, int] | None,
+            p2: tuple[int, int] | None) -> tuple[int, int] | None:
+        if p1 is None:
+            return p2
+        if p2 is None:
+            return p1
+        x1, y1 = p1
+        x2, y2 = p2
+        p = self.p
+        if x1 == x2:
+            if (y1 + y2) % p == 0:
+                return None
+            lam = ((3 * x1 * x1 + self.a) * pow((2 * y1) % p, -1, p)) % p
+        else:
+            lam = ((y2 - y1) * pow((x2 - x1) % p, -1, p)) % p
+        x3 = (lam * lam - x1 - x2) % p
+        y3 = (lam * (x1 - x3) - y1) % p
+        return (x3, y3)
+
+    def mul_unreduced(self, k: int, pt: tuple[int, int] | None) -> tuple[int, int] | None:
+        """Scalar multiplication without reducing k mod n (allows group-order checks)."""
+        if pt is None or k == 0:
+            return None
+        if k < 0:
+            k = -k
+            pt = self.neg(pt)
+        acc = None
+        addend = pt
+        while k:
+            if k & 1:
+                acc = self.add(acc, addend)
+            k >>= 1
+            if k:
+                addend = self.add(addend, addend)
+        return acc
+
+    def mul(self, k: int, pt: tuple[int, int] | None) -> tuple[int, int] | None:
+        return self.mul_unreduced(k % self.n, pt)
+
+
+# Exact Certicom ECCp-131 parameters (challenge-2009.pdf, p. 48)
+ECCP131_P = 0x048E1D43F293469E33194C43186B3ABC0B
+ECCP131_A = 0x041CB121CE2B31F608A76FC8F23D73CB66
+ECCP131_B = 0x02F74F717E8DEC90991E5EA9B2FF03DA58
+ECCP131_N = 0x048E1D43F293469E317F7ED728F6B8E6F1
+ECCP131_P_POINT = (
+    0x03DF84A96B5688EF574FA91A32E197198A,
+    0x014721161917A44FB7B4626F36F0942E71,
+)
+ECCP131_Q_POINT = (
+    0x03AA6F004FC62E2DA1ED0BFB62C3FFB568,
+    0x009C21C284BA8A445BB2701BF55E3A67ED,
+)
+
+ECCP131_CURVE = ShortWeierstrassCurve(
+    p=ECCP131_P, a=ECCP131_A, b=ECCP131_B, n=ECCP131_N,
+    gx=ECCP131_P_POINT[0], gy=ECCP131_P_POINT[1],
+)
+
+ECCP131_R_BITS = 140
+ECCP131_R_INV = pow(1 << ECCP131_R_BITS, -1, ECCP131_P)
+TABLE_LEN = 256
+TABLE_MASK = 255
+SNAP_MASK = 4095
+SNAP_WINDOW = 16
+WALK_CONFIG_MAGIC = (TABLE_LEN << 32) | (SNAP_MASK << 8) | SNAP_WINDOW
+
+EVENT_DP = 2
+EVENT_ABANDONED = 3
+UINT32_MAX = 0xFFFFFFFF
+INT32_MAX = 0x7FFFFFFF
+UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+
+
+class U160(ctypes.Structure):
+    _fields_ = [("v", ctypes.c_uint32 * 5)]
+
+    @classmethod
+    def from_int(cls, val: int) -> "U160":
+        return cls((
+            val & 0xFFFFFFFF,
+            (val >> 32) & 0xFFFFFFFF,
+            (val >> 64) & 0xFFFFFFFF,
+            (val >> 96) & 0xFFFFFFFF,
+            (val >> 128) & 0xFFFFFFFF,
+        ))
+
+    @classmethod
+    def from_int_28(cls, val: int) -> "U160":
+        m = 0x0FFFFFFF
+        return cls((
+            val & m,
+            (val >> 28) & m,
+            (val >> 56) & m,
+            (val >> 84) & m,
+            (val >> 112) & m,
+        ))
+
+    def to_int_28(self) -> int:
+        out = 0
+        for i in range(4, -1, -1):
+            out = (out << 28) | int(self.v[i])
+        return out
+
+    def to_int(self) -> int:
+        out = 0
+        for i in range(4, -1, -1):
+            out = (out << 32) | int(self.v[i])
+        return out
+
+
+class TableEntry131(ctypes.Structure):
+    _fields_ = [("rx_m", U160), ("ry_m", U160)]
+
+
+class SlotInitReq131(ctypes.Structure):
+    _fields_ = [
+        ("idx", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("t", ctypes.c_uint64),
+        ("a_lo", ctypes.c_uint64),
+        ("a_hi", ctypes.c_uint64),
+        ("b_lo", ctypes.c_uint64),
+        ("b_hi", ctypes.c_uint64),
+    ]
+
+
+class EccP131Params(ctypes.Structure):
+    _fields_ = [
+        ("w", ctypes.c_uint32),
+        ("_pad0", ctypes.c_uint32),
+        ("dp_mask", ctypes.c_uint64),
+        ("max_len", ctypes.c_uint64),
+        ("num_threads", ctypes.c_uint32),
+        ("batch_per_thread", ctypes.c_uint32),
+        ("num_steps", ctypes.c_uint32),
+        ("max_events", ctypes.c_uint32),
+    ]
+
+
+class EccP131Event(ctypes.Structure):
+    _fields_ = [
+        ("walk_idx", ctypes.c_uint32),
+        ("kind", ctypes.c_uint32),
+        ("t", ctypes.c_uint64),
+        ("steps", ctypes.c_uint64),
+        ("cycle_len", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("x", U160),
+        ("y", U160),
+    ]
+
+
+def _to_mont(x: int) -> int:
+    return (x << ECCP131_R_BITS) % ECCP131_P
+
+
+def _snap_tag(xm: int, branch_j: int) -> int:
+    """Pack low 56 bits of Montgomery x_m with 8-bit branch_j for cycle snapshots."""
+    return ((xm << 8) | (branch_j & TABLE_MASK)) & UINT64_MAX
+
+
+def canonicalize_point(pt: tuple[int, int]) -> tuple[tuple[int, int], bool]:
+    """Negation map canonicalization on even Montgomery y_m (zero mont_reduce on GPU)."""
+    x, y = pt
+    ym = _to_mont(y)
+    if ym & 1:
+        return (x, ECCP131_P - y), True
+    return (x, y), False
+
+
+def _validate_q_point(q_point: tuple[int, int]) -> None:
+    if (not isinstance(q_point, tuple) or len(q_point) != 2 or
+            type(q_point[0]) is not int or type(q_point[1]) is not int or
+            not ECCP131_CURVE.on_curve(q_point)):
+        raise ValueError("q_point must be a valid affine (x, y) point on ECCp-131")
+
+
+def build_eccp131_table(q_point: tuple[int, int] = ECCP131_Q_POINT, tag: bytes = b"eccp131-v1"):
+    """Build deterministic 256-entry walk table [(rx, ry, cj, dj), ...]."""
+    _validate_q_point(q_point)
+    c = ECCP131_CURVE
+    out = []
+    for j in range(TABLE_LEN):
+        suffix = b""
+        ctr = 0
+        while True:
+            h = hashlib.sha256(tag + b"-table-" + j.to_bytes(4, "big") + suffix).digest()
+            cj = (int.from_bytes(h[:16], "big") % (ECCP131_N - 1)) + 1
+            dj = (int.from_bytes(h[16:], "big") % (ECCP131_N - 1)) + 1
+            pt = c.add(c.mul(cj, ECCP131_P_POINT), c.mul(dj, q_point))
+            if pt is not None:
+                out.append((pt[0], pt[1], cj, dj))
+                break
+            ctr += 1
+            suffix = b"-retry-" + ctr.to_bytes(4, "big")
+    return out
+
+
+def derive_start(seed_t: int, q_point: tuple[int, int] = ECCP131_Q_POINT,
+                 tag: bytes = b"eccp131-v1") -> tuple[int, int, tuple[int, int]]:
+    """Derive canonicalized starting state (a, b, (x, even_y)) from 64-bit seed_t."""
+    if type(seed_t) is not int or not (0 <= seed_t <= UINT64_MAX):
+        raise ValueError(f"seed_t must be an int in [0, {UINT64_MAX}]")
+    _validate_q_point(q_point)
+    c = ECCP131_CURVE
+    suffix = b""
+    ctr = 0
+    while True:
+        h = hashlib.sha256(tag + b"-start-" + seed_t.to_bytes(8, "big") + suffix).digest()
+        a = (int.from_bytes(h[:16], "big") % (ECCP131_N - 1)) + 1
+        b = (int.from_bytes(h[16:], "big") % (ECCP131_N - 1)) + 1
+        pt = c.add(c.mul(a, ECCP131_P_POINT), c.mul(b, q_point))
+        if pt is not None:
+            break
+        ctr += 1
+        suffix = b"-retry-" + ctr.to_bytes(4, "big")
+    pt, neg = canonicalize_point(pt)
+    if neg:
+        a = (-a) % ECCP131_N
+        b = (-b) % ECCP131_N
+    return a, b, pt
+
+
+def _step_one_point(pt: tuple[int, int], a: int, b: int, j: int, table, w: int):
+    """Advance one canonical negation-map step with stateless 2-cycle escape.
+    Returns (pt_out, a_out, b_out, j_new, was_2c) or None on degeneracy.
+    """
+    c = ECCP131_CURVE
+    rx, ry, cj, dj = table[j]
+    if rx == pt[0]:
+        return None
+    nxt = c.add(pt, (rx, ry))
+    if nxt is None:
+        return None
+    a_nxt = (a + cj) % ECCP131_N
+    b_nxt = (b + dj) % ECCP131_N
+    ptn, neg = canonicalize_point(nxt)
+    if neg:
+        a_nxt = (-a_nxt) % ECCP131_N
+        b_nxt = (-b_nxt) % ECCP131_N
+
+    xm_cur = _to_mont(pt[0])
+    xm_nxt = _to_mont(ptn[0])
+    j_new = (xm_nxt >> w) & TABLE_MASK
+    if neg and j_new == j:
+        if xm_nxt < xm_cur:
+            return ptn, a_nxt, b_nxt, (j + 1) & TABLE_MASK, True
+        return pt, a, b, (j + 1) & TABLE_MASK, True
+    return ptn, a_nxt, b_nxt, j_new, False
+
+
+def canonical_cycle_escape(pt: tuple[int, int], a: int, b: int, j: int,
+                           cycle_len: int, table, w: int):
+    """Walk cycle_len steps around a detected short cycle to find its unique
+    canonical minimum-x_m vertex, then escape via a deterministic, age-independent
+    point doubling (best_pt -> canon(2 * best_pt)).
+    """
+    best_pt, best_a, best_b = pt, a, b
+    best_xm = _to_mont(pt[0])
+    cur_pt, cur_a, cur_b, cur_j = pt, a, b, j
+    for _ in range(cycle_len):
+        res = _step_one_point(cur_pt, cur_a, cur_b, cur_j, table, w)
+        if res is None:
+            return None
+        cur_pt, cur_a, cur_b, cur_j, _ = res
+        cxm = _to_mont(cur_pt[0])
+        if cxm < best_xm:
+            best_pt, best_a, best_b, best_xm = cur_pt, cur_a, cur_b, cxm
+    dbl = ECCP131_CURVE.add(best_pt, best_pt)
+    if dbl is None:
+        return None
+    esc_a = (2 * best_a) % ECCP131_N
+    esc_b = (2 * best_b) % ECCP131_N
+    esc_pt, neg = canonicalize_point(dbl)
+    if neg:
+        esc_a = (-esc_a) % ECCP131_N
+        esc_b = (-esc_b) % ECCP131_N
+    esc_xm = _to_mont(esc_pt[0])
+    esc_j = (esc_xm >> w) & TABLE_MASK
+    esc_snap = _snap_tag(esc_xm, esc_j)
+    return esc_pt, esc_a, esc_b, esc_j, esc_snap
+
+
+@functools.lru_cache(maxsize=8)
+def _validate_table_tuple(table_key: tuple) -> tuple:
+    for i, row in enumerate(table_key):
+        if len(row) != 4:
+            raise ValueError(f"table[{i}] must have 4 elements (rx, ry, cj, dj)")
+        rx, ry, cj, dj = row
+        if type(rx) is not int or type(ry) is not int or not (0 <= rx < ECCP131_P and 0 <= ry < ECCP131_P):
+            raise ValueError(f"table[{i}] coordinates out of field range")
+        if type(cj) is not int or type(dj) is not int or not (0 <= cj < ECCP131_N and 0 <= dj < ECCP131_N):
+            raise ValueError(f"table[{i}] scalars out of group-order range")
+    return table_key
+
+
+def _normalize_replay_table(table) -> tuple:
+    if len(table) != TABLE_LEN:
+        raise ValueError(f"table must have exactly {TABLE_LEN} entries, got {len(table)}")
+    table_key = tuple(tuple(row) for row in table)
+    return _validate_table_tuple(table_key)
+
+
+def _validate_start_override(start_override: tuple[int, int, tuple[int, int]]) -> tuple[int, int, tuple[int, int]]:
+    if not isinstance(start_override, (tuple, list)) or len(start_override) != 3:
+        raise ValueError("start_override must be a 3-tuple (a, b, (x, y))")
+    a, b, pt = start_override
+    if type(a) is not int or not (0 <= a < ECCP131_N):
+        raise ValueError("start_override scalar a out of group-order range")
+    if type(b) is not int or not (0 <= b < ECCP131_N):
+        raise ValueError("start_override scalar b out of group-order range")
+    if (not isinstance(pt, (tuple, list)) or len(pt) != 2 or
+            type(pt[0]) is not int or type(pt[1]) is not int or
+            not (0 <= pt[0] < ECCP131_P and 0 <= pt[1] < ECCP131_P)):
+        raise ValueError("start_override point coordinates out of field range")
+    return a, b, (pt[0], pt[1])
+
+
+def _validate_replay_args(target_steps: int, w: int, table) -> tuple:
+    if type(target_steps) is not int or not (0 <= target_steps <= UINT64_MAX):
+        raise ValueError(f"target_steps must be an int in [0, {UINT64_MAX}]")
+    if type(w) is not int or not (1 <= w <= 63):
+        raise ValueError("w must be an int in [1, 63]")
+    return _normalize_replay_table(table)
+
+
+def replay_walk(seed_t: int, target_steps: int, table, w: int,
+                q_point: tuple[int, int] = ECCP131_Q_POINT,
+                tag: bytes = b"eccp131-v1",
+                start_override: tuple[int, int, tuple[int, int]] | None = None):
+    """Exact Python reference step function matching eccp131_cuda.cu bit-for-bit.
+
+    Returns (x, y, a, b, branch_j, snap_x) after target_steps steps (or None on degeneracy).
+    """
+    table_key = _validate_replay_args(target_steps, w, table)
+    if start_override is not None:
+        a, b, pt = _validate_start_override(start_override)
+    else:
+        a, b, pt = derive_start(seed_t, q_point=q_point, tag=tag)
+    xm = _to_mont(pt[0])
+    j = (xm >> w) & TABLE_MASK
+    snap_x = _snap_tag(xm, j)
+    dp_mask = (1 << w) - 1
+
+    for step in range(1, target_steps + 1):
+        res = _step_one_point(pt, a, b, j, table_key, w)
+        if res is None:
+            return None
+        pt, a, b, j, _ = res
+
+        m = step & SNAP_MASK
+        xm_cur = _to_mont(pt[0])
+        x64 = xm_cur & UINT64_MAX
+        stag = _snap_tag(xm_cur, j)
+        if m == 0:
+            snap_x = stag
+        elif m <= SNAP_WINDOW and stag == snap_x:
+            # Match GPU terminal priority: if the target step is already a DP,
+            # terminate on the pre-escape DP rather than escaping the cycle.
+            if not (step == target_steps and (x64 & dp_mask) == 0):
+                esc = canonical_cycle_escape(pt, a, b, j, m, table_key, w)
+                if esc is None:
+                    return None
+                pt, a, b, j, snap_x = esc
+
+    return pt[0], pt[1], a, b, j, snap_x
+
+
+class CpuReplayTableEntry(ctypes.Structure):
+    _fields_ = [
+        ("rx_m", ctypes.c_uint32 * 5),
+        ("ry_m", ctypes.c_uint32 * 5),
+        ("cj", ctypes.c_uint64 * 3),
+        ("dj", ctypes.c_uint64 * 3),
+    ]
+
+
+_LIB_LOAD_LOCK = threading.Lock()
+_CPU_REPLAY_LIB = None
+_CPU_REPLAY_TRIED = False
+
+
+def load_eccp131_cpu_replay_lib():
+    """Load the optional fast C11 CPU replayer (libeccp131_cpu_replay.{dylib,so})."""
+    global _CPU_REPLAY_LIB, _CPU_REPLAY_TRIED
+    if _CPU_REPLAY_TRIED:
+        return _CPU_REPLAY_LIB
+    with _LIB_LOAD_LOCK:
+        if _CPU_REPLAY_TRIED:
+            return _CPU_REPLAY_LIB
+        ext = "dylib" if sys.platform == "darwin" else "so"
+        path = NATIVE_DIR / f"libeccp131_cpu_replay.{ext}"
+        if not path.exists():
+            _CPU_REPLAY_TRIED = True
+            return None
+        try:
+            lib = ctypes.CDLL(str(path))
+            lib.eccp131_cpu_replay_abi_version.argtypes = []
+            lib.eccp131_cpu_replay_abi_version.restype = ctypes.c_uint32
+            lib.eccp131_cpu_replay_walk_config.argtypes = []
+            lib.eccp131_cpu_replay_walk_config.restype = ctypes.c_uint64
+            abi = lib.eccp131_cpu_replay_abi_version()
+            wcfg = lib.eccp131_cpu_replay_walk_config()
+            if abi != 4 or wcfg != WALK_CONFIG_MAGIC:
+                warnings.warn(
+                    f"{path.name} ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}; "
+                    f"expected abi=4, walk_config={WALK_CONFIG_MAGIC:#x}); "
+                    "falling back to pure-Python replay (rebuild with `make`)",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                _CPU_REPLAY_TRIED = True
+                return None
+            lib.eccp131_cpu_replay_walk.argtypes = [
+                ctypes.POINTER(CpuReplayTableEntry),
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            lib.eccp131_cpu_replay_walk.restype = ctypes.c_int
+            _CPU_REPLAY_LIB = lib
+            _CPU_REPLAY_TRIED = True
+        except (OSError, AttributeError) as exc:
+            warnings.warn(
+                f"failed to load {path.name} ({exc}); falling back to pure-Python replay",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _CPU_REPLAY_LIB = None
+            _CPU_REPLAY_TRIED = True
+        return _CPU_REPLAY_LIB
+
+
+def _int_to_u192_c(v: int):
+    return (ctypes.c_uint64 * 3)(
+        v & 0xFFFFFFFFFFFFFFFF,
+        (v >> 64) & 0xFFFFFFFFFFFFFFFF,
+        (v >> 128) & 0xFFFFFFFFFFFFFFFF,
+    )
+
+
+def _u192_c_to_int(arr) -> int:
+    return int(arr[0]) | (int(arr[1]) << 64) | (int(arr[2]) << 128)
+
+
+@functools.lru_cache(maxsize=8)
+def _marshal_cpu_replay_table(table_key: tuple):
+    _validate_table_tuple(table_key)
+    t_arr = (CpuReplayTableEntry * TABLE_LEN)()
+    for i, (rx, ry, cj, dj) in enumerate(table_key):
+        rxm = U160.from_int_28(_to_mont(rx))
+        rym = U160.from_int_28(_to_mont(ry))
+        for k in range(5):
+            t_arr[i].rx_m[k] = rxm.v[k]
+            t_arr[i].ry_m[k] = rym.v[k]
+        t_arr[i].cj = _int_to_u192_c(cj)
+        t_arr[i].dj = _int_to_u192_c(dj)
+    return t_arr
+
+
+def replay_walk_fast(seed_t: int, target_steps: int, table, w: int,
+                     q_point: tuple[int, int] = ECCP131_Q_POINT,
+                     tag: bytes = b"eccp131-v1",
+                     start_override: tuple[int, int, tuple[int, int]] | None = None):
+    """Fast C11 CPU walk replayer (~100x faster than Python), bit-identical to
+    replay_walk() and eccp131_cuda.cu. Falls back to Python if native lib is absent."""
+    table_key = _validate_replay_args(target_steps, w, table)
+    if start_override is not None:
+        a, b, pt = _validate_start_override(start_override)
+    else:
+        a, b, pt = derive_start(seed_t, q_point=q_point, tag=tag)
+    lib = load_eccp131_cpu_replay_lib()
+    if lib is None:
+        return replay_walk(seed_t, target_steps, table_key, w,
+                           q_point=q_point, tag=tag, start_override=(a, b, pt))
+
+    t_arr = _marshal_cpu_replay_table(table_key)
+
+    ix = U160.from_int_28(_to_mont(pt[0]))
+    iy = U160.from_int_28(_to_mont(pt[1]))
+    ia = _int_to_u192_c(a % ECCP131_N)
+    ib = _int_to_u192_c(b % ECCP131_N)
+    ox = (ctypes.c_uint32 * 5)()
+    oy = (ctypes.c_uint32 * 5)()
+    oa = (ctypes.c_uint64 * 3)()
+    ob = (ctypes.c_uint64 * 3)()
+    oj = ctypes.c_uint32(0)
+    osnap = ctypes.c_uint64(0)
+
+    rc = lib.eccp131_cpu_replay_walk(
+        t_arr, w, target_steps,
+        ix.v, iy.v, ia, ib,
+        ox, oy, oa, ob,
+        ctypes.byref(oj), ctypes.byref(osnap),
+    )
+    if rc != 0:
+        return None
+    x_norm = sum(int(ox[k]) << (32 * k) for k in range(5))
+    y_norm = sum(int(oy[k]) << (32 * k) for k in range(5))
+    return x_norm, y_norm, _u192_c_to_int(oa), _u192_c_to_int(ob), int(oj.value), int(osnap.value)
+
+
+def solve_collision(dp1: dict, dp2: dict, table, w: int,
+                    q_point: tuple[int, int] = ECCP131_Q_POINT,
+                    tag: bytes = b"eccp131-v1",
+                    start_overrides: dict | None = None) -> int | None:
+    """Replay two colliding DP walks from their seeds and recover l with l*P == Q."""
+    ov1 = start_overrides.get(dp1["t"]) if start_overrides else None
+    ov2 = start_overrides.get(dp2["t"]) if start_overrides else None
+    r1 = replay_walk_fast(dp1["t"], dp1["steps"], table, w, q_point=q_point, tag=tag, start_override=ov1)
+    r2 = replay_walk_fast(dp2["t"], dp2["steps"], table, w, q_point=q_point, tag=tag, start_override=ov2)
+    if r1 is None or r2 is None:
+        return None
+    x1, y1, a1, b1, _, _ = r1
+    x2, y2, a2, b2, _, _ = r2
+    if (x1, y1) != (dp1["x"], dp1["y"]) or (x2, y2) != (dp2["x"], dp2["y"]):
+        raise RuntimeError("Replay mismatch against GPU distinguished point")
+    if (x1, y1) != (x2, y2):
+        return None
+    db = (b2 - b1) % ECCP131_N
+    if db == 0:
+        return None
+    secret = ((a1 - a2) * pow(db, -1, ECCP131_N)) % ECCP131_N
+    if ECCP131_CURVE.mul(secret, ECCP131_P_POINT) == q_point:
+        return secret
+    return None
+
+
+def _write_all_unbuffered(fh, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = fh.write(view[written:])
+        if n is None or n <= 0:
+            raise OSError("short write to checkpoint file")
+        written += n
+
+
+class AsyncDpSink:
+    """Background CPU worker thread for non-blocking DP persistence, callbacks,
+    and collision replay so the GPU dispatch loop never stalls on host I/O."""
+
+    def __init__(self, table, w: int, q_point: tuple[int, int] = ECCP131_Q_POINT,
+                 tag: bytes = b"eccp131-v1", checkpoint_path: str | Path | None = None,
+                 on_dp=None, start_overrides: dict | None = None,
+                 track_collisions: bool = True, max_queue_batches: int = 64):
+        if type(w) is not int or not (1 <= w <= 63):
+            raise ValueError("w must be an int in [1, 63]")
+        if type(max_queue_batches) is not int or max_queue_batches < 0:
+            raise ValueError("max_queue_batches must be an int >= 0")
+        if on_dp is not None and not callable(on_dp):
+            raise TypeError("on_dp must be callable")
+        _validate_q_point(q_point)
+        self.table = _normalize_replay_table(table)
+        self.w = w
+        self.q_point = q_point
+        self.tag = tag
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
+        self.on_dp = on_dp
+        self.start_overrides = start_overrides
+        self.track_collisions = bool(track_collisions)
+        self.dp_table: dict[int, dict] = {}
+        self.solution: int | None = None
+        self.error: BaseException | None = None
+        self.processed = 0
+        self.unprocessed_dps: list[dict] = []
+        self._q: queue.Queue = queue.Queue(maxsize=max_queue_batches)
+        self._submit_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._closed = False
+        self._failed = False
+        # Open checkpoint synchronously, exclusively locked, and unbuffered so
+        # path/permission/contention errors fail fast, torn crash tails are repaired,
+        # and failed writes leave no userspace buffer to flush on close().
+        self._fh = None
+        if self.checkpoint_path is not None:
+            self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self.checkpoint_path, "a+b", buffering=0)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._recover_and_load_checkpoint(fh)
+            except BaseException:
+                fh.close()
+                raise
+            self._fh = fh
+        self._thread = threading.Thread(target=self._run, name="eccp131-dp-sink", daemon=True)
+        try:
+            self._thread.start()
+        except BaseException:
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+            raise
+
+    def _validate_checkpoint_dp(self, rec: object) -> dict:
+        if not isinstance(rec, dict) or not {"t", "steps", "x", "y"}.issubset(rec):
+            raise ValueError("missing DP fields")
+        t = rec["t"]
+        steps = rec["steps"]
+        x = rec["x"]
+        y = rec["y"]
+        if (type(t) is not int or type(steps) is not int or
+                type(x) is not int or type(y) is not int):
+            raise ValueError("DP fields must be exact ints")
+        if not (0 <= t <= UINT64_MAX and 0 <= steps <= UINT64_MAX):
+            raise ValueError("DP t/steps out of uint64 range")
+        if not (0 <= x < ECCP131_P and 0 <= y < ECCP131_P):
+            raise ValueError("DP x/y out of field range")
+        if not ECCP131_CURVE.on_curve((x, y)) or (_to_mont(y) & 1) != 0:
+            raise ValueError("DP point is not a canonical even-y_m ECCp-131 curve point")
+        if (_to_mont(x) & ((1 << self.w) - 1)) != 0:
+            raise ValueError(f"DP record does not satisfy w={self.w} distinguished-point mask")
+        return rec
+
+    def _recover_and_load_checkpoint(self, fh) -> None:
+        """Stream-validate persisted JSONL records in bounded 64 KiB chunks, truncate
+        any torn trailing crash record, normalize a complete newline-less final DP,
+        and when track_collisions=True, reload valid DPs into dp_table."""
+        fh.seek(0)
+        buf = bytearray()
+        valid_end = 0
+        line_no = 0
+        max_record_bytes = 1 << 20
+        collisions: list[tuple[dict, dict]] = []
+
+        def _record_valid_dp(rec: dict) -> None:
+            if not self.track_collisions:
+                return
+            prev = self.dp_table.get(rec["x"])
+            if prev is not None and prev["t"] != rec["t"]:
+                collisions.append((prev, rec))
+            else:
+                self.dp_table[rec["x"]] = rec
+
+        while True:
+            chunk = fh.read(65536)
+            if chunk:
+                buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw_line = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
+                line_no += 1
+                if not raw_line.strip():
+                    valid_end += len(raw_line)
+                    continue
+                try:
+                    rec_obj = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f"Corrupt JSONL record at line {line_no} of {self.checkpoint_path}"
+                    ) from exc
+                try:
+                    rec = self._validate_checkpoint_dp(rec_obj)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid DP record at line {line_no} of {self.checkpoint_path}: {exc}"
+                    ) from exc
+                valid_end += len(raw_line)
+                _record_valid_dp(rec)
+
+            if len(buf) > max_record_bytes:
+                raise ValueError(
+                    f"Oversized JSONL record (>1 MiB) at line {line_no + 1} of {self.checkpoint_path}"
+                )
+            if not chunk:
+                if buf:
+                    raw_line = bytes(buf)
+                    buf.clear()
+                    line_no += 1
+                    if not raw_line.strip():
+                        fh.truncate(valid_end)
+                    else:
+                        try:
+                            rec_obj = json.loads(raw_line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            fh.truncate(valid_end)
+                        else:
+                            try:
+                                rec = self._validate_checkpoint_dp(rec_obj)
+                            except ValueError as exc:
+                                raise ValueError(
+                                    f"Invalid DP record at line {line_no} of {self.checkpoint_path}: {exc}"
+                                ) from exc
+                            fh.seek(valid_end + len(raw_line))
+                            _write_all_unbuffered(fh, b"\n")
+                            fh.flush()
+                            valid_end += len(raw_line) + 1
+                            _record_valid_dp(rec)
+                break
+
+        fh.seek(0, os.SEEK_END)
+        for prev, dp in collisions:
+            sol = solve_collision(
+                prev, dp, self.table, self.w,
+                q_point=self.q_point, tag=self.tag,
+                start_overrides=self.start_overrides,
+            )
+            if sol is not None:
+                self.solution = sol
+
+    def submit(self, dps: list[dict]) -> None:
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("Cannot call submit() from AsyncDpSink worker thread")
+        with self._submit_lock:
+            with self._lifecycle_lock:
+                if self._closed:
+                    raise RuntimeError("AsyncDpSink is closed")
+                if self._failed:
+                    raise self.error if self.error is not None else RuntimeError("AsyncDpSink failed")
+            if not dps:
+                return
+            item = [dict(dp) for dp in dps]
+            while True:
+                try:
+                    self._q.put(item, timeout=0.05)
+                    return
+                except queue.Full:
+                    with self._lifecycle_lock:
+                        if self._closed:
+                            raise RuntimeError("AsyncDpSink is closed")
+                        if self._failed:
+                            raise self.error if self.error is not None else RuntimeError("AsyncDpSink failed")
+
+    def _run(self) -> None:
+        fh = self._fh
+        try:
+            while True:
+                batch = self._q.get()
+                if batch is None:
+                    self._q.task_done()
+                    break
+                if self._failed:
+                    self.unprocessed_dps.extend(batch)
+                    self._q.task_done()
+                    continue
+                batch_exc: BaseException | None = None
+                try:
+                    pending_lines: list[tuple[int, str]] = []
+                    fail_idx: int | None = None
+                    for idx, dp in enumerate(batch):
+                        try:
+                            line = (json.dumps(dp) + "\n") if fh is not None else None
+                            if self.on_dp is not None:
+                                self.on_dp(dict(dp))
+                            if self.track_collisions:
+                                prev = self.dp_table.get(dp["x"])
+                                if prev is not None and prev["t"] != dp["t"]:
+                                    sol = solve_collision(
+                                        prev, dp, self.table, self.w,
+                                        q_point=self.q_point, tag=self.tag,
+                                        start_overrides=self.start_overrides,
+                                    )
+                                    if sol is not None:
+                                        self.solution = sol
+                                else:
+                                    self.dp_table[dp["x"]] = dp
+                            if line is not None:
+                                pending_lines.append((idx, line))
+                            self.processed += 1
+                        except BaseException as exc:
+                            fail_idx = idx
+                            batch_exc = exc
+                            break
+                    if fh is not None and pending_lines:
+                        start_pos: int | None = None
+                        try:
+                            fh.seek(0, os.SEEK_END)
+                            start_pos = fh.tell()
+                        except OSError:
+                            start_pos = None
+                        try:
+                            payload = "".join(line for _, line in pending_lines).encode("utf-8")
+                            _write_all_unbuffered(fh, payload)
+                            fh.flush()
+                        except BaseException as exc:
+                            # Roll back any partial write so JSONL stays well-formed on retry.
+                            if start_pos is not None:
+                                try:
+                                    fh.truncate(start_pos)
+                                    fh.seek(start_pos)
+                                except OSError:
+                                    pass
+                            self.processed -= len(pending_lines)
+                            self.unprocessed_dps.extend(batch[i] for i, _ in pending_lines)
+                            if batch_exc is None:
+                                batch_exc = exc
+                    if fail_idx is not None:
+                        self.unprocessed_dps.extend(batch[fail_idx:])
+                except BaseException as exc:
+                    if batch_exc is None:
+                        batch_exc = exc
+                finally:
+                    # Publish failure only after checkpoint flush & unprocessed_dps are finalized.
+                    if batch_exc is not None:
+                        with self._lifecycle_lock:
+                            if self.error is None:
+                                self.error = batch_exc
+                            self._failed = True
+                    self._q.task_done()
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except BaseException as exc:
+                    with self._lifecycle_lock:
+                        if self.error is None:
+                            self.error = exc
+                        self._failed = True
+                self._fh = None
+
+    def flush(self) -> None:
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("Cannot call flush() from AsyncDpSink worker thread")
+        self._q.join()
+        if self.error is not None:
+            raise self.error
+
+    def close(self) -> None:
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("Cannot call close() from AsyncDpSink worker thread")
+        with self._submit_lock:
+            need_put = False
+            with self._lifecycle_lock:
+                if not self._closed:
+                    self._closed = True
+                    need_put = True
+            if need_put:
+                self._q.put(None)
+        self._thread.join()
+        if self.error is not None:
+            raise self.error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self.close()
+        except BaseException:
+            if exc_type is None:
+                raise
+        return False
+
+
+_ECCP131_LIB = None
+
+
+def load_eccp131_cuda_lib():
+    global _ECCP131_LIB
+    if _ECCP131_LIB is not None:
+        return _ECCP131_LIB
+    with _LIB_LOAD_LOCK:
+        if _ECCP131_LIB is None:
+            lib = ctypes.CDLL(str(NATIVE_DIR / "libeccp131_cuda.so"))
+            try:
+                lib.eccp131_cuda_abi_version.argtypes = []
+                lib.eccp131_cuda_abi_version.restype = ctypes.c_uint32
+                lib.eccp131_cuda_walk_config.argtypes = []
+                lib.eccp131_cuda_walk_config.restype = ctypes.c_uint64
+                lib.eccp131_cuda_params_size.argtypes = []
+                lib.eccp131_cuda_params_size.restype = ctypes.c_uint32
+            except AttributeError as exc:
+                raise RuntimeError("libeccp131_cuda.so missing ABI symbols; run `make cuda`") from exc
+            abi = lib.eccp131_cuda_abi_version()
+            wcfg = lib.eccp131_cuda_walk_config()
+            psz = lib.eccp131_cuda_params_size()
+            if abi != 8 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
+                raise RuntimeError(
+                    f"libeccp131_cuda.so ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
+                    f"params_size={psz}; expected abi=8, walk_config={WALK_CONFIG_MAGIC:#x}, "
+                    f"params_size={ctypes.sizeof(EccP131Params)})"
+                )
+            lib.eccp131_cuda_has_device.argtypes = []
+            lib.eccp131_cuda_has_device.restype = ctypes.c_int
+            lib.eccp131_cuda_recommended_threads.argtypes = []
+            lib.eccp131_cuda_recommended_threads.restype = ctypes.c_uint32
+            lib.eccp131_cuda_is_warpspec.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_is_warpspec.restype = ctypes.c_int
+            lib.eccp131_cuda_cycle_escapes.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_cycle_escapes.restype = ctypes.c_uint64
+            lib.eccp131_cuda_create.argtypes = [
+                ctypes.POINTER(EccP131Params),
+                ctypes.POINTER(TableEntry131),
+            ]
+            lib.eccp131_cuda_create.restype = ctypes.c_void_p
+            lib.eccp131_cuda_set_slot.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint8, ctypes.c_uint8,
+            ]
+            lib.eccp131_cuda_set_slot.restype = ctypes.c_int
+            lib.eccp131_cuda_get_slot.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8),
+            ]
+            lib.eccp131_cuda_get_slot.restype = ctypes.c_int
+            lib.eccp131_cuda_init_slots_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.eccp131_cuda_init_slots_batch.restype = ctypes.c_int
+            lib.eccp131_cuda_events_ptr.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_events_ptr.restype = ctypes.c_void_p
+            lib.eccp131_cuda_device_name.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_device_name.restype = ctypes.c_char_p
+            lib.eccp131_cuda_run.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.eccp131_cuda_run.restype = ctypes.c_uint64
+            lib.eccp131_cuda_destroy.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_destroy.restype = None
+            _ECCP131_LIB = lib
+        return _ECCP131_LIB
+
+
+def eccp131_cuda_has_device() -> bool:
+    if sys.platform == "darwin":
+        return False
+    if not (NATIVE_DIR / "libeccp131_cuda.so").exists():
+        return False
+    try:
+        lib = load_eccp131_cuda_lib()
+    except OSError:
+        return False
+    return bool(lib.eccp131_cuda_has_device())
+
+
+class EccP131CudaSolver:
+    """High-throughput standalone CUDA solver for Certicom ECCp-131."""
+
+    def __init__(self, w: int = 32, num_threads: int | None = None, batch_per_thread: int = 12,
+                 max_len: int | None = None, max_events: int | None = None,
+                 q_point: tuple[int, int] = ECCP131_Q_POINT, tag: bytes = b"eccp131-v1",
+                 rng_t=None, init_walks: bool = True, dp_sink: AsyncDpSink | None = None):
+        self.lib = load_eccp131_cuda_lib()
+        if num_threads is None:
+            num_threads = int(self.lib.eccp131_cuda_recommended_threads())
+        if type(w) is not int or not (1 <= w <= 63):
+            raise ValueError("w must be an int in [1, 63]")
+        if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
+            raise ValueError(f"num_threads must be an int in [1, {UINT32_MAX}]")
+        if type(batch_per_thread) is not int or not (1 <= batch_per_thread <= INT32_MAX):
+            raise ValueError(f"batch_per_thread must be an int in [1, {INT32_MAX}]")
+        total_walks = num_threads * batch_per_thread
+        if total_walks > INT32_MAX:
+            raise ValueError("total_walks exceeds 32-bit device buffer addressing limits")
+        if max_len is None:
+            max_len = min(UINT64_MAX, 20 * (1 << w))
+        if type(max_len) is not int or not (1 <= max_len <= UINT64_MAX):
+            raise ValueError(f"max_len must be an int in [1, {UINT64_MAX}]")
+        if max_events is None:
+            max_events = max(262144, total_walks)
+        if type(max_events) is not int or not (1 <= max_events <= UINT32_MAX):
+            raise ValueError(f"max_events must be an int in [1, {UINT32_MAX}]")
+        if init_walks and rng_t is None:
+            base_seed = secrets.randbits(64)
+            ctr = itertools.count(0)
+            rng_t = lambda: (base_seed + next(ctr)) & UINT64_MAX
+        if rng_t is not None and not callable(rng_t):
+            raise TypeError("rng_t must be callable")
+        _validate_q_point(q_point)
+        table = build_eccp131_table(q_point=q_point, tag=tag)
+        if dp_sink is not None:
+            if (dp_sink.w != w or dp_sink.q_point != q_point or dp_sink.tag != tag or
+                    tuple(tuple(r) for r in dp_sink.table) != tuple(table)):
+                raise ValueError(
+                    "dp_sink configuration (w, q_point, tag, table) does not match EccP131CudaSolver"
+                )
+
+        self._step_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self.w = w
+        self.max_len = max_len
+        self.q_point = q_point
+        self.tag = tag
+        self.num_threads = num_threads
+        self.batch_per_thread = batch_per_thread
+        self.total_walks = total_walks
+        self.max_events = max_events
+        self.rng_t = rng_t
+        self.dp_sink = dp_sink
+        self.table = table
+
+        t_arr = (TableEntry131 * TABLE_LEN)()
+        for i, (rx, ry, _, _) in enumerate(self.table):
+            t_arr[i].rx_m = U160.from_int_28(_to_mont(rx))
+            t_arr[i].ry_m = U160.from_int_28(_to_mont(ry))
+        self.table_arr = t_arr
+
+        self.params = EccP131Params(
+            w=w,
+            _pad0=0,
+            dp_mask=(1 << w) - 1,
+            max_len=max_len,
+            num_threads=num_threads,
+            batch_per_thread=batch_per_thread,
+            num_steps=1,
+            max_events=max_events,
+        )
+        self.ctx = self.lib.eccp131_cuda_create(ctypes.byref(self.params), self.table_arr)
+        if not self.ctx:
+            raise RuntimeError("eccp131_cuda_create failed")
+        try:
+            ev_ptr = self.lib.eccp131_cuda_events_ptr(self.ctx)
+            self._events = (EccP131Event * max_events).from_address(ev_ptr)
+            raw_name = self.lib.eccp131_cuda_device_name(self.ctx)
+            self.device_name = raw_name.decode("utf-8", errors="replace") if raw_name else "CUDA GPU"
+            self.is_warpspec = bool(self.lib.eccp131_cuda_is_warpspec(self.ctx))
+
+            self.steps_done = 0
+            self.abandoned = 0
+            self.cycle_escapes = 0
+            self.dp_table: dict[int, dict] = {}
+            self._solution: int | None = None
+            self._pending_refills: deque[int] = deque()
+            self._unprocessed_dps: deque[dict] = deque()
+            self._pending_dps: list[dict] = []
+
+            pq_pt = ECCP131_CURVE.add(ECCP131_P_POINT, self.q_point)
+            if pq_pt is not None:
+                self._gpu_init_bases = (
+                    U160.from_int_28(_to_mont(ECCP131_P_POINT[0])),
+                    U160.from_int_28(_to_mont(ECCP131_P_POINT[1])),
+                    U160.from_int_28(_to_mont(self.q_point[0])),
+                    U160.from_int_28(_to_mont(self.q_point[1])),
+                    U160.from_int_28(_to_mont(pq_pt[0])),
+                    U160.from_int_28(_to_mont(pq_pt[1])),
+                )
+            else:
+                self._gpu_init_bases = None
+
+            if init_walks:
+                self._init_slots_from_rng_unlocked(range(total_walks))
+        except BaseException:
+            self._close_unlocked()
+            raise
+
+    @property
+    def solution(self) -> int | None:
+        if self._solution is not None:
+            return self._solution
+        sink = getattr(self, "dp_sink", None)
+        return sink.solution if sink is not None else None
+
+    @solution.setter
+    def solution(self, val: int | None) -> None:
+        self._solution = val
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _set_slot_raw_unlocked(self, idx: int, x: int, y: int, seed_t: int,
+                               steps: int = 0, active: int = 1,
+                               branch_j: int | None = None, snap_x: int | None = None):
+        if not self.ctx:
+            raise RuntimeError("EccP131CudaSolver is closed")
+        if type(idx) is not int or not (0 <= idx < self.total_walks):
+            raise ValueError(f"idx must be in [0, {self.total_walks - 1}]")
+        if type(x) is not int or not (0 <= x < ECCP131_P):
+            raise ValueError("x out of field range")
+        if type(y) is not int or not (0 <= y < ECCP131_P):
+            raise ValueError("y out of field range")
+        if type(seed_t) is not int or not (0 <= seed_t <= UINT64_MAX):
+            raise ValueError(f"seed_t must be in [0, {UINT64_MAX}]")
+        if type(steps) is not int or not (0 <= steps <= UINT64_MAX):
+            raise ValueError(f"steps must be in [0, {UINT64_MAX}]")
+        if type(active) is not int or active not in (0, 1):
+            raise ValueError("active must be 0 or 1")
+        if active == 1 and steps >= self.max_len:
+            raise ValueError("active slot cannot have steps >= max_len")
+        xm_int = _to_mont(x)
+        if branch_j is None:
+            branch_j = (xm_int >> self.w) & TABLE_MASK
+        if type(branch_j) is not int or not (0 <= branch_j < TABLE_LEN):
+            raise ValueError(f"branch_j must be in [0, {TABLE_LEN - 1}]")
+        if snap_x is None:
+            snap_x = _snap_tag(xm_int, branch_j)
+        if type(snap_x) is not int or not (0 <= snap_x <= UINT64_MAX):
+            raise ValueError(f"snap_x must be in [0, {UINT64_MAX}]")
+
+        xm = U160.from_int_28(xm_int)
+        ym = U160.from_int_28(_to_mont(y))
+        rc = self.lib.eccp131_cuda_set_slot(
+            self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
+            seed_t, steps, snap_x, active, branch_j,
+        )
+        if rc != 0:
+            raise RuntimeError(f"eccp131_cuda_set_slot failed for slot {idx}")
+
+    def set_slot_raw(self, idx: int, x: int, y: int, seed_t: int,
+                     steps: int = 0, active: int = 1,
+                     branch_j: int | None = None, snap_x: int | None = None):
+        """Thread-safe slot initializer / restorer."""
+        with self._lock:
+            self._set_slot_raw_unlocked(
+                idx, x, y, seed_t, steps=steps, active=active,
+                branch_j=branch_j, snap_x=snap_x,
+            )
+            if self._pending_refills:
+                self._pending_refills = deque(s for s in self._pending_refills if s != idx)
+
+    def _init_slot_with_seed_unlocked(self, idx: int, t: int):
+        _, _, (x, y) = derive_start(t, q_point=self.q_point, tag=self.tag)
+        self._set_slot_raw_unlocked(idx, x, y, t, steps=0, active=1)
+
+    def _init_slots_batch_unlocked(self, pairs: list[tuple[int, int]]):
+        """Initialize ``pairs = [(slot_idx, seed_t), ...]`` on GPU using Shamir's trick.
+        Produces 100% bit-identical starting states to Python ``derive_start(t)``."""
+        if not pairs:
+            return
+        if self._gpu_init_bases is None:
+            for idx, t in pairs:
+                self._init_slot_with_seed_unlocked(idx, t)
+            return
+        px_m, py_m, qx_m, qy_m, pqx_m, pqy_m = self._gpu_init_bases
+        h_base = hashlib.sha256(self.tag + b"-start-")
+        pack_into = struct.Struct("<IIQQQQQ").pack_into
+        pack_q = struct.Struct(">Q").pack
+        unpack_4q = struct.Struct(">QQQQ").unpack
+        req_sz = ctypes.sizeof(SlotInitReq131)
+        buf = bytearray(req_sz * len(pairs))
+        gpu_count = 0
+        gpu_pairs: list[tuple[int, int]] = []
+        fallback_pairs: list[tuple[int, int]] = []
+        u64_max = UINT64_MAX
+        for idx, t in pairs:
+            h = h_base.copy()
+            h.update(pack_q(t))
+            a_hi, a_lo, b_hi, b_lo = unpack_4q(h.digest())
+            # a = (a_raw % (ECCP131_N - 1)) + 1; since a_raw < 2^128 < ECCP131_N - 1, a = a_raw + 1.
+            # If a_raw == 2^128 - 1 (prob 2^-128), fall back to Python big-int derive_start().
+            if a_lo < u64_max:
+                a_lo += 1
+            elif a_hi < u64_max:
+                a_lo = 0
+                a_hi += 1
+            else:
+                fallback_pairs.append((idx, t))
+                continue
+            if b_lo < u64_max:
+                b_lo += 1
+            elif b_hi < u64_max:
+                b_lo = 0
+                b_hi += 1
+            else:
+                fallback_pairs.append((idx, t))
+                continue
+            pack_into(buf, gpu_count * req_sz, idx, 0, t, a_lo, a_hi, b_lo, b_hi)
+            gpu_pairs.append((idx, t))
+            gpu_count += 1
+
+        if gpu_count > 0:
+            raw_arr = (ctypes.c_char * (gpu_count * req_sz)).from_buffer(buf)
+            out_inf = ctypes.c_uint32(0)
+            rc = self.lib.eccp131_cuda_init_slots_batch(
+                self.ctx,
+                ctypes.byref(raw_arr),
+                gpu_count,
+                ctypes.byref(px_m), ctypes.byref(py_m),
+                ctypes.byref(qx_m), ctypes.byref(qy_m),
+                ctypes.byref(pqx_m), ctypes.byref(pqy_m),
+                ctypes.byref(out_inf),
+            )
+            if rc != 0:
+                raise RuntimeError("eccp131_cuda_init_slots_batch failed")
+            if out_inf.value > 0:
+                # Rare point-at-infinity (~2^-131): fall back to Python retry loop for inactive slots
+                xm, ym = U160(), U160()
+                t_c, st_c, sn_c = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+                act_c, br_c = ctypes.c_uint8(0), ctypes.c_uint8(0)
+                for idx, t in gpu_pairs:
+                    if self.lib.eccp131_cuda_get_slot(
+                        self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
+                        ctypes.byref(t_c), ctypes.byref(st_c), ctypes.byref(sn_c),
+                        ctypes.byref(act_c), ctypes.byref(br_c),
+                    ) != 0:
+                        raise RuntimeError(f"eccp131_cuda_get_slot failed for slot {idx}")
+                    if act_c.value == 0:
+                        fallback_pairs.append((idx, t))
+        for idx, t in fallback_pairs:
+            self._init_slot_with_seed_unlocked(idx, t)
+
+    def _init_slots_from_rng_unlocked(self, indices):
+        pairs: list[tuple[int, int]] = []
+        for idx in indices:
+            t = self.rng_t()
+            if type(t) is not int or not (0 <= t <= UINT64_MAX):
+                raise ValueError(f"rng_t() must return an int in [0, {UINT64_MAX}], got {t!r}")
+            pairs.append((idx, t))
+        self._init_slots_batch_unlocked(pairs)
+
+    def _drain_pending_refills_unlocked(self):
+        pairs: list[tuple[int, int]] = []
+        try:
+            for idx in list(self._pending_refills):
+                t = self.rng_t()
+                if type(t) is not int or not (0 <= t <= UINT64_MAX):
+                    raise ValueError(f"rng_t() must return an int in [0, {UINT64_MAX}], got {t!r}")
+                pairs.append((idx, t))
+        except BaseException:
+            if pairs:
+                self._init_slots_batch_unlocked(pairs)
+                for _ in range(len(pairs)):
+                    self._pending_refills.popleft()
+            raise
+        if pairs:
+            self._init_slots_batch_unlocked(pairs)
+            for _ in range(len(pairs)):
+                self._pending_refills.popleft()
+
+    def get_walk_state(self, idx: int) -> dict:
+        if type(idx) is not int or not (0 <= idx < self.total_walks):
+            raise ValueError(f"idx must be in [0, {self.total_walks - 1}]")
+        with self._lock:
+            if not self.ctx:
+                raise RuntimeError("EccP131CudaSolver is closed")
+            xm, ym = U160(), U160()
+            t = ctypes.c_uint64(0)
+            steps = ctypes.c_uint64(0)
+            snap_x = ctypes.c_uint64(0)
+            active = ctypes.c_uint8(0)
+            branch_j = ctypes.c_uint8(0)
+            rc = self.lib.eccp131_cuda_get_slot(
+                self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
+                ctypes.byref(t), ctypes.byref(steps), ctypes.byref(snap_x),
+                ctypes.byref(active), ctypes.byref(branch_j),
+            )
+            if rc != 0:
+                raise RuntimeError(f"eccp131_cuda_get_slot failed for slot {idx}")
+            return {
+                "x": (xm.to_int_28() * ECCP131_R_INV) % ECCP131_P,
+                "y": (ym.to_int_28() * ECCP131_R_INV) % ECCP131_P,
+                "t": int(t.value),
+                "steps": int(steps.value),
+                "snap_x": int(snap_x.value),
+                "active": int(active.value),
+                "branch_j": int(branch_j.value),
+            }
+
+    def _drain_unprocessed_dps_unlocked(self, start_overrides: dict | None = None):
+        if self.dp_sink is not None:
+            batch = list(self._unprocessed_dps)
+            # Always invoke submit() so closed/failed sink states fail fast before GPU launch.
+            self.dp_sink.submit(batch)
+            if batch:
+                self._unprocessed_dps.clear()
+                self._pending_dps.extend(batch)
+            if self.dp_sink.solution is not None:
+                self.solution = self.dp_sink.solution
+        else:
+            while self._unprocessed_dps:
+                dp = self._unprocessed_dps[0]
+                prev = self.dp_table.get(dp["x"])
+                if prev is not None and prev["t"] != dp["t"]:
+                    sol = solve_collision(
+                        prev, dp, self.table, self.w,
+                        q_point=self.q_point, tag=self.tag,
+                        start_overrides=start_overrides,
+                    )
+                    if sol is not None:
+                        self.solution = sol
+                else:
+                    self.dp_table[dp["x"]] = dp
+                self._unprocessed_dps.popleft()
+                self._pending_dps.append(dp)
+
+    def _submit_sink_unlocked_lock(self) -> None:
+        """Submit any queued DPs to self.dp_sink without holding self._lock so
+        user on_dp callbacks may safely query solver state under backpressure."""
+        with self._lock:
+            batch = list(self._unprocessed_dps)
+            sink = self.dp_sink
+        if sink is None:
+            return
+        # Always invoke submit() so closed/failed sink states fail fast before GPU launch.
+        sink.submit(batch)
+        with self._lock:
+            if batch:
+                for _ in range(min(len(batch), len(self._unprocessed_dps))):
+                    self._unprocessed_dps.popleft()
+                self._pending_dps.extend(batch)
+            if sink.solution is not None:
+                self.solution = sink.solution
+
+    def step(self, num_steps: int = 256, auto_replace: bool = True,
+             start_overrides: dict | None = None) -> list[dict]:
+        """Advance every active walk slot by up to ``num_steps`` steps.
+
+        Slots that detect a short cycle pause until end-of-call on-GPU canonical
+        doubling escape reactivates them (their exact ``steps`` counter is preserved
+        for deterministic CPU replay). For peak sustained WarpSpec throughput, warm up
+        ``SNAP_WINDOW`` steps and call ``step(SNAP_MASK + 1)``.
+        """
+        max_steps = (UINT32_MAX // 2) if self.is_warpspec else UINT32_MAX
+        if type(num_steps) is not int or not (0 <= num_steps <= max_steps):
+            raise ValueError(f"num_steps must be an int in [0, {max_steps}]")
+        if auto_replace and not callable(self.rng_t):
+            raise TypeError("rng_t must be callable when auto_replace=True")
+        if start_overrides is not None and self.dp_sink is not None:
+            raise ValueError("start_overrides must be passed to AsyncDpSink when dp_sink is attached")
+        step_lock = getattr(self, "_step_lock", None)
+        if step_lock is None:
+            with self._lock:
+                step_lock = getattr(self, "_step_lock", None)
+                if step_lock is None:
+                    step_lock = threading.Lock()
+                    self._step_lock = step_lock
+        with step_lock:
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                if num_steps == 0:
+                    return []
+                has_sink = (self.dp_sink is not None)
+                if not has_sink and self._unprocessed_dps:
+                    self._drain_unprocessed_dps_unlocked(start_overrides=start_overrides)
+            if has_sink:
+                self._submit_sink_unlocked_lock()
+
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                if auto_replace and self._pending_refills:
+                    self._drain_pending_refills_unlocked()
+
+                out_ev = ctypes.c_uint32(0)
+                out_err = ctypes.c_int(0)
+                ran = int(self.lib.eccp131_cuda_run(
+                    self.ctx, num_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
+                ))
+                self.steps_done += ran
+                if out_err.value == -3:
+                    raise ValueError(f"eccp131_cuda_run rejected invalid num_steps={num_steps}")
+                if out_err.value != 0:
+                    self._close_unlocked()
+                    raise RuntimeError(f"eccp131_cuda_run failed (err={out_err.value})")
+                self.cycle_escapes = int(self.lib.eccp131_cuda_cycle_escapes(self.ctx))
+
+                # Phase 1: copy all GPU events into Python memory before any callback/replay
+                # so exceptions cannot silently discard remaining events in the GPU buffer.
+                # (Short-cycle escapes are handled 100% on-GPU by eccp131_escape_cycles_kernel.)
+                for k in range(out_ev.value):
+                    ev = self._events[k]
+                    idx = int(ev.walk_idx)
+                    if ev.kind == EVENT_DP:
+                        dp = {
+                            "t": int(ev.t),
+                            "steps": int(ev.steps),
+                            "x": ev.x.to_int(),
+                            "y": ev.y.to_int(),
+                        }
+                        self._unprocessed_dps.append(dp)
+                        if auto_replace:
+                            self._pending_refills.append(idx)
+                    elif ev.kind == EVENT_ABANDONED:
+                        self.abandoned += 1
+                        if auto_replace:
+                            self._pending_refills.append(idx)
+
+                # Phase 2: record DPs (async off GPU thread if dp_sink is attached, else inline)
+                if not has_sink:
+                    self._drain_unprocessed_dps_unlocked(start_overrides=start_overrides)
+
+            if has_sink:
+                self._submit_sink_unlocked_lock()
+
+            with self._lock:
+                # Phase 3: drain refills (if rng_t raises, remaining refills & DPs are preserved)
+                if auto_replace and self._pending_refills:
+                    if not self.ctx:
+                        raise RuntimeError("EccP131CudaSolver is closed")
+                    self._drain_pending_refills_unlocked()
+
+                found = list(self._pending_dps)
+                self._pending_dps.clear()
+                return found
+
+    def _close_unlocked(self):
+        ctx = getattr(self, "ctx", None)
+        if ctx:
+            self.ctx = None
+            self._events = None
+            self.lib.eccp131_cuda_destroy(ctx)
+
+    def close(self):
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._close_unlocked()
+        else:
+            self._close_unlocked()
+
+    def __del__(self):
+        self.close()
+
+
+def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: float = 0.0):
+    """Validate bit-exactness on real Certicom ECCp-131 and benchmark end-to-end GPU throughput."""
+    if iters < 1:
+        raise ValueError("iters must be >= 1")
+    if not math.isfinite(min_seconds) or min_seconds < 0.0:
+        raise ValueError("min_seconds must be a finite number >= 0")
+    if not math.isfinite(warmup_seconds) or warmup_seconds < 0.0:
+        raise ValueError("warmup_seconds must be a finite number >= 0")
+    table = build_eccp131_table()
+    W_VAL = 32
+    with EccP131CudaSolver(w=W_VAL, num_threads=11, batch_per_thread=3,
+                           rng_t=itertools.count(100).__next__) as s:
+        s.step(300, auto_replace=False)
+        if s.steps_done != 33 * 300:
+            raise RuntimeError(f"expected {33 * 300} steps, got {s.steps_done}")
+        for idx in range(33):
+            st = s.get_walk_state(idx)
+            if st["steps"] != 300:
+                raise RuntimeError(f"expected walk {idx} at step 300, got {st['steps']}")
+            ref = replay_walk(100 + idx, st["steps"], table, W_VAL)
+            if ref is None or (st["x"], st["y"], st["branch_j"], st["snap_x"]) != (ref[0], ref[1], ref[4], ref[5]):
+                raise RuntimeError(f"mismatch on walk {idx} at step {st['steps']}: got {st}, expected {ref}")
+    print("PASS [ECCP131-CUDA] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)")
+
+    # Also validate WarpSpec 15+1 fast path (1 full CTA = 480 threads x B=12 = 5,760 walks)
+    sample_ids = [0, 1, 31, 479, 480 * 5 + 479, 480 * 6 + 0, 480 * 11 + 479]
+    with EccP131CudaSolver(w=W_VAL, num_threads=480, batch_per_thread=12,
+                           rng_t=itertools.count(500).__next__) as s:
+        s.step(300, auto_replace=False)
+        if s.steps_done < 5750 * 300:
+            raise RuntimeError(f"expected ~{5760 * 300} WarpSpec steps_done, got {s.steps_done}")
+        for idx in sample_ids:
+            st = s.get_walk_state(idx)
+            if st["steps"] != 300:
+                raise RuntimeError(f"expected WarpSpec walk {idx} at step 300, got {st['steps']}")
+            ref = replay_walk_fast(500 + idx, st["steps"], table, W_VAL)
+            if ref is None or (st["x"], st["y"], st["branch_j"], st["snap_x"]) != (ref[0], ref[1], ref[4], ref[5]):
+                raise RuntimeError(f"WarpSpec/CTA mismatch on walk {idx} at step {st['steps']}")
+        mode_tag = "WarpSpec 15+1 M=3" if s.is_warpspec else "General fallback"
+    print(f"PASS [ECCP131-CUDA {mode_tag}] sampled {len(sample_ids)}/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference")
+
+    rec_thr = int(load_eccp131_cuda_lib().eccp131_cuda_recommended_threads())
+    snap_period = SNAP_MASK + 1
+    configs = [
+        (rec_thr, 12, snap_period),
+        (rec_thr, 14, snap_period),
+        (rec_thr, 16, snap_period),
+    ]
+    for (n_thr, b_thr, k_steps) in configs:
+        with tempfile.TemporaryDirectory(prefix="eccp131_bench_") as tmpdir:
+            ckpt_path = os.path.join(tmpdir, f"bench_b{b_thr}.jsonl")
+            t_init0 = time.perf_counter()
+            with AsyncDpSink(table, W_VAL, checkpoint_path=ckpt_path, track_collisions=False) as sink:
+                with EccP131CudaSolver(w=W_VAL, num_threads=n_thr, batch_per_thread=b_thr,
+                                       init_walks=True, dp_sink=sink) as s:
+                    init_dt = time.perf_counter() - t_init0
+                    # Warmup past SNAP_WINDOW (16) so each snap_period batch finishes right after
+                    # SNAP_WINDOW and immediately runs on-GPU cycle escapes.
+                    s.step(SNAP_WINDOW, auto_replace=True)
+                    if warmup_seconds > 0.0:
+                        t_w0 = time.perf_counter()
+                        while (time.perf_counter() - t_w0) < warmup_seconds:
+                            s.step(k_steps, auto_replace=True)
+                    steps0 = s.steps_done
+                    esc0 = s.cycle_escapes
+                    expected = 0
+                    ran_iters = 0
+                    dps = 0
+                    t0 = time.perf_counter()
+                    while ran_iters < iters or (min_seconds > 0.0 and (time.perf_counter() - t0) < min_seconds):
+                        batch_dps = s.step(k_steps, auto_replace=True)
+                        expected += s.total_walks * k_steps
+                        ran_iters += 1
+                        dps += len(batch_dps)
+                    sink.flush()
+                    dt = time.perf_counter() - t0
+                    steps = s.steps_done - steps0
+                    if steps <= 0 or dt <= 0.0:
+                        raise RuntimeError(
+                            f"benchmark made zero progress for B={b_thr} (steps={steps}, dt={dt})"
+                        )
+                    esc_delta = s.cycle_escapes - esc0
+                    rate = steps / dt
+                    eff = rate * (2.0 ** 0.5)
+                    act_pct = 100.0 * steps / max(1, expected)
+                    mode = "WarpSpec" if s.is_warpspec else "General"
+                    print(
+                        f"  ECCp-131 CUDA [{mode}] ({s.device_name}, {n_thr}t x B={b_thr}, "
+                        f"init={init_dt:.2f}s, {ran_iters}x{k_steps} steps, {dt:.2f}s): "
+                        f"{rate / 1e9:6.2f} B steps/s  (equiv {eff / 1e9:6.2f} B plain steps/s, "
+                        f"active={act_pct:.3f}%, dps={dps}, escapes={esc_delta})",
+                        flush=True,
+                    )
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA solver")
+    ap.add_argument("--bench", action="store_true", help="Run validation and end-to-end throughput sweep (default)")
+    ap.add_argument("--iters", type=int, default=4, help="Minimum 4096-step benchmark iterations per config (default: 4)")
+    ap.add_argument("--seconds", type=float, default=0.0, help="Minimum measured wall-clock seconds per config")
+    ap.add_argument("--warmup-seconds", type=float, default=0.0, help="Thermal pre-warm seconds per config before timing")
+    args = ap.parse_args()
+    benchmark_eccp131(iters=args.iters, min_seconds=args.seconds, warmup_seconds=args.warmup_seconds)

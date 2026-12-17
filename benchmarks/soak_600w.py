@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""10-minute sustained production soak harness for ECCp-131 on CUDA GPUs.
+
+Runs 5 minutes of thermal pre-warm followed by 5 minutes of timed steady-state
+production walking (default: 81,600 x B=12 = 979,200 distinct derive_start walks
+on RTX 5090) with live on-GPU Shamir DP refills, on-GPU canonical cycle escapes,
+and AsyncDpSink JSONL checkpointing, while streaming continuous in-flight
+nvidia-smi telemetry (-l 2) from a background reader thread so GPU dispatch is
+never stalled.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import eccp131_solver as m
+
+
+def sample_smi_once() -> tuple[float, int, int, str]:
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=power.draw,temperature.gpu,clocks.current.sm,pstate",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+    ).strip()
+    first_line = out.splitlines()[0]
+    parts = [p.strip() for p in first_line.split(",")]
+    return float(parts[0]), int(parts[1]), int(parts[2]), parts[3]
+
+
+class SmiMonitor:
+    def __init__(self, interval_sec: int = 2):
+        self._lock = threading.Lock()
+        self._samples: list[tuple[float, int, int, str]] = []
+        self._proc = subprocess.Popen(
+            [
+                "nvidia-smi",
+                "--query-gpu=power.draw,temperature.gpu,clocks.current.sm,pstate",
+                "--format=csv,noheader,nounits",
+                "-l",
+                str(interval_sec),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        self._thr = threading.Thread(target=self._reader, daemon=True)
+        self._thr.start()
+
+    def _reader(self) -> None:
+        if self._proc.stdout is None:
+            return
+        for line in self._proc.stdout:
+            s = line.strip()
+            if not s:
+                continue
+            parts = [p.strip() for p in s.split(",")]
+            if len(parts) < 4:
+                continue
+            try:
+                sample = (float(parts[0]), int(parts[1]), int(parts[2]), parts[3])
+            except ValueError:
+                continue
+            with self._lock:
+                self._samples.append(sample)
+
+    def drain(self) -> list[tuple[float, int, int, str]]:
+        with self._lock:
+            out = list(self._samples)
+            self._samples.clear()
+            return out
+
+    def close(self) -> None:
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=3)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+
+
+def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
+             batch_per_thread: int = 12) -> None:
+    if prewarm_sec <= 0.0 or measure_sec <= 0.0:
+        raise ValueError("prewarm_sec and measure_sec must be > 0")
+    table = m.build_eccp131_table()
+    w = 32
+    k_steps = m.SNAP_MASK + 1
+
+    with tempfile.TemporaryDirectory(prefix="eccp131_soak_") as tmpdir:
+        ckpt_path = os.path.join(tmpdir, "production_soak_dps.jsonl")
+        p0, temp0, clk0, pst0 = sample_smi_once()
+        t_init0 = time.perf_counter()
+        with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path, track_collisions=False) as sink:
+            with m.EccP131CudaSolver(w=w, batch_per_thread=batch_per_thread,
+                                     init_walks=True, dp_sink=sink) as s:
+                init_dt = time.perf_counter() - t_init0
+                print("=== ECCp-131 10-Minute Sustained 600 W Production Soak ===", flush=True)
+                print(
+                    f"Device: {s.device_name} | Mode: {'WarpSpec 15+1 M=3' if s.is_warpspec else 'General'} | "
+                    f"Grid: {s.num_threads}t x B={s.batch_per_thread} = {s.total_walks:,} distinct walks | "
+                    f"Init: {init_dt:.2f}s | Pre-run: {p0:.1f}W, {temp0}C, {clk0}MHz ({pst0})",
+                    flush=True,
+                )
+                s.step(m.SNAP_WINDOW, auto_replace=True)
+                mon = SmiMonitor(interval_sec=2)
+                try:
+                    def run_phase(phase_name: str, total_sec: float) -> dict:
+                        n_mins = max(1, int(round(total_sec / 60.0)))
+                        min_sec = total_sec / n_mins
+                        mon.drain()
+                        phase_t0 = time.perf_counter()
+                        phase_steps0 = s.steps_done
+                        phase_esc0 = s.cycle_escapes
+                        phase_expected = 0
+                        phase_dps = 0
+                        all_pwrs, all_temps, all_clks, min_rates = [], [], [], []
+
+                        for m_idx in range(1, n_mins + 1):
+                            m_t0 = time.perf_counter()
+                            m_steps0 = s.steps_done
+                            m_esc0 = s.cycle_escapes
+                            m_exp = 0
+                            m_dps = 0
+                            target_end = phase_t0 + m_idx * min_sec
+
+                            while time.perf_counter() < target_end:
+                                dps_batch = s.step(k_steps, auto_replace=True)
+                                m_exp += s.total_walks * k_steps
+                                m_dps += len(dps_batch)
+
+                            samples = mon.drain()
+                            if not samples:
+                                samples = [sample_smi_once()]
+                            sink.flush()
+                            m_dt = time.perf_counter() - m_t0
+                            m_steps = s.steps_done - m_steps0
+                            m_esc = s.cycle_escapes - m_esc0
+                            rate_b = (m_steps / m_dt) / 1e9
+                            equiv_b = rate_b * (2.0 ** 0.5)
+                            act_pct = 100.0 * m_steps / max(1, m_exp)
+
+                            pwrs = [x[0] for x in samples]
+                            temps = [x[1] for x in samples]
+                            clks = [x[2] for x in samples]
+                            avg_pw = sum(pwrs) / len(pwrs)
+                            avg_tp = sum(temps) / len(temps)
+                            avg_ck = sum(clks) / len(clks)
+
+                            phase_expected += m_exp
+                            phase_dps += m_dps
+                            all_pwrs.extend(pwrs)
+                            all_temps.extend(temps)
+                            all_clks.extend(clks)
+                            min_rates.append(rate_b)
+
+                            print(
+                                f"[{phase_name} min {m_idx}/{n_mins}] "
+                                f"{rate_b:6.3f} B raw/s ({equiv_b:6.3f} B equiv/s) | "
+                                f"active={act_pct:.3f}% | DPs={m_dps:4d} (exp {m_steps / (1 << 32):.1f}) | "
+                                f"escapes={m_esc:,} | {avg_pw:6.2f} W | {avg_tp:4.1f} C | {avg_ck:6.1f} MHz",
+                                flush=True,
+                            )
+
+                        sink.flush()
+                        tot_dt = time.perf_counter() - phase_t0
+                        tot_steps = s.steps_done - phase_steps0
+                        tot_esc = s.cycle_escapes - phase_esc0
+                        tot_rate_b = (tot_steps / tot_dt) / 1e9
+                        tot_equiv_b = tot_rate_b * (2.0 ** 0.5)
+                        tot_act = 100.0 * tot_steps / max(1, phase_expected)
+                        return {
+                            "dt": tot_dt,
+                            "steps": tot_steps,
+                            "rate_b": tot_rate_b,
+                            "equiv_b": tot_equiv_b,
+                            "min_rate_b": min(min_rates),
+                            "max_rate_b": max(min_rates),
+                            "act_pct": tot_act,
+                            "dps": phase_dps,
+                            "exp_dps": tot_steps / float(1 << 32),
+                            "escapes": tot_esc,
+                            "avg_pwr": sum(all_pwrs) / len(all_pwrs),
+                            "min_pwr": min(all_pwrs),
+                            "max_pwr": max(all_pwrs),
+                            "avg_temp": sum(all_temps) / len(all_temps),
+                            "min_temp": min(all_temps),
+                            "max_temp": max(all_temps),
+                            "avg_clk": sum(all_clks) / len(all_clks),
+                            "min_clk": min(all_clks),
+                            "max_clk": max(all_clks),
+                        }
+
+                    pre = run_phase("PREWARM", prewarm_sec)
+                    print(
+                        f"--- Prewarm Summary ({pre['dt']:.1f}s): {pre['rate_b']:.3f} B raw/s "
+                        f"({pre['equiv_b']:.3f} B equiv/s), {pre['avg_pwr']:.2f}W, "
+                        f"{pre['min_temp']}..{pre['max_temp']}C, {pre['avg_clk']:.1f}MHz ---",
+                        flush=True,
+                    )
+                    meas = run_phase("MEASURE", measure_sec)
+                    sink.flush()
+                finally:
+                    mon.close()
+
+        valid_lines = 0
+        with open(ckpt_path, "rb") as fh:
+            for line in fh:
+                rec = json.loads(line.decode("utf-8"))
+                if not {"t", "steps", "x", "y"}.issubset(rec):
+                    raise RuntimeError("Corrupt JSONL record in soak checkpoint")
+                valid_lines += 1
+        if valid_lines != sink.processed:
+            raise RuntimeError(f"JSONL mismatch: {valid_lines} vs {sink.processed}")
+
+        var_pct = 50.0 * (meas["max_rate_b"] - meas["min_rate_b"]) / meas["rate_b"]
+        print("\n=== STEADY-STATE 5-MINUTE PRODUCTION SUMMARY ===", flush=True)
+        print(
+            f"Sustained raw rate  : {meas['rate_b']:.3f} B steps/s "
+            f"(per-min range {meas['min_rate_b']:.3f}..{meas['max_rate_b']:.3f} B/s, +/-{var_pct:.2f}%)",
+            flush=True,
+        )
+        print(
+            f"Sustained equiv rate: {meas['equiv_b']:.3f} B plain steps/s (sqrt(2) negation speedup)",
+            flush=True,
+        )
+        print(
+            f"Measured window     : {meas['dt']:.2f} s | Total raw steps: {meas['steps']:,}",
+            flush=True,
+        )
+        print(
+            f"Active slot duty    : {meas['act_pct']:.4f}% | Cycle escapes: {meas['escapes']:,}",
+            flush=True,
+        )
+        print(
+            f"Measured DPs (w=32) : {meas['dps']} (expected {meas['exp_dps']:.1f}) | "
+            f"Total JSONL records verified on disk: {valid_lines} (prewarm+measure)",
+            flush=True,
+        )
+        print(
+            f"Board power / clocks: avg {meas['avg_pwr']:.2f} W ({meas['min_pwr']:.1f}..{meas['max_pwr']:.1f} W) | "
+            f"temp avg {meas['avg_temp']:.1f} C ({meas['min_temp']}..{meas['max_temp']} C) | "
+            f"SM clock avg {meas['avg_clk']:.1f} MHz ({meas['min_clk']}..{meas['max_clk']} MHz)",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="10-minute sustained production soak harness for ECCp-131")
+    ap.add_argument("--prewarm-seconds", type=float, default=300.0, help="Thermal pre-warm duration (default: 300s)")
+    ap.add_argument("--seconds", type=float, default=300.0, help="Steady-state timed measurement duration (default: 300s)")
+    ap.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
+    args = ap.parse_args()
+    run_soak(prewarm_sec=args.prewarm_seconds, measure_sec=args.seconds, batch_per_thread=args.batch_per_thread)

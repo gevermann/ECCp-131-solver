@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.o
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.jsonl
+*.log
+.venv/
+build/
+dist/
+private/
