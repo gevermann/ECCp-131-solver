@@ -4,9 +4,10 @@
  * Prime field:
  *   p = 0x04_8E1D43F2_93469E33_194C4318_6B3ABC0B  (131 bits, R = 2^140 in 5x28-bit)
  *
- * Architecture (ABI v8 — 29.26 B raw / 41.38 B equiv sustained 10-min soak @ 600 W; 29.53 B in 30 s bench, CUDA 13.3 on RTX 5090):
+ * Architecture (ABI v8 — 29.99 B raw / 42.41 B equiv sustained 10-min soak @ 600 W; 30.44 B in 30 s bench, CUDA 13.3 on RTX 5090):
  *   1. PTX mad.wide.u32 + funnelshift shr28_u32 + add.cc/addc 5x28-bit Montgomery arithmetic
- *      (R = 2^140, literal immediates for p/2p/3p, dedicated mont_sqr28, ZERO mont_reduce
+ *      (R = 2^140, literal immediates for p/2p/3p, fused mont_sqr_sub2_p3_28 folding 3p-x1-rxp
+ *      via excess-borrow decomposition into mont_sqr28's free high columns, ZERO mont_reduce
  *      in the hot loop).
  *   2. Early-exit Bernstein-Yang divsteps30_ee2 with sm_120 IADD.64 packed 2x32-bit transition
  *      matrix P(x,y) = (x<<32)+y, mad.wide.s32, warp-synchronous g==0 early break at round >= 9,
@@ -15,7 +16,8 @@
  *        - 15 walker warps + 1 dedicated inverter warp balanced across all 4 SM subcores
  *          (SC0..SC2 = 4 walkers each, SC3 = 3 walkers + 1 inverter).
  *        - Ping-Pong Fused Single-Pass (dir = step & 1): fuses REVERSE + FORWARD into ONE
- *          pass per bank with in-place prefix/suffix reuse and LSU scoreboard decoupling.
+ *          pass per bank with in-place prefix/suffix reuse, LSU scoreboard decoupling, and
+ *          coherent ld.global.L1::no_allocate + L2::evict_last streaming point/prefix loads.
  *        - 3-warp symmetric parallel pre-merge via non-aligned named barrier.sync with pair
  *          products cached in registers (pp0, pp1) and 10-slot vectorized uint4 sh_comm.
  *        - Unpacked 40 B/walk state (uint4 x_lo + uint4 y_lo + uint2 xy4 embedding 8-bit
@@ -70,7 +72,7 @@ static constexpr uint32_t P2_2 = 0x0d3c6632u;
 static constexpr uint32_t P2_3 = 0x087e5268u;
 static constexpr uint32_t P2_4 = 0x00091c3au;
 
-/* 3*p in 5x28-bit little-endian limbs (for sub2_p3_28(lam2, x1, rx+p) == lam2+2p-x1-rx) */
+/* 3*p in 5x28-bit little-endian limbs (for mont_sqr_sub2_p3_28(lam, x1, rx+p) == lam^2*R^{-1}+2p-x1-rx) */
 static constexpr uint32_t P3_0 = 0x01b03421u;
 static constexpr uint32_t P3_1 = 0x0e4c9494u;
 static constexpr uint32_t P3_2 = 0x03da994bu;
@@ -323,18 +325,6 @@ __device__ __forceinline__ u140m sub2_p2_28(u140m a, u140m b, u140m c_in) {
     return r;
 }
 
-/* lam2 + 3p - x1 - (rx + p) == lam2 + 2p - x1 - rx (eliminates separate rx load) */
-__device__ __forceinline__ u140m sub2_p3_28(u140m a, u140m b, u140m rxp) {
-    u140m r;
-    int32_t c = 0, t;
-    t = (int32_t)a.v[0] + (int32_t)P3_0 - (int32_t)b.v[0] - (int32_t)rxp.v[0];     r.v[0] = (uint32_t)t & MASK28; c = t >> 28;
-    t = (int32_t)a.v[1] + (int32_t)P3_1 - (int32_t)b.v[1] - (int32_t)rxp.v[1] + c; r.v[1] = (uint32_t)t & MASK28; c = t >> 28;
-    t = (int32_t)a.v[2] + (int32_t)P3_2 - (int32_t)b.v[2] - (int32_t)rxp.v[2] + c; r.v[2] = (uint32_t)t & MASK28; c = t >> 28;
-    t = (int32_t)a.v[3] + (int32_t)P3_3 - (int32_t)b.v[3] - (int32_t)rxp.v[3] + c; r.v[3] = (uint32_t)t & MASK28; c = t >> 28;
-    r.v[4] = (uint32_t)((int32_t)a.v[4] + (int32_t)P3_4 - (int32_t)b.v[4] - (int32_t)rxp.v[4] + c);
-    return r;
-}
-
 __device__ __forceinline__ u140m sub_if_ge_p2(u140m a) {
     uint32_t d0, d1, d2, d3, d4, bw = 0u, t;
     t = a.v[0] - P2_0;      d0 = t & MASK28; bw = t >> 31;
@@ -444,6 +434,92 @@ __device__ __forceinline__ u140m mont_sqr28(u140m a) {
     r.v[3] = (uint32_t)t8 & MASK28;
     r.v[4] = shr28_u32(t8);
     return r;
+}
+
+/* Fused Montgomery squaring + shifted subtraction:
+ * Computes (a^2 * R^{-1}) + 3p - x1 - (rx + p) == lam^2 * R^{-1} + 2p - x1 - rx in 5x28-bit limbs
+ * by folding R * (3p - x1 - rxp) directly into mont_sqr28's four free high-column accumulators (t5..t8).
+ *
+ * Excess-borrow decomposition of 3p:
+ *   P3_EX0 + (P3_EX1 << 28) + (P3_EX2 << 56) + (P3_EX34 << 84) == 3 * p,
+ * with P3_EX0, P3_EX1, P3_EX2 > 2 * (2^28 - 1) so each limb bias b_i = P3_EXi - x1_i - rxp_i > 0
+ * is strictly positive in 32-bit unsigned arithmetic with zero carry/borrow propagation. */
+static constexpr uint32_t P3_EX0  = P3_0 + (2u << 28);
+static constexpr uint32_t P3_EX1  = P3_1 - 2u + (2u << 28);
+static constexpr uint32_t P3_EX2  = P3_2 - 2u + (2u << 28);
+static constexpr uint64_t P3_EX34 = (uint64_t)(P3_3 - 2u) | ((uint64_t)P3_4 << 28);
+static_assert(((uint64_t)P3_EX0 + ((uint64_t)P3_EX1 << 28)) ==
+              ((uint64_t)P3_0 + ((uint64_t)P3_1 << 28) + (2ULL << 56)),
+              "P3 excess low limbs mismatch");
+static_assert(((uint64_t)P3_EX2 + (P3_EX34 << 28) + 2ULL) ==
+              ((uint64_t)P3_2 + ((uint64_t)P3_3 << 28) + ((uint64_t)P3_4 << 56)),
+              "P3 excess high limbs mismatch");
+
+__device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rxp) {
+    uint32_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3], a4 = a.v[4];
+    uint32_t a0x2 = a0 << 1, a1x2 = a1 << 1, a2x2 = a2 << 1, a3x2 = a3 << 1;
+    uint64_t b0  = (uint64_t)(P3_EX0 - x1.v[0] - rxp.v[0]);
+    uint64_t b1  = (uint64_t)(P3_EX1 - x1.v[1] - rxp.v[1]);
+    uint64_t b2  = (uint64_t)(P3_EX2 - x1.v[2] - rxp.v[2]);
+    uint64_t s34 = (uint64_t)(x1.v[3] + rxp.v[3]) + ((uint64_t)(x1.v[4] + rxp.v[4]) << 28);
+    uint64_t b34 = P3_EX34 - s34;
+
+    uint64_t t0 = mul_wide_u32(a0, a0);
+    uint64_t t1 = mul_wide_u32(a0x2, a1);
+    uint64_t t2 = mad_wide_u32(a1, a1, mul_wide_u32(a0x2, a2));
+    uint64_t t3 = mad_wide_u32(a1x2, a2, mul_wide_u32(a0x2, a3));
+    uint64_t t4 = mad_wide_u32(a2, a2, mad_wide_u32(a1x2, a3, mul_wide_u32(a0x2, a4)));
+    uint64_t t5 = mad_wide_u32(a2x2, a3, mad_wide_u32(a1x2, a4, b0));
+    uint64_t t6 = mad_wide_u32(a3, a3, mad_wide_u32(a2x2, a4, b1));
+    uint64_t t7 = mad_wide_u32(a3x2, a4, b2);
+    uint64_t t8 = mad_wide_u32(a4, a4, b34);
+    auto red = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
+        uint32_t m = ((uint32_t)c0 * N0INV28) & MASK28;
+        c0 = mad_wide_u32(m, P0, c0);
+        c1 = mad_wide_u32(m, P1, add_u64_u32(c1, shr28_u32(c0)));
+        c2 = mad_wide_u32(m, P2, c2);
+        c3 = mad_wide_u32(m, P3, c3);
+        c4 = mad_wide_u32(m, P4, c4);
+    };
+    red(t0, t1, t2, t3, t4);
+    red(t1, t2, t3, t4, t5);
+    red(t2, t3, t4, t5, t6);
+    red(t3, t4, t5, t6, t7);
+    red(t4, t5, t6, t7, t8);
+    u140m r;
+    r.v[0] = (uint32_t)t5 & MASK28; t6 = add_u64_u32(t6, shr28_u32(t5));
+    r.v[1] = (uint32_t)t6 & MASK28; t7 = add_u64_u32(t7, shr28_u32(t6));
+    r.v[2] = (uint32_t)t7 & MASK28; t8 = add_u64_u32(t8, shr28_u32(t7));
+    r.v[3] = (uint32_t)t8 & MASK28;
+    r.v[4] = shr28_u32(t8);
+    return r;
+}
+
+/* Coherent L1D no-allocate + L2 evict_last streaming loads (sm_80+).
+ * Each WarpSpec CTA streams >=230.4 KiB of point state (7.5x the 30.5 KiB remaining L1D capacity at
+ * 97.5 KiB SMEM) while the 39.2-59.8 MB working set fits inside L2 (96 MB on RTX 5090).
+ * Bypassing L1D allocation while pinning L2 residency via L2::evict_last avoids both L1D tag/fill power
+ * and L1::no_allocate's default 1-way L2 eviction-first demotion, boosting SM clocks under board power caps. */
+__device__ __forceinline__ uint4 ws_ldg_stream_v4(const uint4 *p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 r;
+    asm("{\n\t.reg .b64 pol;\n\tcreatepolicy.fractional.L2::evict_last.b64 pol, 1.0;\n\tld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], pol;\n\t}"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint2 ws_ldg_stream_v2(const uint2 *p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint2 r;
+    asm("{\n\t.reg .b64 pol;\n\tcreatepolicy.fractional.L2::evict_last.b64 pol, 1.0;\n\tld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], pol;\n\t}"
+        : "=r"(r.x), "=r"(r.y) : "l"(p));
+    return r;
+#else
+    return *p;
+#endif
 }
 
 __device__ __forceinline__ u140m mont_reduce28(u140m a) {
@@ -762,7 +838,7 @@ __device__ __forceinline__ u140m ws_load_pref(
             return unpack_u140_lo16(lo, top4);
         }
         uint32_t pidx = p_off + (slot - WS_SH_PREF) * nthreads + wtid;
-        uint4 lo = pref_lo_buf[pidx];
+        uint4 lo = ws_ldg_stream_v4(pref_lo_buf + pidx);
         if constexpr (B_BANK == 7) {
             return unpack_u140_lo16(lo, (phr.r1 >> 24) & 0xfu);
         } else {
@@ -969,8 +1045,7 @@ __device__ __noinline__ SlowBankResult warpspec_slow_bank(
                 emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, x1, y1, max_events, events, counters);
             } else {
                 u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
-                u140m lam2 = mont_sqr28(lam);
-                u140m x3 = sub_if_ge_p(sub_if_ge_p2(sub2_p3_28(lam2, x1, rxp)));
+                u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
                 u140m y3 = sub_p_28(mont_mul28(lam, sub_p_28(x1, x3)), y1);
                 y3 = sub_if_ge_p(y3);
                 if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
@@ -1243,11 +1318,11 @@ void eccp131_walk_warpspec_kernel(
                     const uint32_t slot = dir ? i : (i - 1u);
                     const bool has_pref = (k + 1 < B_BANK);
 
-                    /* Issue L2 state loads onto LSU scoreboards BEFORE load_pref + di = mont_mul28(inv, prev)
-                     * so ~220+ cycles of IMAD.WIDE compute hide L2 load latency completely (PATTERN-18). */
-                    uint2 xy4 = xy4_buf[idx];
-                    uint4 xlo = x_lo_buf[idx];
-                    uint4 ylo = y_lo_buf[idx];
+                    /* Issue L1D-bypass + L2-evict_last state loads onto LSU scoreboards BEFORE load_pref +
+                     * di = mont_mul28(inv, prev) so ~240+ cycles of IMAD.WIDE compute hide L2 latency. */
+                    uint2 xy4 = ws_ldg_stream_v2(xy4_buf + idx);
+                    uint4 xlo = ws_ldg_stream_v4(x_lo_buf + idx);
+                    uint4 ylo = ws_ldg_stream_v4(y_lo_buf + idx);
 
                     u140m di;
                     if (has_pref) {
@@ -1267,8 +1342,7 @@ void eccp131_walk_warpspec_kernel(
                     }
 
                     u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
-                    u140m lam2 = mont_sqr28(lam);
-                    u140m x3 = sub_if_ge_p(sub_if_ge_p2(sub2_p3_28(lam2, x1, rxp)));
+                    u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
                     u140m y3 = sub_p_28(mont_mul28(lam, sub_p_28(x1, x3)), y1);
                     y3 = sub_if_ge_p(y3);
                     if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
@@ -1581,8 +1655,7 @@ void eccp131_walk_general_kernel(
             }
 
             u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
-            u140m lam2 = mont_sqr28(lam);
-            u140m x3 = sub_if_ge_p(sub_if_ge_p2(sub2_p3_28(lam2, x1, rxp)));
+            u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
             u140m y3 = sub_p_28(mont_mul28(lam, sub_p_28(x1, x3)), y1);
             y3 = sub_if_ge_p(y3);
             if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
@@ -1705,9 +1778,8 @@ __global__ void eccp131_escape_cycles_kernel(
         }
         u140m inv_dx = mont_inv28_divsteps_ee(dx_m);
         u140m lam_m = mont_mul28(sub_pre_28(ryp, cur_y), inv_dx);
-        u140m lam2_m = mont_sqr28(lam_m);
 
-        u140m x3_m = sub_if_ge_p(sub_if_ge_p2(sub2_p3_28(lam2_m, cur_x, rxp)));
+        u140m x3_m = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam_m, cur_x, rxp)));
         u140m y3_m = sub_p_28(mont_mul28(lam_m, sub_p_28(cur_x, x3_m)), cur_y);
         y3_m = sub_if_ge_p(y3_m);
         if (y3_m.v[4] >= P4) y3_m = sub_if_ge_p(y3_m);
