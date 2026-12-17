@@ -292,6 +292,105 @@ class EccP131SolverTests(unittest.TestCase):
                     (ref_after[0], ref_after[1], ref_after[4], ref_after[5]),
                 )
 
+            # Exercise mont_sqr_sub2_p3_28 at its b34 == UINT64_MAX (-1 mod 2^64) wrap-and-cancel
+            # ceiling ((x1_m >> 84) + ((rx_m + p) >> 84) == P3_EX34 + 1 == 0xdaa57cbd7b9c) across
+            # all 4 GPU call sites: General fallback, escape_cycles_kernel, WarpSpec slow bank,
+            # and WarpSpec am == FULL_MASK fast hot path (both nonzero lam and lam == 0).
+            p_f = s131.ECCP131_P
+            curve = s131.ECCP131_CURVE
+            inv_r140 = pow(1 << 140, -1, p_f)
+
+            def _pt_from_xm(xm_target: int) -> tuple[int, int]:
+                x_aff = (xm_target * inv_r140) % p_f
+                rhs = (pow(x_aff, 3, p_f) + curve.a * x_aff + curve.b) % p_f
+                self.assertEqual(pow(rhs, (p_f - 1) // 2, p_f), 1)
+                y_aff = pow(rhs, (p_f + 1) // 4, p_f)
+                if s131._to_mont(y_aff) & 1:
+                    y_aff = p_f - y_aff
+                return (x_aff, y_aff)
+
+            pt_x1 = _pt_from_xm(p_f - 2)
+            pt_rx1 = _pt_from_xm(p_f - 3)
+            pt_rx2 = _pt_from_xm(p_f - 4)
+            xm1 = s131._to_mont(pt_x1[0])
+            rxm1 = s131._to_mont(pt_rx1[0])
+            self.assertEqual((xm1 >> 84) + ((rxm1 + p_f) >> 84), 0xdaa57cbd7b9c)
+
+            p0 = curve.add(pt_x1, (pt_rx2[0], (-pt_rx2[1]) % p_f))
+            if s131._to_mont(p0[1]) & 1:
+                p0 = curve.add((pt_x1[0], (-pt_x1[1]) % p_f), (pt_rx2[0], (-pt_rx2[1]) % p_f))
+            self.assertEqual(s131._to_mont(p0[1]) & 1, 0)
+
+            j0 = (s131._to_mont(p0[0]) >> 32) & s131.TABLE_MASK
+            j1 = (xm1 >> 32) & s131.TABLE_MASK
+            j_zero = (j1 + 1) & s131.TABLE_MASK
+            self.assertEqual(len({j0, j1, j_zero}), 3)
+
+            custom_tbl = list(table)
+            custom_tbl[j0] = (pt_rx2[0], pt_rx2[1], 1, 0)
+            custom_tbl[j1] = (pt_rx1[0], pt_rx1[1], 1, 0)
+            custom_tbl[j_zero] = (pt_rx1[0], pt_x1[1], 1, 0)  # ry == y1 => lam == 0 & b34 == UINT64_MAX
+
+            pt_x2, _, _, j2, _ = s131._step_one_point(pt_x1, 1, 0, j1, custom_tbl, 32)
+            pt_xz, _, _, jz, _ = s131._step_one_point(pt_x1, 1, 0, j_zero, custom_tbl, 32)
+            self.assertEqual(s131._to_mont(pt_xz[0]), 5)
+            pt_x3, _, _, _, _ = s131._step_one_point(pt_x2, 1, 0, j2, custom_tbl, 32)
+            best_pt = min((pt_x1, pt_x2, pt_x3), key=lambda pt: s131._to_mont(pt[0]))
+            esc_pt = curve.add(best_pt, best_pt)
+            if s131._to_mont(esc_pt[1]) & 1:
+                esc_pt = (esc_pt[0], p_f - esc_pt[1])
+            esc_j = (s131._to_mont(esc_pt[0]) >> 32) & s131.TABLE_MASK
+
+            with mock.patch.object(s131, "build_eccp131_table", return_value=custom_tbl):
+                # (a) General fallback kernel (nonzero lam, lam == 0, and escape_cycles_kernel)
+                with s131.EccP131CudaSolver(w=32, num_threads=1, batch_per_thread=2,
+                                            init_walks=False) as s_gen:
+                    self.assertFalse(s_gen.is_warpspec)
+                    s_gen.set_slot_raw(0, pt_x1[0], pt_x1[1], seed_t=1, steps=0, active=1, branch_j=j1)
+                    s_gen.set_slot_raw(1, pt_x1[0], pt_x1[1], seed_t=2, steps=0, active=1, branch_j=j_zero)
+                    s_gen.step(1, auto_replace=False)
+                    st0, st1 = s_gen.get_walk_state(0), s_gen.get_walk_state(1)
+                    self.assertEqual((st0["x"], st0["y"], st0["branch_j"]), (pt_x2[0], pt_x2[1], j2))
+                    self.assertEqual((st1["x"], st1["y"], st1["branch_j"]), (pt_xz[0], pt_xz[1], jz))
+
+                    # Trigger escape_cycles_kernel across pt_x1 + custom_tbl[j1]
+                    s_gen.set_slot_raw(0, p0[0], p0[1], seed_t=3, steps=1, active=1,
+                                       branch_j=j0, snap_x=s131._snap_tag(xm1, j1))
+                    s_gen.set_slot_raw(1, pt_x1[0], pt_x1[1], seed_t=2, steps=0, active=0)
+                    s_gen.step(1, auto_replace=False)
+                    self.assertEqual(s_gen.cycle_escapes, 1)
+                    st_esc = s_gen.get_walk_state(0)
+                    self.assertEqual((st_esc["x"], st_esc["y"], st_esc["branch_j"]),
+                                     (esc_pt[0], esc_pt[1], esc_j))
+
+                # (b) WarpSpec slow bank (steps=0) and fast am == FULL_MASK hot loop (steps=20)
+                with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12,
+                                            init_walks=False) as s_ws:
+                    if s_ws.is_warpspec:
+                        _, _, (x_bg, y_bg) = s131.derive_start(77)
+                        # Slow bank (steps=0 => fr == 0)
+                        for idx in range(s_ws.total_walks):
+                            s_ws.set_slot_raw(idx, x_bg, y_bg, seed_t=100 + idx, steps=0, active=1)
+                        s_ws.set_slot_raw(0, pt_x1[0], pt_x1[1], seed_t=1, steps=0, active=1, branch_j=j1)
+                        s_ws.set_slot_raw(1, pt_x1[0], pt_x1[1], seed_t=2, steps=0, active=1, branch_j=j_zero)
+                        s_ws.step(1, auto_replace=False)
+                        st0, st1 = s_ws.get_walk_state(0), s_ws.get_walk_state(1)
+                        self.assertEqual((st0["x"], st0["y"], st0["branch_j"]), (pt_x2[0], pt_x2[1], j2))
+                        self.assertEqual((st1["x"], st1["y"], st1["branch_j"]), (pt_xz[0], pt_xz[1], jz))
+
+                        # Fast am == FULL_MASK hot loop (steps=20 > SNAP_WINDOW, both Bank 0 and Bank 1)
+                        for idx in range(s_ws.total_walks):
+                            s_ws.set_slot_raw(idx, x_bg, y_bg, seed_t=100 + idx, steps=20, active=1)
+                        s_ws.set_slot_raw(0, pt_x1[0], pt_x1[1], seed_t=1, steps=20, active=1, branch_j=j1)
+                        s_ws.set_slot_raw(1, pt_x1[0], pt_x1[1], seed_t=2, steps=20, active=1, branch_j=j_zero)
+                        s_ws.set_slot_raw(480 * 6, pt_x1[0], pt_x1[1], seed_t=3, steps=20, active=1, branch_j=j1)
+                        s_ws.set_slot_raw(480 * 6 + 1, pt_x1[0], pt_x1[1], seed_t=4, steps=20, active=1, branch_j=j_zero)
+                        s_ws.step(1, auto_replace=False)
+                        for slot_nj, slot_z in ((0, 1), (480 * 6, 480 * 6 + 1)):
+                            sn, sz = s_ws.get_walk_state(slot_nj), s_ws.get_walk_state(slot_z)
+                            self.assertEqual((sn["x"], sn["y"], sn["branch_j"]), (pt_x2[0], pt_x2[1], j2))
+                            self.assertEqual((sz["x"], sz["y"], sz["branch_j"]), (pt_xz[0], pt_xz[1], jz))
+
     def test_cuda_two_contexts_distinct_tables_isolated(self):
         """Creating solver B with a different table must not corrupt solver A."""
         if not self.has_cuda:

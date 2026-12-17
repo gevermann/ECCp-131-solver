@@ -516,11 +516,12 @@ __device__ __forceinline__ uint64_t ws_l2_evict_last_policy(void) {
 __device__ __forceinline__ uint4 ws_ldg_stream_v4(const uint4 *p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 r;
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
     uint64_t pol = ws_l2_evict_last_policy();
     asm volatile(
         "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(p), "l"(pol)
+        : "l"(gp), "l"(pol)
         : "memory"
     );
     return r;
@@ -532,11 +533,29 @@ __device__ __forceinline__ uint4 ws_ldg_stream_v4(const uint4 *p) {
 __device__ __forceinline__ uint2 ws_ldg_stream_v2(const uint2 *p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint2 r;
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
     uint64_t pol = ws_l2_evict_last_policy();
     asm volatile(
         "ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
         : "=r"(r.x), "=r"(r.y)
-        : "l"(p), "l"(pol)
+        : "l"(gp), "l"(pol)
+        : "memory"
+    );
+    return r;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ws_ldg_stream_u32(const uint32_t *p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t r;
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    uint64_t pol = ws_l2_evict_last_policy();
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(r)
+        : "l"(gp), "l"(pol)
         : "memory"
     );
     return r;
@@ -866,7 +885,7 @@ __device__ __forceinline__ u140m ws_load_pref(
             return unpack_u140_lo16(lo, (phr.r1 >> 24) & 0xfu);
         } else {
             if (slot == 5u) return unpack_u140_lo16(lo, (phr.r1 >> 24) & 0xfu);
-            return {{lo.x, lo.y, lo.z, lo.w, pref_hi_buf[pidx]}};
+            return {{lo.x, lo.y, lo.z, lo.w, ws_ldg_stream_u32(pref_hi_buf + pidx)}};
         }
     }
 }
