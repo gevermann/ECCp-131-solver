@@ -442,8 +442,11 @@ __device__ __forceinline__ u140m mont_sqr28(u140m a) {
  *
  * Excess-borrow decomposition of 3p:
  *   P3_EX0 + (P3_EX1 << 28) + (P3_EX2 << 56) + (P3_EX34 << 84) == 3 * p,
- * with P3_EX0, P3_EX1, P3_EX2 > 2 * (2^28 - 1) so each limb bias b_i = P3_EXi - x1_i - rxp_i > 0
- * is strictly positive in 32-bit unsigned arithmetic with zero carry/borrow propagation. */
+ * with P3_EX0, P3_EX1, P3_EX2 > 2 * (2^28 - 1) so each low limb bias b_i = P3_EXi - x1_i - rxp_i > 0
+ * is strictly positive in 32-bit unsigned arithmetic with no inter-limb borrow chain across b0..b2.
+ * Note: at the max canonical top-limb ceiling (x1 >> 84) + (rxp >> 84) == P3_EX34 + 1 (x1 < p, rxp < 2p),
+ * b34 wraps to UINT64_MAX (-1 mod 2^64) and cancels bit-exactly mod 2^64 against shr28_u32(t7) >= 1
+ * in t8 = add_u64_u32(t8, shr28_u32(t7)) before the final 60-bit extraction (t8 & MASK28, shr28_u32(t8)). */
 static constexpr uint32_t P3_EX0  = P3_0 + (2u << 28);
 static constexpr uint32_t P3_EX1  = P3_1 - 2u + (2u << 28);
 static constexpr uint32_t P3_EX2  = P3_2 - 2u + (2u << 28);
@@ -496,15 +499,30 @@ __device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rx
 }
 
 /* Coherent L1D no-allocate + L2 evict_last streaming loads (sm_80+).
- * Each WarpSpec CTA streams >=230.4 KiB of point state (7.5x the 30.5 KiB remaining L1D capacity at
- * 97.5 KiB SMEM) while the 39.2-59.8 MB working set fits inside L2 (96 MB on RTX 5090).
- * Bypassing L1D allocation while pinning L2 residency via L2::evict_last avoids both L1D tag/fill power
- * and L1::no_allocate's default 1-way L2 eviction-first demotion, boosting SM clocks under board power caps. */
+ * At B = 12, each WarpSpec CTA streams 225.0 KiB (230.4 KB) of point state (7.4x the 30.5 KiB
+ * remaining L1D capacity at 97.5 KiB SMEM; 187.5-337.5 KiB across B = 10..18) while the
+ * 37.4-55.4 MiB (39.2-58.1 MB across B = 12..16 on 81,600 threads) hot working set fits inside
+ * L2 (96 MiB on RTX 5090). Bypassing L1D allocation while pinning L2 residency via L2::evict_last
+ * avoids both L1D tag/fill power and L1::no_allocate's default 1-way L2 eviction-first demotion,
+ * boosting SM clocks under board power caps. */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+__device__ __forceinline__ uint64_t ws_l2_evict_last_policy(void) {
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+#endif
+
 __device__ __forceinline__ uint4 ws_ldg_stream_v4(const uint4 *p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint4 r;
-    asm("{\n\t.reg .b64 pol;\n\tcreatepolicy.fractional.L2::evict_last.b64 pol, 1.0;\n\tld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], pol;\n\t}"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    uint64_t pol = ws_l2_evict_last_policy();
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+        : "l"(p), "l"(pol)
+        : "memory"
+    );
     return r;
 #else
     return *p;
@@ -514,8 +532,13 @@ __device__ __forceinline__ uint4 ws_ldg_stream_v4(const uint4 *p) {
 __device__ __forceinline__ uint2 ws_ldg_stream_v2(const uint2 *p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint2 r;
-    asm("{\n\t.reg .b64 pol;\n\tcreatepolicy.fractional.L2::evict_last.b64 pol, 1.0;\n\tld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], pol;\n\t}"
-        : "=r"(r.x), "=r"(r.y) : "l"(p));
+    uint64_t pol = ws_l2_evict_last_policy();
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        : "=r"(r.x), "=r"(r.y)
+        : "l"(p), "l"(pol)
+        : "memory"
+    );
     return r;
 #else
     return *p;

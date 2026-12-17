@@ -36,7 +36,11 @@ Board power / clocks: avg 599.95 W (598.1..601.4 W) | temp avg 70.4 C (68..72 C)
 
 --------------------------------------------------------------------------------
 2. 600 W Configuration Sweep (20 s warmup + 30 s measured per B) + Sanitizers
-   Command: python3 -O -u eccp131_solver.py --bench --warmup-seconds 20 --seconds 30
+   Sweep command:
+     python3 -O -u eccp131_solver.py --bench --warmup-seconds 20 --seconds 30
+   Sanitizer commands (WarpSpec B=12/14 + General + Shamir DP refills + 4-cycle escapes):
+     compute-sanitizer --tool racecheck --error-exitcode=1 python3 -O -u -c 'import itertools, eccp131_solver as m; pre = m.replay_walk_fast(1, 335870, m.build_eccp131_table(), w=32); s1 = m.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12, rng_t=itertools.count(101).__next__); s1.step(32); s1.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s1.step(12); assert s1.cycle_escapes >= 1; s1.close(); s2 = m.EccP131CudaSolver(w=7, num_threads=480, batch_per_thread=12, rng_t=itertools.count(202).__next__); assert s2.step(24); s2.close(); s3 = m.EccP131CudaSolver(w=20, num_threads=480, batch_per_thread=14, rng_t=itertools.count(303).__next__); s3.step(24); s3.close(); s4 = m.EccP131CudaSolver(w=32, num_threads=128, batch_per_thread=8, rng_t=itertools.count(404).__next__); s4.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s4.step(12); assert s4.cycle_escapes >= 1; s4.close(); s5 = m.EccP131CudaSolver(w=7, num_threads=128, batch_per_thread=8, rng_t=itertools.count(505).__next__); assert s5.step(24); s5.close(); print("SANITIZER WORKLOAD COMPLETE")'
+     compute-sanitizer --tool synccheck --error-exitcode=1 python3 -O -u -c '<same workload>'
 --------------------------------------------------------------------------------
 PASS [ECCP131-CUDA] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)
 PASS [ECCP131-CUDA WarpSpec 15+1 M=3] sampled 7/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference
