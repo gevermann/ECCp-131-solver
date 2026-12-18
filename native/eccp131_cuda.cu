@@ -503,9 +503,9 @@ __device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rx
  * At B = 12, each WarpSpec CTA streams 225.0 KiB (230.4 KB) of point state (7.4x the 30.5 KiB
  * remaining L1D capacity at 97.5 KiB SMEM; 187.5-337.5 KiB across B = 10..18) while the
  * 37.4-55.4 MiB (39.2-58.1 MB across B = 12..16 on 81,600 threads) hot working set fits inside
- * L2 (96 MiB on RTX 5090). Bypassing L1D allocation while pinning L2 residency via L2::evict_last
- * avoids both L1D tag/fill power and L1::no_allocate's default 1-way L2 eviction-first demotion,
- * boosting SM clocks under board power caps. */
+ * L2 (96 MiB on RTX 5090). Bypassing L1D allocation while prioritizing L2 residency via the
+ * L2::evict_last eviction-priority hint avoids both L1D tag/fill power and L1::no_allocate's default
+ * 1-way L2 eviction-first demotion, boosting SM clocks under board power caps. */
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ uint64_t ws_l2_evict_last_policy(void) {
     uint64_t pol;

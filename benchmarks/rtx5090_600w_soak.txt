@@ -39,9 +39,9 @@ Board power / clocks: avg 599.95 W (598.1..601.4 W) | temp avg 70.4 C (68..72 C)
    Sweep command:
      python3 -O -u eccp131_solver.py --bench --warmup-seconds 20 --seconds 30
    Sanitizer command (WarpSpec B=12/14 + General + fast/slow DP flush + Shamir DP refills + 4-cycle escapes):
-     for tool in racecheck synccheck; do
+     (set -e; for tool in racecheck synccheck; do
        compute-sanitizer --tool "$tool" --error-exitcode=1 python3 -u -c 'import itertools, sys, eccp131_solver as m; pre = m.replay_walk_fast(1, 335870, m.build_eccp131_table(), w=32); s1 = m.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12, rng_t=itertools.count(101).__next__); s1.step(32); s1.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s1.step(12); s2 = m.EccP131CudaSolver(w=11, num_threads=480, batch_per_thread=12, rng_t=itertools.count(202).__next__); d2 = s2.step(48); s3 = m.EccP131CudaSolver(w=20, num_threads=480, batch_per_thread=14, rng_t=itertools.count(303).__next__); s3.step(24); s4 = m.EccP131CudaSolver(w=32, num_threads=128, batch_per_thread=8, rng_t=itertools.count(404).__next__); s4.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s4.step(12); s5 = m.EccP131CudaSolver(w=7, num_threads=128, batch_per_thread=8, rng_t=itertools.count(505).__next__); d5 = s5.step(24); ok = (s1.cycle_escapes >= 1 and len(d2) >= 1 and s4.cycle_escapes >= 1 and len(d5) >= 1); [s.close() for s in (s1, s2, s3, s4, s5)]; ok or sys.exit("sanitizer check failed"); print("SANITIZER WORKLOAD COMPLETE")'
-     done
+     done)
 --------------------------------------------------------------------------------
 PASS [ECCP131-CUDA] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)
 PASS [ECCP131-CUDA WarpSpec 15+1 M=3] sampled 7/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference
