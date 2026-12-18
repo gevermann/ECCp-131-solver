@@ -88,16 +88,19 @@ class SmiMonitor:
     def _reader(self) -> None:
         if self._proc.stdout is None:
             return
-        for line in self._proc.stdout:
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                sample = _parse_smi_csv_row(s)
-            except ValueError:
-                continue
-            with self._lock:
-                self._samples.append(sample)
+        try:
+            for line in self._proc.stdout:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    sample = _parse_smi_csv_row(s)
+                except ValueError:
+                    continue
+                with self._lock:
+                    self._samples.append(sample)
+        except (ValueError, OSError):
+            return
 
     def drain(self) -> list[tuple[float, int, int, str]]:
         with self._lock:
@@ -116,12 +119,12 @@ class SmiMonitor:
             except Exception:
                 pass
         finally:
+            self._thr.join(timeout=1)
             if self._proc.stdout is not None:
                 try:
                     self._proc.stdout.close()
                 except Exception:
                     pass
-            self._thr.join(timeout=1)
 
 
 def _format_window_label(sec: float, upper: bool = False) -> str:
