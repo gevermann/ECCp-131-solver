@@ -26,10 +26,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import eccp131_solver as m
 
 
-def sample_smi_once() -> tuple[float, int, int, str]:
+def _default_smi_gpu_target() -> str:
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if vis:
+        first = vis.split(",")[0].strip()
+        if first and first != "-1":
+            return first
+    return "0"
+
+
+def sample_smi_once(gpu_target: str | None = None) -> tuple[float, int, int, str]:
+    target = _default_smi_gpu_target() if gpu_target is None else str(gpu_target)
     out = subprocess.check_output(
         [
             "nvidia-smi",
+            "-i",
+            target,
             "--query-gpu=power.draw,temperature.gpu,clocks.current.sm,pstate",
             "--format=csv,noheader,nounits",
         ],
@@ -41,12 +53,15 @@ def sample_smi_once() -> tuple[float, int, int, str]:
 
 
 class SmiMonitor:
-    def __init__(self, interval_sec: int = 2):
+    def __init__(self, interval_sec: int = 2, gpu_target: str | None = None):
+        target = _default_smi_gpu_target() if gpu_target is None else str(gpu_target)
         self._lock = threading.Lock()
         self._samples: list[tuple[float, int, int, str]] = []
         self._proc = subprocess.Popen(
             [
                 "nvidia-smi",
+                "-i",
+                target,
                 "--query-gpu=power.draw,temperature.gpu,clocks.current.sm,pstate",
                 "--format=csv,noheader,nounits",
                 "-l",
@@ -97,8 +112,11 @@ class SmiMonitor:
 def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
              batch_per_thread: int = 12, w: int = m.DEFAULT_DP_WIDTH,
              dp_format: str = "binary") -> None:
-    if not math.isfinite(prewarm_sec) or not math.isfinite(measure_sec) or prewarm_sec <= 0.0 or measure_sec <= 0.0:
-        raise ValueError("prewarm_sec and measure_sec must be finite and > 0")
+    if (isinstance(prewarm_sec, bool) or not isinstance(prewarm_sec, (int, float)) or
+            isinstance(measure_sec, bool) or not isinstance(measure_sec, (int, float)) or
+            not math.isfinite(prewarm_sec) or not math.isfinite(measure_sec) or
+            prewarm_sec <= 0.0 or measure_sec <= 0.0):
+        raise ValueError("prewarm_sec and measure_sec must be finite numbers > 0")
     if dp_format not in ("binary", "jsonl"):
         raise ValueError("dp_format must be 'binary' or 'jsonl'")
     table = m.build_eccp131_table()
@@ -144,16 +162,18 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                             m_dps = 0
                             target_end = phase_t0 + m_idx * min_sec
 
-                            while time.perf_counter() < target_end:
+                            while True:
                                 dps_batch = s.step(k_steps, auto_replace=True)
                                 m_exp += s.total_walks * k_steps
                                 m_dps += len(dps_batch)
+                                if time.perf_counter() >= target_end:
+                                    break
 
                             samples = mon.drain()
                             if not samples:
                                 samples = [sample_smi_once()]
                             sink.flush()
-                            m_dt = time.perf_counter() - m_t0
+                            m_dt = max(1e-9, time.perf_counter() - m_t0)
                             m_steps = s.steps_done - m_steps0
                             m_esc = s.cycle_escapes - m_esc0
                             rate_b = (m_steps / m_dt) / 1e9
@@ -183,7 +203,7 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                             )
 
                         sink.flush()
-                        tot_dt = time.perf_counter() - phase_t0
+                        tot_dt = max(1e-9, time.perf_counter() - phase_t0)
                         tot_steps = s.steps_done - phase_steps0
                         tot_esc = s.cycle_escapes - phase_esc0
                         tot_rate_b = (tot_steps / tot_dt) / 1e9
@@ -223,43 +243,53 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                     t_ck0 = time.perf_counter()
                     s.save_slot_checkpoint(slot_ckpt_path)
                     save_ms = (time.perf_counter() - t_ck0) * 1000.0
-                    st_probe = s.get_walk_state(0)
-                    # Mutate slot 0 before reload so load_slot_checkpoint genuinely verifies
-                    # both pending-patch clearing and H2D device buffer restoration.
-                    s.set_slot_raw(0, m.ECCP131_P_POINT[0], m.ECCP131_P_POINT[1],
-                                   seed_t=st_probe["t"] ^ 1, steps=0, active=0)
+                    probe_ids = sorted({0, 1, min(31, s.total_walks - 1),
+                                        min(479, s.total_walks - 1), min(480, s.total_walks - 1),
+                                        s.total_walks // 2, s.total_walks - 1})
+                    st_probes = {idx: s.get_walk_state(idx) for idx in probe_ids}
+                    # Mutate sampled slots across CTAs/banks before reload so load_slot_checkpoint
+                    # verifies both pending-patch clearing and H2D device buffer restoration.
+                    for idx in probe_ids:
+                        s.set_slot_raw(idx, m.ECCP131_P_POINT[0], m.ECCP131_P_POINT[1],
+                                       seed_t=st_probes[idx]["t"] ^ 1, steps=0, active=0)
                     t_ld0 = time.perf_counter()
                     s.load_slot_checkpoint(slot_ckpt_path)
                     load_ms = (time.perf_counter() - t_ld0) * 1000.0
-                    if s.get_walk_state(0) != st_probe:
-                        raise RuntimeError("Slot checkpoint round-trip mismatch")
+                    for idx in probe_ids:
+                        if s.get_walk_state(idx) != st_probes[idx]:
+                            raise RuntimeError(f"Slot checkpoint round-trip mismatch on slot {idx}")
                     slot_ckpt_mb = os.path.getsize(slot_ckpt_path) / (1024.0 * 1024.0)
                 finally:
                     mon.close()
 
+        pre_dp_bytes = os.path.getsize(ckpt_path)
+        # Reopen via AsyncDpSink to stream-verify every record & curve point on disk,
+        # and verify post-recovery file size matches pre-recovery byte-for-byte (0 discarded tails).
+        with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path,
+                           track_collisions=False, checkpoint_format=dp_format) as ver_sink:
+            recovered_recs = ver_sink.recovered_records
         dp_file_bytes = os.path.getsize(ckpt_path)
+        if dp_file_bytes != pre_dp_bytes:
+            raise RuntimeError(
+                f"DP checkpoint truncated during verification ({pre_dp_bytes} -> {dp_file_bytes} B)"
+            )
         if dp_format == "binary":
             hdr_sz = m._DPBIN_HDR_STRUCT.size
             rec_sz = m._DPBIN_REC_STRUCT.size
             if dp_file_bytes < hdr_sz or (dp_file_bytes - hdr_sz) % rec_sz != 0:
                 raise RuntimeError(f"Invalid binary DP checkpoint byte size: {dp_file_bytes}")
             valid_recs = (dp_file_bytes - hdr_sz) // rec_sz
-            # Reopen via AsyncDpSink to stream-verify every CRC & curve point on disk
-            with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path,
-                               track_collisions=False, checkpoint_format="binary"):
-                pass
         else:
-            valid_recs = 0
-            with open(ckpt_path, "rb") as fh:
-                for line in fh:
-                    rec = json.loads(line.decode("utf-8"))
-                    if not {"t", "steps", "x", "y"}.issubset(rec):
-                        raise RuntimeError("Corrupt JSONL record in soak checkpoint")
-                    valid_recs += 1
-        if valid_recs != sink.processed:
-            raise RuntimeError(f"DP record count mismatch: {valid_recs} vs {sink.processed}")
+            valid_recs = recovered_recs
+        if valid_recs != recovered_recs or valid_recs != sink.processed:
+            raise RuntimeError(
+                f"DP record count mismatch: size_recs={valid_recs}, recovered={recovered_recs}, processed={sink.processed}"
+            )
 
-        var_pct = 50.0 * (meas["max_rate_b"] - meas["min_rate_b"]) / meas["rate_b"]
+        var_pct = (
+            50.0 * (meas["max_rate_b"] - meas["min_rate_b"]) / meas["rate_b"]
+            if meas["rate_b"] > 0.0 else 0.0
+        )
         print("\n=== STEADY-STATE 5-MINUTE PRODUCTION SUMMARY ===", flush=True)
         print(
             f"Sustained raw rate  : {meas['rate_b']:.3f} B steps/s "

@@ -2732,6 +2732,7 @@ int eccp131_cuda_import_slots(
         uint32_t active = (xy4.y >> 24) & 1u;
         if (active != 0u) {
             if (steps_i >= max_len) return -2;
+            if ((ym.v[0] & 1u) != 0u) return -2; /* active negation-map points have canonical even y_m */
             if (!host_u140_on_curve(&xm, &ym)) return -2;
         }
     }
@@ -2777,6 +2778,7 @@ int eccp131_cuda_set_slot(
     if (active > 1u) return -1;
     if (active != 0u && steps >= ctx->params.max_len) return -1;
     if (!host_u140_lt_p(x_m) || !host_u140_lt_p(y_m)) return -1;
+    if (active != 0u && (((y_m->v[0] & 1u) != 0u) || !host_u140_on_curve(x_m, y_m))) return -1;
 
     SlotPatch131 p;
     memset(&p, 0, sizeof(SlotPatch131));

@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import deque
 import argparse
 import ctypes
+import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -625,6 +626,118 @@ def _write_all_unbuffered(fh, data: bytes) -> None:
         written += n
 
 
+def _read_exact(fh, n: int) -> bytes:
+    """Looping read of up to n bytes from raw/buffered streams so partial syscalls
+    (e.g. on network filesystems or pipes) cannot masquerade as premature EOF."""
+    if n <= 0:
+        return b""
+    chunks: list[bytes] = []
+    rem = n
+    while rem > 0:
+        part = fh.read(rem)
+        if not part:
+            break
+        chunks.append(part)
+        rem -= len(part)
+    return b"".join(chunks)
+
+
+def _read_into_exact(fh, dst: bytearray) -> int:
+    """Looping read covering the entire destination buffer (including buffers >2 GiB)
+    until full or true EOF."""
+    mv = memoryview(dst)
+    off = 0
+    total = len(mv)
+    while off < total:
+        step = min(total - off, 1 << 28)
+        if hasattr(fh, "readinto"):
+            n = fh.readinto(mv[off:off + step])
+        else:
+            part = fh.read(step)
+            n = len(part) if part else 0
+            if n:
+                mv[off:off + n] = part
+        if not n:
+            break
+        off += n
+    return off
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    """Best-effort fsync of the parent directory after atomic os.replace()."""
+    if not hasattr(os, "O_RDONLY"):
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dfd = None
+    try:
+        dfd = os.open(str(path.parent), flags)
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
+def _is_torn_dp_json_prefix(raw: bytes) -> bool:
+    """Return True iff ``raw`` (at least 2 bytes, e.g. ``b'{\"'``) is a strict ASCII
+    prefix of a canonical ``{\"t\": <uint>, \"steps\": <uint>, \"x\": <uint>, \"y\": <uint>}``
+    JSONL record interrupted mid-write."""
+    if len(raw) < 2 or not all(0x20 <= b <= 0x7E for b in raw):
+        return False
+    s = raw.decode("ascii")
+    n = len(s)
+    pos = 0
+
+    def _match_lit(lit: str) -> tuple[bool, bool]:
+        nonlocal pos
+        rem = n - pos
+        if rem <= len(lit):
+            ok = lit.startswith(s[pos:])
+            pos = n
+            return ok, True
+        if not s.startswith(lit, pos):
+            return False, True
+        pos += len(lit)
+        return True, False
+
+    def _match_opt_space_and_uint() -> tuple[bool, bool]:
+        nonlocal pos
+        if pos < n and s[pos] == " ":
+            pos += 1
+        if pos == n:
+            return True, True
+        start = pos
+        while pos < n and "0" <= s[pos] <= "9":
+            pos += 1
+        if pos == start:
+            return False, True
+        return True, (pos == n)
+
+    for idx_key, lit in enumerate(('{"t":', ',"steps":', ',"x":', ',"y":')):
+        if idx_key > 0:
+            if s[pos] != ",":
+                return False
+            pos += 1
+            if pos == n:
+                return True
+            if s[pos] == " ":
+                pos += 1
+                if pos == n:
+                    return True
+            lit = lit[1:]
+        ok, done = _match_lit(lit)
+        if not ok or done:
+            return ok
+        ok, done = _match_opt_space_and_uint()
+        if not ok or done:
+            return ok
+    return False
+
+
 def _solver_config_digest(w: int, q_point: tuple[int, int], tag: bytes, table: tuple) -> bytes:
     """Deterministic 32-byte SHA-256 digest binding walk parameters, target Q, tag, and walk table."""
     tag_b = bytes(tag)
@@ -691,10 +804,13 @@ class AsyncDpSink:
         self.solution: int | None = None
         self.error: BaseException | None = None
         self.processed = 0
+        self.recovered_records = 0
+        self.rollback_failed = False
         self.unprocessed_dps: list[dict] = []
         self._q: queue.Queue = queue.Queue(maxsize=max_queue_batches)
         self._submit_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        self._fsync_lock = threading.Lock()
         self._closed = False
         self._failed = False
         # Open checkpoint synchronously, exclusively locked, and unbuffered so
@@ -709,7 +825,7 @@ class AsyncDpSink:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if checkpoint_format == "auto" and self.checkpoint_format == "jsonl":
                     fh.seek(0)
-                    if fh.read(len(_DPBIN_MAGIC)) == _DPBIN_MAGIC:
+                    if _read_exact(fh, len(_DPBIN_MAGIC)) == _DPBIN_MAGIC:
                         self.checkpoint_format = "binary"
                 if self.checkpoint_format == "binary":
                     self._recover_and_load_binary_checkpoint(fh)
@@ -733,8 +849,8 @@ class AsyncDpSink:
         crc = zlib.crc32(body) & UINT32_MAX
         return _DPBIN_HDR_STRUCT.pack(_DPBIN_MAGIC, self.w, WALK_CONFIG_MAGIC, self._cfg_digest[:8], crc)
 
-    def _pack_dpbin_record(self, rec: object) -> bytes:
-        dp = self._validate_checkpoint_dp(rec)
+    @staticmethod
+    def _pack_validated_dpbin_record(dp: dict) -> bytes:
         t = dp["t"]
         steps = dp["steps"]
         x = dp["x"]
@@ -746,6 +862,9 @@ class AsyncDpSink:
         hi6 = ((x >> 128) & 0x7) | (((y >> 128) & 0x7) << 3)
         crc26 = (zlib.crc32(_DPBIN_CRC_INPUT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6)) & UINT32_MAX) >> 6
         return _DPBIN_REC_STRUCT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6 | (crc26 << 6))
+
+    def _pack_dpbin_record(self, rec: object) -> bytes:
+        return self._pack_validated_dpbin_record(self._validate_checkpoint_dp(rec))
 
     @staticmethod
     def _unpack_dpbin_record(raw52: bytes) -> tuple[bool, dict | None]:
@@ -775,9 +894,10 @@ class AsyncDpSink:
             return
 
         fh.seek(0)
-        hdr_raw = fh.read(hdr_sz)
+        hdr_raw = _read_exact(fh, hdr_sz)
         if len(hdr_raw) < hdr_sz:
-            if len(hdr_raw) >= len(_DPBIN_MAGIC) and hdr_raw == exp_hdr[:len(hdr_raw)]:
+            if (file_sz < hdr_sz and len(hdr_raw) == file_sz and
+                    len(hdr_raw) >= len(_DPBIN_MAGIC) and hdr_raw == exp_hdr[:len(hdr_raw)]):
                 fh.truncate(0)
                 fh.seek(0)
                 _write_all_unbuffered(fh, exp_hdr)
@@ -792,7 +912,8 @@ class AsyncDpSink:
                 raise ValueError(f"Invalid or corrupt binary DP header in {self.checkpoint_path}")
             raise ValueError(
                 f"Binary DP checkpoint config mismatch in {self.checkpoint_path} "
-                f"(file w={fw}, walk_cfg={fcfg:#x}; solver w={self.w}, walk_cfg={WALK_CONFIG_MAGIC:#x})"
+                f"(file w={fw}, walk_cfg={fcfg:#x}, cfg={fhash.hex()}; "
+                f"solver w={self.w}, walk_cfg={WALK_CONFIG_MAGIC:#x}, cfg={self._cfg_digest[:8].hex()})"
             )
 
         valid_end = hdr_sz
@@ -802,6 +923,7 @@ class AsyncDpSink:
         chunk_bytes = rec_sz * 1024
 
         def _record_valid_dp(rec: dict) -> None:
+            self.recovered_records += 1
             if not self.track_collisions:
                 return
             prev = self.dp_table.get(rec["x"])
@@ -861,8 +983,8 @@ class AsyncDpSink:
                 self.solution = sol
 
     def _validate_checkpoint_dp(self, rec: object) -> dict:
-        if not isinstance(rec, dict) or not {"t", "steps", "x", "y"}.issubset(rec):
-            raise ValueError("missing DP fields")
+        if not isinstance(rec, dict) or len(rec) != 4 or not {"t", "steps", "x", "y"}.issubset(rec):
+            raise ValueError("missing or unexpected DP fields")
         t = rec["t"]
         steps = rec["steps"]
         x = rec["x"]
@@ -881,17 +1003,19 @@ class AsyncDpSink:
         return rec
 
     def _recover_and_load_checkpoint(self, fh) -> None:
-        """Stream-validate persisted JSONL records in bounded 64 KiB chunks, truncate
-        any torn trailing crash record, normalize a complete newline-less final DP,
+        """Stream-validate persisted JSONL records in bounded 64 KiB chunks (<1 MB peak
+        traced Python memory, 64 KiB per-line cap), repair torn trailing crash records
+        without modifying foreign files, normalize a complete newline-less final DP,
         and when track_collisions=True, reload valid DPs into dp_table."""
         fh.seek(0)
         buf = bytearray()
         valid_end = 0
         line_no = 0
-        max_record_bytes = 1 << 20
+        max_record_bytes = 65536
         collisions: list[tuple[dict, dict]] = []
 
         def _record_valid_dp(rec: dict) -> None:
+            self.recovered_records += 1
             if not self.track_collisions:
                 return
             prev = self.dp_table.get(rec["x"])
@@ -908,6 +1032,10 @@ class AsyncDpSink:
                 nl = buf.find(b"\n")
                 if nl < 0:
                     break
+                if nl + 1 > max_record_bytes:
+                    raise ValueError(
+                        f"Oversized JSONL record (>64 KiB) at line {line_no + 1} of {self.checkpoint_path}"
+                    )
                 raw_line = bytes(buf[:nl + 1])
                 del buf[:nl + 1]
                 line_no += 1
@@ -931,7 +1059,7 @@ class AsyncDpSink:
 
             if len(buf) > max_record_bytes:
                 raise ValueError(
-                    f"Oversized JSONL record (>1 MiB) at line {line_no + 1} of {self.checkpoint_path}"
+                    f"Oversized JSONL record (>64 KiB) at line {line_no + 1} of {self.checkpoint_path}"
                 )
             if not chunk:
                 if buf:
@@ -939,16 +1067,23 @@ class AsyncDpSink:
                     buf.clear()
                     line_no += 1
                     if not raw_line.strip():
-                        fh.truncate(valid_end)
+                        if self.recovered_records > 0:
+                            fh.truncate(valid_end)
+                        else:
+                            raise ValueError(
+                                f"Corrupt or foreign JSONL checkpoint in {self.checkpoint_path}"
+                            )
                     else:
                         try:
                             rec_obj = json.loads(raw_line.decode("utf-8"))
                         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                            if valid_end == 0 and not raw_line.lstrip().startswith(b"{"):
+                            if self.recovered_records > 0 or (
+                                    valid_end == 0 and _is_torn_dp_json_prefix(raw_line)):
+                                fh.truncate(valid_end)
+                            else:
                                 raise ValueError(
                                     f"Corrupt or foreign JSONL checkpoint in {self.checkpoint_path}"
                                 ) from exc
-                            fh.truncate(valid_end)
                         else:
                             try:
                                 rec = self._validate_checkpoint_dp(rec_obj)
@@ -996,6 +1131,41 @@ class AsyncDpSink:
                         if self._failed:
                             raise self.error if self.error is not None else RuntimeError("AsyncDpSink failed")
 
+    @staticmethod
+    def _safe_file_end(fh, fallback: int) -> int:
+        try:
+            fh.seek(0, os.SEEK_END)
+            return int(fh.tell())
+        except BaseException:
+            pass
+        if hasattr(fh, "fileno"):
+            try:
+                return int(os.fstat(fh.fileno()).st_size)
+            except BaseException:
+                pass
+        if hasattr(fh, "getvalue"):
+            try:
+                return len(fh.getvalue())
+            except BaseException:
+                pass
+        return fallback
+
+    def _apply_dp_in_memory(self, dp: dict) -> None:
+        if self.on_dp is not None:
+            self.on_dp(dict(dp))
+        if self.track_collisions:
+            prev = self.dp_table.get(dp["x"])
+            if prev is not None and prev["t"] != dp["t"]:
+                sol = solve_collision(
+                    prev, dp, self.table, self.w,
+                    q_point=self.q_point, tag=self.tag,
+                    start_overrides=self.start_overrides,
+                )
+                if sol is not None:
+                    self.solution = sol
+            else:
+                self.dp_table[dp["x"]] = dp
+
     def _run(self) -> None:
         fh = self._fh
         try:
@@ -1010,61 +1180,116 @@ class AsyncDpSink:
                     continue
                 batch_exc: BaseException | None = None
                 try:
-                    pending_records: list[tuple[int, bytes]] = []
-                    fail_idx: int | None = None
-                    is_bin = (self.checkpoint_format == "binary")
-                    for idx, dp in enumerate(batch):
-                        try:
-                            if fh is not None:
-                                rec_bytes = self._pack_dpbin_record(dp) if is_bin else (json.dumps(dp) + "\n").encode("utf-8")
-                            else:
-                                rec_bytes = None
-                            if self.on_dp is not None:
-                                self.on_dp(dict(dp))
-                            if self.track_collisions:
-                                prev = self.dp_table.get(dp["x"])
-                                if prev is not None and prev["t"] != dp["t"]:
-                                    sol = solve_collision(
-                                        prev, dp, self.table, self.w,
-                                        q_point=self.q_point, tag=self.tag,
-                                        start_overrides=self.start_overrides,
-                                    )
-                                    if sol is not None:
-                                        self.solution = sol
+                    if fh is None:
+                        for idx, dp in enumerate(batch):
+                            try:
+                                self._apply_dp_in_memory(dp)
+                                self.processed += 1
+                            except BaseException as exc:
+                                self.unprocessed_dps.extend(batch[idx:])
+                                batch_exc = exc
+                                break
+                    else:
+                        is_bin = (self.checkpoint_format == "binary")
+                        staged: list[tuple[int, dict, bytes, int]] = []
+                        cum_bytes = 0
+                        val_fail_idx: int | None = None
+                        for idx, raw_dp in enumerate(batch):
+                            try:
+                                dp = self._validate_checkpoint_dp(raw_dp)
+                                if is_bin:
+                                    rec_bytes = self._pack_validated_dpbin_record(dp)
                                 else:
-                                    self.dp_table[dp["x"]] = dp
-                            if rec_bytes is not None:
-                                pending_records.append((idx, rec_bytes))
-                            self.processed += 1
-                        except BaseException as exc:
-                            fail_idx = idx
-                            batch_exc = exc
-                            break
-                    if fh is not None and pending_records:
-                        start_pos: int | None = None
-                        try:
-                            fh.seek(0, os.SEEK_END)
-                            start_pos = fh.tell()
-                        except OSError:
-                            start_pos = None
-                        try:
-                            payload = b"".join(rec_b for _, rec_b in pending_records)
-                            _write_all_unbuffered(fh, payload)
-                            fh.flush()
-                        except BaseException as exc:
-                            # Roll back any partial write so checkpoint stays well-formed on retry.
-                            if start_pos is not None:
+                                    rec_bytes = (
+                                        json.dumps({"t": dp["t"], "steps": dp["steps"], "x": dp["x"], "y": dp["y"]}) + "\n"
+                                    ).encode("utf-8")
+                                cum_bytes += len(rec_bytes)
+                                staged.append((idx, dp, rec_bytes, cum_bytes))
+                            except BaseException as exc:
+                                val_fail_idx = idx
+                                batch_exc = exc
+                                break
+
+                        start_pos = 0
+                        if staged:
+                            try:
+                                fh.seek(0, os.SEEK_END)
+                                start_pos = fh.tell()
+                            except BaseException as exc:
+                                self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged)
+                                if val_fail_idx is not None:
+                                    self.unprocessed_dps.extend(batch[val_fail_idx:])
+                                    val_fail_idx = None
+                                batch_exc = exc
+                                staged = []
+
+                        if staged:
+                            try:
+                                payload = b"".join(rb for _, _, rb, _ in staged)
+                                _write_all_unbuffered(fh, payload)
+                                fh.flush()
+                            except BaseException as exc:
+                                persisted_k = 0
                                 try:
                                     fh.truncate(start_pos)
                                     fh.seek(start_pos)
-                                except OSError:
-                                    pass
-                            self.processed -= len(pending_records)
-                            self.unprocessed_dps.extend(batch[i] for i, _ in pending_records)
-                            if batch_exc is None:
+                                except BaseException as rb_exc:
+                                    self.rollback_failed = True
+                                    cur_end = self._safe_file_end(fh, fallback=start_pos)
+                                    written_n = max(0, cur_end - start_pos)
+                                    for _, _, _, end_off in staged:
+                                        if end_off <= written_n:
+                                            persisted_k += 1
+                                        else:
+                                            break
+                                    if hasattr(exc, "add_note"):
+                                        exc.add_note(
+                                            f"rollback truncate({start_pos}) failed ({rb_exc!r}); "
+                                            f"{persisted_k}/{len(staged)} complete records remain on disk"
+                                        )
+                                self.processed += persisted_k
+                                self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged[persisted_k:])
+                                if val_fail_idx is not None:
+                                    self.unprocessed_dps.extend(batch[val_fail_idx:])
+                                    val_fail_idx = None
                                 batch_exc = exc
-                    if fail_idx is not None:
-                        self.unprocessed_dps.extend(batch[fail_idx:])
+                                staged = []
+
+                        if staged:
+                            committed_end = start_pos
+                            for k, (idx, dp, _, end_off) in enumerate(staged):
+                                try:
+                                    self._apply_dp_in_memory(dp)
+                                    committed_end = start_pos + end_off
+                                    self.processed += 1
+                                except BaseException as exc:
+                                    persisted_extra = 0
+                                    try:
+                                        fh.truncate(committed_end)
+                                        fh.seek(committed_end)
+                                    except BaseException as rb_exc:
+                                        self.rollback_failed = True
+                                        cur_end = self._safe_file_end(fh, fallback=start_pos + staged[-1][3])
+                                        for _, _, _, tail_end_off in staged[k:]:
+                                            if start_pos + tail_end_off <= cur_end:
+                                                persisted_extra += 1
+                                            else:
+                                                break
+                                        if hasattr(exc, "add_note"):
+                                            exc.add_note(
+                                                f"callback rollback truncate({committed_end}) failed ({rb_exc!r}); "
+                                                f"{persisted_extra} additional records remain on disk"
+                                            )
+                                    self.processed += persisted_extra
+                                    self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged[k + persisted_extra:])
+                                    if val_fail_idx is not None:
+                                        self.unprocessed_dps.extend(batch[val_fail_idx:])
+                                        val_fail_idx = None
+                                    batch_exc = exc
+                                    break
+
+                        if val_fail_idx is not None:
+                            self.unprocessed_dps.extend(batch[val_fail_idx:])
                 except BaseException as exc:
                     if batch_exc is None:
                         batch_exc = exc
@@ -1078,21 +1303,33 @@ class AsyncDpSink:
                     self._q.task_done()
         finally:
             if fh is not None:
-                try:
-                    fh.close()
-                except BaseException as exc:
-                    with self._lifecycle_lock:
-                        if self.error is None:
-                            self.error = exc
-                        self._failed = True
-                self._fh = None
+                with self._fsync_lock:
+                    try:
+                        fh.close()
+                    except BaseException as exc:
+                        with self._lifecycle_lock:
+                            if self.error is None:
+                                self.error = exc
+                            self._failed = True
+                    self._fh = None
 
-    def flush(self) -> None:
+    def flush(self, fsync: bool = False) -> None:
         if threading.current_thread() is self._thread:
             raise RuntimeError("Cannot call flush() from AsyncDpSink worker thread")
         self._q.join()
         if self.error is not None:
             raise self.error
+        if fsync:
+            with self._fsync_lock:
+                fh = self._fh
+                if fh is not None:
+                    fh.flush()
+                    if hasattr(fh, "fileno"):
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError as exc:
+                            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                                raise
 
     def close(self) -> None:
         if threading.current_thread() is self._thread:
@@ -1379,6 +1616,9 @@ class EccP131CudaSolver:
         if active == 1 and steps >= self.max_len:
             raise ValueError("active slot cannot have steps >= max_len")
         xm_int = _to_mont(x)
+        ym_int = _to_mont(y)
+        if active == 1 and ((ym_int & 1) != 0 or not ECCP131_CURVE.on_curve((x, y))):
+            raise ValueError("active slot must be a canonical even-y_m ECCp-131 curve point")
         if branch_j is None:
             branch_j = (xm_int >> self.w) & TABLE_MASK
         if type(branch_j) is not int or not (0 <= branch_j < TABLE_LEN):
@@ -1389,7 +1629,7 @@ class EccP131CudaSolver:
             raise ValueError(f"snap_x must be in [0, {UINT64_MAX}]")
 
         xm = U160.from_int_28(xm_int)
-        ym = U160.from_int_28(_to_mont(y))
+        ym = U160.from_int_28(ym_int)
         rc = self.lib.eccp131_cuda_set_slot(
             self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
             seed_t, steps, snap_x, active, branch_j,
@@ -1602,10 +1842,18 @@ class EccP131CudaSolver:
                     self._step_lock = step_lock
         return step_lock
 
+    def _reject_sink_worker_thread(self, method_name: str) -> None:
+        sink = getattr(self, "dp_sink", None)
+        if sink is not None and threading.current_thread() is getattr(sink, "_thread", None):
+            raise RuntimeError(f"Cannot call {method_name}() from AsyncDpSink worker thread")
+
     def save_slot_checkpoint(self, path: str | Path) -> None:
         """Atomically persist all live GPU walk slots (x, y, branch_j, active, t, steps, snap_x),
-        counters, and pending refill queue to a SHA-256-authenticated binary file so spot-instance
-        preemptions resume with zero lost in-flight walk progress."""
+        counters, and pending refill queue to a SHA-256-checksummed binary file (flushing and
+        fsyncing any attached dp_sink, fsyncing the temporary slot file, atomically replacing
+        the target path, and best-effort fsyncing its parent directory) for planned/graceful
+        spot-instance preemptions."""
+        self._reject_sink_worker_thread("save_slot_checkpoint")
         dst = Path(path)
         with self._get_step_lock():
             with self._lock:
@@ -1616,7 +1864,7 @@ class EccP131CudaSolver:
                     self._drain_unprocessed_dps_unlocked()
             if sink_ref is not None:
                 self._submit_sink_unlocked_lock()
-                sink_ref.flush()
+                sink_ref.flush(fsync=True)
 
             with self._lock:
                 if not self.ctx:
@@ -1666,8 +1914,11 @@ class EccP131CudaSolver:
 
             dst.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+            fd_owned = False
             try:
-                with os.fdopen(fd, "wb", buffering=0) as tfh:
+                tfh = os.fdopen(fd, "wb", buffering=0)
+                fd_owned = True
+                with tfh:
                     _write_all_unbuffered(tfh, hdr)
                     _write_all_unbuffered(tfh, slot_buf)
                     if refills_bytes:
@@ -1675,7 +1926,13 @@ class EccP131CudaSolver:
                     _write_all_unbuffered(tfh, digest)
                     os.fsync(tfh.fileno())
                 os.replace(tmp_name, dst)
+                _fsync_parent_dir(dst)
             except BaseException:
+                if not fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 try:
                     os.unlink(tmp_name)
                 except OSError:
@@ -1685,6 +1942,7 @@ class EccP131CudaSolver:
     def load_slot_checkpoint(self, path: str | Path) -> None:
         """Validate and atomically restore all GPU walk slots, counters, and pending refills
         from a binary slot checkpoint created by save_slot_checkpoint()."""
+        self._reject_sink_worker_thread("load_slot_checkpoint")
         src = Path(path)
         with self._get_step_lock():
             with self._lock:
@@ -1704,7 +1962,7 @@ class EccP131CudaSolver:
                     raise ValueError(
                         f"Slot checkpoint size mismatch in {src} (got {file_sz} B, expected [{min_sz}, {max_sz}] B)"
                     )
-                hdr_raw = fh.read(hdr_sz)
+                hdr_raw = _read_exact(fh, hdr_sz)
                 if len(hdr_raw) != hdr_sz:
                     raise ValueError(f"Truncated slot checkpoint header in {src}")
                 (
@@ -1720,17 +1978,19 @@ class EccP131CudaSolver:
                         fmax_len != self.max_len or not hmac.compare_digest(fcfg_digest, exp_digest)):
                     raise ValueError(
                         f"Slot checkpoint configuration mismatch in {src} "
-                        f"(file w={fw}, grid={fn_thr}x{fb_thr}, max_len={fmax_len}, walk_cfg={walk_cfg:#x})"
+                        f"(file w={fw}, grid={fn_thr}x{fb_thr}, max_len={fmax_len}, "
+                        f"walk_cfg={walk_cfg:#x}, cfg={fcfg_digest[:8].hex()}; "
+                        f"expected cfg={exp_digest[:8].hex()})"
                     )
 
                 slot_buf = bytearray(slots_sz)
-                got_slots = fh.readinto(slot_buf)
+                got_slots = _read_into_exact(fh, slot_buf)
                 if got_slots != slots_sz:
                     raise ValueError(f"Truncated slot payload in {src}")
-                refills_bytes = fh.read(4 * n_refills) if n_refills else b""
+                refills_bytes = _read_exact(fh, 4 * n_refills) if n_refills else b""
                 if len(refills_bytes) != 4 * n_refills:
                     raise ValueError(f"Truncated refill queue in {src}")
-                file_digest = fh.read(32)
+                file_digest = _read_exact(fh, 32)
                 if len(file_digest) != 32:
                     raise ValueError(f"Truncated SHA-256 trailer in {src}")
 
@@ -1790,6 +2050,7 @@ class EccP131CudaSolver:
             raise TypeError("rng_t must be callable when auto_replace=True")
         if start_overrides is not None and self.dp_sink is not None:
             raise ValueError("start_overrides must be passed to AsyncDpSink when dp_sink is attached")
+        self._reject_sink_worker_thread("step")
         with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
@@ -1882,11 +2143,11 @@ class EccP131CudaSolver:
 def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: float = 0.0,
                       w: int = DEFAULT_DP_WIDTH):
     """Validate bit-exactness on real Certicom ECCp-131 and benchmark end-to-end GPU throughput."""
-    if iters < 1:
-        raise ValueError("iters must be >= 1")
-    if not math.isfinite(min_seconds) or min_seconds < 0.0:
+    if type(iters) is not int or iters < 1:
+        raise ValueError("iters must be an int >= 1")
+    if isinstance(min_seconds, bool) or not isinstance(min_seconds, (int, float)) or not math.isfinite(min_seconds) or min_seconds < 0.0:
         raise ValueError("min_seconds must be a finite number >= 0")
-    if not math.isfinite(warmup_seconds) or warmup_seconds < 0.0:
+    if isinstance(warmup_seconds, bool) or not isinstance(warmup_seconds, (int, float)) or not math.isfinite(warmup_seconds) or warmup_seconds < 0.0:
         raise ValueError("warmup_seconds must be a finite number >= 0")
     if type(w) is not int or not (1 <= w <= 63):
         raise ValueError("w must be an int in [1, 63]")
