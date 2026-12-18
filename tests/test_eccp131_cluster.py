@@ -1,0 +1,1882 @@
+"""Unit, security, crash-recovery, and end-to-end multi-worker HTTP cluster tests
+for the distributed Certicom ECCp-131 coordinator, C11 radix collision store,
+and multi-lease spot/public worker daemon (eccp131_cluster.py +
+native/eccp131_radix_store.c).
+"""
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import eccp131_cluster as c131
+import eccp131_solver as s131
+
+
+def _pack_raw_dpbin_unchecked(t: int, steps: int, x: int, y: int) -> bytes:
+    """Pack arbitrary (even invalid/out-of-range) 131-bit fields with a valid IEEE CRC26
+    so C11 cryptographic / curve / range checks behind the CRC gate are exercised directly."""
+    x_lo = x & s131.UINT64_MAX
+    x_mid = (x >> 64) & s131.UINT64_MAX
+    y_lo = y & s131.UINT64_MAX
+    y_mid = (y >> 64) & s131.UINT64_MAX
+    hi6 = ((x >> 128) & 0x7) | (((y >> 128) & 0x7) << 3)
+    crc26 = (
+        s131.zlib.crc32(s131._DPBIN_CRC_INPUT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6))
+        & s131.UINT32_MAX
+    ) >> 6
+    return s131._DPBIN_REC_STRUCT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6 | (crc26 << 6))
+
+
+def _find_first_real_dp(
+    seed_t: int,
+    table,
+    w: int,
+    q_point: tuple[int, int] = s131.ECCP131_Q_POINT,
+    tag: bytes = b"eccp131-v1",
+    start_override=None,
+    max_search: int = 4096,
+) -> dict:
+    """Find the first genuine distinguished point along seed_t using C11 CpuSimulatedWalkEngine."""
+    eng = c131.CpuSimulatedWalkEngine(
+        w=w,
+        num_threads=1,
+        batch_per_thread=1,
+        max_len=max_search,
+        q_point=q_point,
+        tag=tag,
+        rng_t=iter([seed_t]).__next__,
+        init_walks=True,
+        start_overrides={seed_t: start_override} if start_override is not None else None,
+        table=table,
+    )
+    dps = eng.step(max_search, auto_replace=False)
+    if not dps:
+        raise RuntimeError(f"No DP found for seed {seed_t} within {max_search} steps at w={w}")
+    return dps[0]
+
+
+def _make_planted_131bit_collision(w: int = 6):
+    """Construct a real 131-bit secret l_test (Q_test = l_test * P) and two distinct walk
+    seeds (t=1, t=2 with start_override on the exact same curve) that coalesce at step 5
+    and hit the same genuine w-bit distinguished point."""
+    curve = s131.ECCP131_CURVE
+    l_test = 0x456789ABCDEF0123456789ABCDEF01235  # 131-bit secret (< ECCP131_N)
+    if l_test.bit_length() != 131 or l_test >= s131.ECCP131_N:
+        raise RuntimeError("Invalid planted 131-bit secret")
+    q_test = curve.mul(l_test, s131.ECCP131_P_POINT)
+    table = s131.build_eccp131_table(q_point=q_test)
+
+    # Walk seed 1 for 5 steps, ensuring it hasn't already hit a DP in steps 1..5
+    base_seed = 1
+    while True:
+        hit_early = False
+        for st in range(1, 6):
+            r_early = s131.replay_walk_fast(base_seed, st, table, w=w, q_point=q_test)
+            if r_early is None or (s131._to_mont(r_early[0]) & ((1 << w) - 1)) == 0:
+                hit_early = True
+                break
+        if not hit_early:
+            break
+        base_seed += 10
+
+    mid = s131.replay_walk_fast(base_seed, 5, table, w=w, q_point=q_test)
+    if mid is None:
+        raise RuntimeError("Unexpected degeneracy at step 5")
+    mx, my, ma, mb, _, _ = mid
+    k_shift = 1337
+    a2 = (ma + k_shift * l_test) % s131.ECCP131_N
+    b2 = (mb - k_shift) % s131.ECCP131_N
+    override_t2 = (a2, b2, (mx, my))
+
+    dp1 = _find_first_real_dp(base_seed, table, w=w, q_point=q_test)
+    dp2 = _find_first_real_dp(
+        base_seed + 1, table, w=w, q_point=q_test, start_override=override_t2
+    )
+    return l_test, q_test, table, base_seed, override_t2, dp1, dp2
+
+
+def _build_wire_transport_if_tcp_sandboxed(srv: c131.CoordinatorHTTPServer):
+    """Use real TCP loopback whenever permitted; fall back to AF_UNIX socketpair
+    streaming real HTTP/1.1 wire bytes through `srv.process_request` only inside
+    strict no-network Seatbelt sandboxes (`PermissionError` on loopback connect)."""
+    host, port = srv.server_address[:2]
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return None
+    except PermissionError:
+        pass
+
+    def _socketpair_http_transport(
+        method: str,
+        path: str,
+        body: bytes | None,
+        headers: dict[str, str],
+        timeout_sec: float,
+    ) -> tuple[int, bytes]:
+        cli_sock, srv_sock = socket.socketpair()
+        try:
+            cli_sock.settimeout(timeout_sec)
+            srv.process_request(srv_sock, ("127.0.0.1", 0))
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_sec)
+            conn.sock = cli_sock
+            cli_sock = None
+            try:
+                req_hdrs = dict(headers)
+                if body is not None and "Content-Length" not in req_hdrs and "Transfer-Encoding" not in req_hdrs:
+                    req_hdrs["Content-Length"] = str(len(body))
+                try:
+                    conn.request(method, path, body=body, headers=req_hdrs)
+                except (BrokenPipeError, ConnectionResetError):
+                    # Server may send an early 411/413/503 response and close before reading a rejected body
+                    pass
+                resp = conn.getresponse()
+                data = resp.read()
+                return int(resp.status), data
+            finally:
+                conn.close()
+        finally:
+            if cli_sock is not None:
+                cli_sock.close()
+
+    return _socketpair_http_transport
+
+
+class EccP131ClusterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run(["make", "-C", str(ROOT)], check=True)
+
+    def test_c11_batch_verifier_rejects_all_malformed_and_off_curve_records(self):
+        w = 6
+        table = s131.build_eccp131_table()
+        dp_ok = _find_first_real_dp(7, table, w=w)
+        raw_ok = c131.pack_dpbin_record(dp_ok)
+
+        with tempfile.TemporaryDirectory() as td:
+            with c131.RadixDpStore(td, w=w, hot_cache_slots=16) as store:
+                # 1. Valid record: verify C11 80-bit shifted Montgomery fingerprint matches Python
+                shards_c, klo_c, khi_c, t_c, steps_c = store.verify_dpbin_bytes(
+                    raw_ok, enforce_seed_range=True, seed_lo=7, seed_hi=8
+                )
+                xm = s131._to_mont(dp_ok["x"])
+                shifted = xm >> w
+                self.assertEqual(int(klo_c[0]), shifted & s131.UINT64_MAX)
+                self.assertEqual(int(khi_c[0]), (shifted >> 64) & 0xFFFF)
+                self.assertEqual(int(t_c[0]), dp_ok["t"])
+                self.assertEqual(int(steps_c[0]), dp_ok["steps"])
+                self.assertTrue(0 <= int(shards_c[0]) < 256)
+
+                # 2. CRC26 corruption -> code -2, cheated=False
+                bad_crc = bytearray(raw_ok)
+                bad_crc[17] ^= 0x04
+                with self.assertRaises(c131.BatchValidationError) as ctx:
+                    store.verify_dpbin_bytes(bytes(bad_crc))
+                self.assertEqual(ctx.exception.code, -2)
+                self.assertFalse(ctx.exception.cheated)
+
+                # 3. Seed t outside [seed_lo, seed_hi) -> code -3, cheated=True
+                for lo_b, hi_b in ((8, 20), (0, 7)):
+                    with self.assertRaises(c131.BatchValidationError) as ctx:
+                        store.verify_dpbin_bytes(raw_ok, enforce_seed_range=True, seed_lo=lo_b, seed_hi=hi_b)
+                    self.assertEqual(ctx.exception.code, -3)
+                    self.assertTrue(ctx.exception.cheated)
+
+                # 4. Steps == 0 or > max_steps -> code -4, cheated=True
+                for bad_steps in (0, store.max_steps + 1):
+                    raw_st = _pack_raw_dpbin_unchecked(dp_ok["t"], bad_steps, dp_ok["x"], dp_ok["y"])
+                    with self.assertRaises(c131.BatchValidationError) as ctx:
+                        store.verify_dpbin_bytes(raw_st)
+                    self.assertEqual(ctx.exception.code, -4)
+                    self.assertTrue(ctx.exception.cheated)
+
+                # 5. Coordinate x >= p or y >= p -> code -5, cheated=True
+                for bx, by in ((s131.ECCP131_P, dp_ok["y"]), (dp_ok["x"], s131.ECCP131_P + 5)):
+                    raw_oob = _pack_raw_dpbin_unchecked(dp_ok["t"], dp_ok["steps"], bx, by)
+                    with self.assertRaises(c131.BatchValidationError) as ctx:
+                        store.verify_dpbin_bytes(raw_oob)
+                    self.assertEqual(ctx.exception.code, -5)
+                    self.assertTrue(ctx.exception.cheated)
+
+                # 6. Off-curve point and on-curve ODD Montgomery y_m -> code -6, cheated=True
+                raw_off = _pack_raw_dpbin_unchecked(
+                    dp_ok["t"], dp_ok["steps"], dp_ok["x"], (dp_ok["y"] + 1) % s131.ECCP131_P
+                )
+                with self.assertRaises(c131.BatchValidationError) as ctx:
+                    store.verify_dpbin_bytes(raw_off)
+                self.assertEqual(ctx.exception.code, -6)
+                self.assertTrue(ctx.exception.cheated)
+
+                odd_y = (s131.ECCP131_P - dp_ok["y"]) % s131.ECCP131_P
+                self.assertTrue(s131.ECCP131_CURVE.on_curve((dp_ok["x"], odd_y)))
+                self.assertEqual(s131._to_mont(odd_y) & 1, 1)
+                raw_odd = _pack_raw_dpbin_unchecked(dp_ok["t"], dp_ok["steps"], dp_ok["x"], odd_y)
+                with self.assertRaises(c131.BatchValidationError) as ctx:
+                    store.verify_dpbin_bytes(raw_odd)
+                self.assertEqual(ctx.exception.code, -6)
+                self.assertTrue(ctx.exception.cheated)
+
+                # 7. Valid on-curve even-y_m point NOT satisfying w-bit DP mask -> code -7, cheated=True
+                _, _, (nx, ny) = s131.derive_start(99)
+                if (s131._to_mont(nx) & ((1 << w) - 1)) == 0:
+                    _, _, (nx, ny) = s131.derive_start(100)
+                self.assertNotEqual(s131._to_mont(nx) & ((1 << w) - 1), 0)
+                raw_nondp = _pack_raw_dpbin_unchecked(99, 1, nx, ny)
+                with self.assertRaises(c131.BatchValidationError) as ctx:
+                    store.verify_dpbin_bytes(raw_nondp)
+                self.assertEqual(ctx.exception.code, -7)
+                self.assertTrue(ctx.exception.cheated)
+
+                # 8. In-batch duplicate record -> code -8, cheated=True
+                with self.assertRaises(c131.BatchValidationError) as ctx:
+                    store.ingest_dpbin_batch(raw_ok + raw_ok)
+                self.assertEqual(ctx.exception.code, -8)
+                self.assertEqual(ctx.exception.bad_index, 1)
+                self.assertTrue(ctx.exception.cheated)
+
+        # Also verify w=28, w=30, w=32, w=63 shifted-xm fingerprint extraction in C11 matches Python
+        with tempfile.TemporaryDirectory() as td_w:
+            for w_hi in (28, 30, 32, 63):
+                inv_r = pow(1 << 140, -1, s131.ECCP131_P)
+                # Construct an on-curve even-y_m point whose Montgomery x_m has low w_hi bits == 0!
+                pt_found = None
+                for k_mult in range(1, 200):
+                    xm_cand = k_mult << w_hi
+                    if xm_cand >= s131.ECCP131_P:
+                        break
+                    x_aff = (xm_cand * inv_r) % s131.ECCP131_P
+                    rhs = (pow(x_aff, 3, s131.ECCP131_P) + s131.ECCP131_CURVE.a * x_aff + s131.ECCP131_CURVE.b) % s131.ECCP131_P
+                    if pow(rhs, (s131.ECCP131_P - 1) // 2, s131.ECCP131_P) == 1:
+                        y_aff = pow(rhs, (s131.ECCP131_P + 1) // 4, s131.ECCP131_P)
+                        if s131._to_mont(y_aff) & 1:
+                            y_aff = s131.ECCP131_P - y_aff
+                        pt_found = (x_aff, y_aff)
+                        break
+                self.assertIsNotNone(pt_found)
+                rec_hi = c131.pack_dpbin_record({"t": 1, "steps": 10, "x": pt_found[0], "y": pt_found[1]})
+                with c131.RadixDpStore(Path(td_w) / f"w_{w_hi}", w=w_hi, hot_cache_slots=4) as st_hi:
+                    _, klo_h, khi_h, _, _ = st_hi.verify_dpbin_bytes(rec_hi)
+                    sh_exp = s131._to_mont(pt_found[0]) >> w_hi
+                    self.assertEqual(int(klo_h[0]), sh_exp & s131.UINT64_MAX)
+                    self.assertEqual(int(khi_h[0]), (sh_exp >> 64) & 0xFFFF)
+
+    def test_radix_dp_store_hot_cold_crash_rebuild_and_forged_dp_pruning(self):
+        w = 6
+        l_test, q_test, table, base_seed, ov2, dp1, dp2 = _make_planted_131bit_collision(w=w)
+        overrides = {base_seed + 1: ov2}
+
+        # 1. Hot-cache immediate 131-bit DL recovery + 0o600 solution.json + reload on reopen
+        with tempfile.TemporaryDirectory() as td_hot:
+            with c131.RadixDpStore(
+                td_hot, w=w, q_point=q_test, hot_cache_slots=64, start_overrides=overrides
+            ) as store:
+                # Exclusive directory lock rejects concurrent second RadixDpStore
+                with self.assertRaises(BlockingIOError):
+                    c131.RadixDpStore(td_hot, w=w, q_point=q_test, hot_cache_slots=64)
+                r1 = store.ingest_dpbin_batch(c131.pack_dpbin_record(dp1))
+                self.assertFalse(r1["solved"])
+                r2 = store.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
+                self.assertTrue(r2["solved"])
+                self.assertEqual(store.solution, l_test)
+                sol_mode = stat.S_IMODE(os.stat(store.solution_path).st_mode)
+                self.assertEqual(sol_mode, 0o600)
+
+            with c131.RadixDpStore(
+                td_hot, w=w, q_point=q_test, hot_cache_slots=64, start_overrides=overrides
+            ) as reopened:
+                self.assertEqual(reopened.solution, l_test)
+                self.assertEqual(reopened.total_records, 2)
+
+        # 2. Cold-shard LSD-radix disk scan recovery (evict 4-slot hot cache completely!)
+        filler_dps = [
+            _find_first_real_dp(200 + i, table, w=w, q_point=q_test)
+            for i in range(40)
+        ]
+        with tempfile.TemporaryDirectory() as td_cold:
+            with c131.RadixDpStore(
+                td_cold,
+                w=w,
+                q_point=q_test,
+                hot_cache_slots=4,
+                shard_scan_delta_threshold=1000,
+                immediate_small_shard_max_entries=0,
+                start_overrides=overrides,
+            ) as store_cold:
+                store_cold.ingest_dpbin_batch(c131.pack_dpbin_record(dp1))
+                # Evict all 4 slots of the tiny hot cache with 40 unrelated DPs
+                store_cold.ingest_dpbin_batch(b"".join(c131.pack_dpbin_record(d) for d in filler_dps))
+                self.assertIsNone(store_cold.solution)
+                # Ingest dp2: misses hot cache, deferred from shard scan until scan_dirty_shards()
+                store_cold.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
+                self.assertIsNone(store_cold.solution)
+                sol_cold = store_cold.scan_dirty_shards(force=True)
+                self.assertEqual(sol_cold, l_test)
+                self.assertEqual(store_cold.solution, l_test)
+
+        # 3. Crash-tail archive truncation + missing shard / corrupt index_meta.json rebuild
+        with tempfile.TemporaryDirectory() as td_crash:
+            with c131.RadixDpStore(
+                td_crash, w=w, q_point=q_test, hot_cache_slots=16, start_overrides=overrides
+            ) as s_pre:
+                s_pre.ingest_dpbin_batch(
+                    b"".join(c131.pack_dpbin_record(d) for d in [dp1] + filler_dps[:8])
+                )
+                arch_p = s_pre.archive_path
+                meta_p = s_pre.meta_path
+                shards_d = s_pre.shards_dir
+
+            # Simulate 3 consecutive torn 52-byte sectors (bad CRC) + 19 partial trailing crash bytes + deleted shards
+            bad_tail_sector = bytearray(c131.pack_dpbin_record(filler_dps[9]))
+            bad_tail_sector[10] ^= 0xFF
+            with open(arch_p, "ab") as afh:
+                afh.write(bytes(bad_tail_sector) * 3)
+                afh.write(b"\xaa" * 19)
+            for idx_file in list(shards_d.glob("shard_*.idx"))[:3]:
+                idx_file.unlink()
+            meta_p.write_text("{corrupt-json", encoding="utf-8")
+
+            with c131.RadixDpStore(
+                td_crash, w=w, q_point=q_test, hot_cache_slots=16, start_overrides=overrides
+            ) as s_rec:
+                self.assertEqual(s_rec.total_records, 9)
+                self.assertEqual(sum(s_rec.shard_counts), 9)
+                res_after = s_rec.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
+                self.assertTrue(res_after["solved"])
+                self.assertEqual(s_rec.solution, l_test)
+
+        # 4. Forged untrusted DP colliding on dp1["x"] + 15 duplicate copies of dp1:
+        #    must NOT raise RuntimeError, must prune duplicates & forgery, and still solve on dp2!
+        forged_same_xy = {"t": 99999, "steps": 7, "x": dp1["x"], "y": dp1["y"]}
+        with tempfile.TemporaryDirectory() as td_forge:
+            with c131.RadixDpStore(
+                td_forge, w=w, q_point=q_test, hot_cache_slots=64, start_overrides=overrides
+            ) as s_fg:
+                s_fg.ingest_dpbin_batch(c131.pack_dpbin_record(dp1))
+                for _ in range(15):
+                    s_fg.ingest_dpbin_batch(c131.pack_dpbin_record(dp1), reject_in_batch_duplicates=False)
+                # Forged record has valid curve point, even y_m, and w-mask, but fake (t=99999, steps=7)
+                s_fg.ingest_dpbin_batch(c131.pack_dpbin_record(forged_same_xy))
+                s_fg.scan_dirty_shards(force=True)
+                self.assertIsNone(s_fg.solution)
+                self.assertGreaterEqual(s_fg.forged_records_pruned, 1)
+                self.assertGreaterEqual(s_fg.duplicate_records_pruned, 15)
+                # Shard index must have pruned all 15 duplicates and the 1 forged entry, leaving only dp1!
+                self.assertEqual(sum(s_fg.shard_counts), 1)
+                # Genuine dp2 still solves the 131-bit discrete log cleanly!
+                s_fg.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
+                s_fg.scan_dirty_shards(force=True)
+                self.assertEqual(s_fg.solution, l_test)
+
+    def test_coordinator_leases_capabilities_rollback_expiry_and_cheater_ban(self):
+        w = 6
+        l_test, q_test, table, base_seed, ov2, dp1, dp2 = _make_planted_131bit_collision(w=w)
+        overrides = {base_seed + 1: ov2}
+
+        with tempfile.TemporaryDirectory() as td:
+            with c131.CoordinatorState(
+                data_dir=td,
+                w=w,
+                q_point=q_test,
+                auth_token="fleet-secret",
+                admin_token="admin-secret",
+                allow_public_workers=True,
+                base_seed=base_seed,
+                default_lease_seeds=100,
+                max_lease_seeds=500,
+                lease_ttl_sec=0.15,
+                audit_samples_untrusted=2,
+                start_overrides=overrides,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                port = srv.server_address[1]
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr.start()
+                url = f"http://127.0.0.1:{port}"
+                try:
+                    transport = _build_wire_transport_if_tcp_sandboxed(srv)
+                    trusted_cli = c131.CoordinatorClient(url, auth_token="fleet-secret", transport=transport)
+                    public_cli = c131.CoordinatorClient(url, transport=transport)
+                    admin_cli = c131.CoordinatorClient(url, auth_token="admin-secret", transport=transport)
+
+                    # Exercise raw HTTP/1.1 protocol guardrails (404, 411 Transfer-Encoding, 413 oversized, 400 bad JSON)
+                    raw_tx = transport
+                    if raw_tx is None:
+                        def raw_tx(m, p, b, h, t):
+                            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=t)
+                            try:
+                                try:
+                                    conn.request(m, p, body=b, headers=h)
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pass
+                                r = conn.getresponse()
+                                return int(r.status), r.read()
+                            finally:
+                                conn.close()
+                    code_404, _ = raw_tx("GET", "/api/v1/unknown", None, {}, 5.0)
+                    self.assertEqual(code_404, 404)
+                    code_411, _ = raw_tx("POST", "/api/v1/lease", b"0\r\n\r\n", {"Transfer-Encoding": "chunked"}, 5.0)
+                    self.assertEqual(code_411, 411)
+                    code_413, _ = raw_tx("POST", "/api/v1/lease", b"x" * 20000, {"Content-Length": "20000"}, 5.0)
+                    self.assertEqual(code_413, 413)
+                    code_400, _ = raw_tx("POST", "/api/v1/lease", b"{not-json", {"Content-Length": "9"}, 5.0)
+                    self.assertEqual(code_400, 400)
+
+                    # 1. Lease acquisition & capability token isolation
+                    acq1 = trusted_cli.acquire_lease("spot-node-0", requested_seeds=50)
+                    l1 = acq1["lease"]
+                    self.assertTrue(l1["trusted"])
+                    self.assertEqual((l1["seed_lo"], l1["seed_hi"]), (base_seed, base_seed + 50))
+
+                    # Wrong capability token rejected with HTTP 403
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx:
+                        public_cli.heartbeat(l1["lease_id"], "wrong-capability-token", seed_cursor=base_seed + 5)
+                    self.assertEqual(ctx.exception.status_code, 403)
+
+                    # 2. Submit dp1 + idempotent retry + crash-rollback heartbeat safety
+                    raw1 = c131.pack_dpbin_record(dp1)
+                    sub1 = trusted_cli.submit_dpbin(
+                        l1["lease_id"], l1["lease_token"], batch_seq=1,
+                        raw_dpbin=raw1, seed_cursor=base_seed + 25, steps_delta=500,
+                    )
+                    self.assertFalse(sub1["duplicate_retry"])
+                    self.assertEqual(sub1["total_dps"], 1)
+
+                    # Exact retry of batch_seq=1 with identical bytes is idempotent
+                    sub1_retry = trusted_cli.submit_dpbin(
+                        l1["lease_id"], l1["lease_token"], batch_seq=1,
+                        raw_dpbin=raw1, seed_cursor=base_seed + 25, steps_delta=500,
+                    )
+                    self.assertTrue(sub1_retry["duplicate_retry"])
+                    self.assertEqual(sub1_retry["total_dps"], 1)
+
+                    # Out-of-order batch_seq=3 rejected with HTTP 409
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx:
+                        trusted_cli.submit_dpbin(
+                            l1["lease_id"], l1["lease_token"], batch_seq=3, raw_dpbin=raw1
+                        )
+                    self.assertEqual(ctx.exception.status_code, 409)
+
+                    # Crash-rollback heartbeat with older cursor (base_seed + 10 < base_seed + 25)
+                    # succeeds, preserves confirmed_cursor=base_seed + 25, and returns last_batch_seq=1!
+                    hb_rb = trusted_cli.heartbeat(
+                        l1["lease_id"], l1["lease_token"], seed_cursor=base_seed + 10
+                    )
+                    self.assertEqual(hb_rb["confirmed_cursor"], base_seed + 25)
+                    self.assertEqual(hb_rb["last_batch_seq"], 1)
+
+                    # 3. Let l1 expire (TTL=0.15s) -> [base_seed + 25, base_seed + 50) reclaimed!
+                    time.sleep(0.22)
+                    acq_reclaim = trusted_cli.acquire_lease("spot-node-1", requested_seeds=100)
+                    lr = acq_reclaim["lease"]
+                    self.assertEqual((lr["seed_lo"], lr["seed_hi"]), (base_seed + 25, base_seed + 50))
+                    trusted_cli.release(lr["lease_id"], lr["lease_token"], seed_cursor=lr["seed_hi"])
+
+                    # 4. Untrusted public cheater submits valid on-curve even-y_m w-masked point
+                    #    that does NOT replay from its claimed seed -> HTTP 422 + revoked + banned!
+                    acq_cheat = public_cli.acquire_lease("evil-public-worker", requested_seeds=40)
+                    lc = acq_cheat["lease"]
+                    self.assertFalse(lc["trusted"])
+                    forged_dp = {
+                        "t": lc["seed_lo"] + 3,
+                        "steps": 19,
+                        "x": dp1["x"],
+                        "y": dp1["y"],
+                    }
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx:
+                        public_cli.submit_dpbin(
+                            lc["lease_id"], lc["lease_token"], batch_seq=1,
+                            raw_dpbin=c131.pack_dpbin_record(forged_dp),
+                        )
+                    self.assertEqual(ctx.exception.status_code, 422)
+                    # Banned worker cannot acquire a new lease (HTTP 403), and 0 forged DPs were ingested!
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx:
+                        public_cli.acquire_lease("evil-public-worker", requested_seeds=40)
+                    self.assertEqual(ctx.exception.status_code, 403)
+                    st_mid = public_cli.status()
+                    self.assertEqual(st_mid["total_dps"], 1)
+                    self.assertEqual(st_mid["banned_workers"], 1)
+                    self.assertEqual(st_mid["audits_failed"], 1)
+
+                    # 5. Genuine public contributor submits colliding dp2 (t = base_seed + 1):
+                    #    first acquire a lease covering base_seed + 1? Note base_seed..base_seed+25 was in l1!
+                    #    Let's test private mode rejection on a separate private coordinator below, and here
+                    #    verify solution privacy by ingesting dp2 via store and checking public vs admin /status!
+                    coord.store.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
+                    st_pub = public_cli.status()
+                    self.assertTrue(st_pub["solved"])
+                    self.assertNotIn("solution_hex", st_pub)
+                    self.assertNotIn("solution_record", st_pub)
+
+                    # Worker auth_token must NOT expose solution_hex either (F-11)!
+                    st_worker = trusted_cli.status()
+                    self.assertTrue(st_worker["solved"])
+                    self.assertNotIn("solution_hex", st_worker)
+                    self.assertNotIn("solution_record", st_worker)
+
+                    st_adm = admin_cli.status()
+                    self.assertTrue(st_adm["solved"])
+                    self.assertEqual(int(st_adm["solution_hex"], 16), l_test)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
+        # Private-only coordinator rejects unauthenticated workers with HTTP 403
+        with tempfile.TemporaryDirectory() as td_priv:
+            with c131.CoordinatorState(
+                data_dir=td_priv, w=w, auth_token="only-private", allow_public_workers=False
+            ) as coord_p:
+                with self.assertRaises(PermissionError):
+                    coord_p.acquire_lease("anon-worker", bearer_token=None)
+
+    def test_end_to_end_multi_worker_http_cluster_rotation_spool_quarantine_and_preemption(self):
+        """End-to-end live HTTP test (using CpuSimulatedWalkEngine):
+        - Worker 1 (Bearer-authenticated private spot node) runs 1 batch, stops on simulated
+          orderly interruption with saved slots + lease checkpoint, and resumes!
+        - MultiLeaseSeedAllocator rotates across small 8-seed leases seamlessly without
+          resetting in-flight walk slots!
+        - StoreAndForwardSpooler quarantines an expired-lease spool file without blocking active leases!
+        - Worker 1 + Worker 2 (unauthenticated public contributor audited via C11 replay) solve a
+          real 131-bit planted discrete log end-to-end over HTTP!
+        """
+        w = 6
+        l_test, q_test, _table, base_seed, ov2, _dp1, _dp2 = _make_planted_131bit_collision(w=w)
+        overrides = {base_seed + 1: ov2}
+
+        def _make_sim_engine(**kwargs):
+            return c131.CpuSimulatedWalkEngine(**kwargs, start_overrides=overrides, table=_table)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            coord_dir = td_path / "coord"
+            w1_dir = td_path / "worker1"
+            w2_dir = td_path / "worker2"
+
+            with c131.CoordinatorState(
+                data_dir=coord_dir,
+                w=w,
+                q_point=q_test,
+                auth_token="spot-fleet-token",
+                admin_token="spot-admin-token",
+                allow_public_workers=True,
+                base_seed=base_seed,
+                default_lease_seeds=12,
+                max_lease_seeds=64,
+                lease_ttl_sec=30.0,
+                audit_samples_untrusted=2,
+                audit_rate_untrusted=0.5,
+                start_overrides=overrides,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                port = srv.server_address[1]
+                srv_thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                srv_thr.start()
+                url = f"http://127.0.0.1:{port}"
+                try:
+                    transport = _build_wire_transport_if_tcp_sandboxed(srv)
+                    # Phase A: Spot worker runs 1 small batch (4 walks, steps_per_call=3 -> pauses mid-walk
+                    # BEFORE solving!), saving live slot & lease checkpoint for spot-preemption resume!
+                    w1_pre = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=w1_dir,
+                        worker_id="spot-worker-1",
+                        auth_token="spot-fleet-token",
+                        device_id=0,
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=3,
+                        lease_seeds=8,
+                        checkpoint_interval_sec=0.0,
+                        heartbeat_interval_sec=0.05,
+                        engine_factory=_make_sim_engine,
+                        transport=transport,
+                    )
+                    res_pre = w1_pre.run(max_batches=1, release_on_stop=False)
+                    self.assertEqual(res_pre["batches_ran"], 1)
+                    self.assertTrue(w1_pre.slot_ckpt_path.exists())
+                    self.assertTrue(w1_pre.lease_meta_path.exists())
+
+                    # Inject a stale dead-lease spool segment into Worker 1's spool_dir to prove
+                    # StoreAndForwardSpooler quarantines 404/409 segments without blocking active leases!
+                    dummy_dp = _find_first_real_dp(base_seed + 500, coord.store.table, w=w, q_point=q_test)
+                    w1_pre.spooler.enqueue_dps(
+                        lease_id="dead000000000000",
+                        lease_token="deadtoken",
+                        dps=[dummy_dp],
+                        seed_cursor=base_seed + 501,
+                    )
+
+                    # Phase B: Resume Worker 1 from saved checkpoint concurrently with public Worker 2
+                    # (lease_seeds=8 forces multiple seamless MultiLeaseSeedAllocator rotations!)
+                    w1_resumed = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=w1_dir,
+                        worker_id="spot-worker-1",
+                        auth_token="spot-fleet-token",
+                        device_id=0,
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=32,
+                        lease_seeds=8,
+                        checkpoint_interval_sec=10.0,
+                        heartbeat_interval_sec=0.05,
+                        engine_factory=_make_sim_engine,
+                        transport=transport,
+                    )
+                    w2_public = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=w2_dir,
+                        worker_id="public-contributor-2",
+                        auth_token=None,
+                        device_id=0,
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=32,
+                        lease_seeds=8,
+                        checkpoint_interval_sec=10.0,
+                        heartbeat_interval_sec=0.05,
+                        engine_factory=_make_sim_engine,
+                        transport=transport,
+                    )
+
+                    out: dict[str, dict] = {}
+                    errs: list[BaseException] = []
+
+                    def _run_w(name: str, worker_obj: c131.DistributedLeaseWorker):
+                        try:
+                            out[name] = worker_obj.run(max_batches=40, release_on_stop=True)
+                        except BaseException as exc:
+                            errs.append(exc)
+
+                    t1 = threading.Thread(target=_run_w, args=("w1", w1_resumed))
+                    t2 = threading.Thread(target=_run_w, args=("w2", w2_public))
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=15)
+                    t2.join(timeout=15)
+                    self.assertFalse(t1.is_alive(), "Worker 1 hung")
+                    self.assertFalse(t2.is_alive(), "Worker 2 hung")
+                    self.assertEqual(errs, [])
+
+                    # Verify dead spool segment was quarantined cleanly
+                    q_files = list((w1_pre.spooler.spool_dir / "quarantine").glob("spool_*.json"))
+                    self.assertEqual(len(q_files), 1)
+
+                    # Verify 131-bit planted secret was recovered end-to-end across the cluster!
+                    coord.store.scan_dirty_shards(force=True)
+                    self.assertEqual(coord.store.solution, l_test)
+                    admin_st = c131.CoordinatorClient(url, auth_token="spot-admin-token", transport=transport).status()
+                    self.assertTrue(admin_st["solved"])
+                    self.assertEqual(int(admin_st["solution_hex"], 16), l_test)
+                    self.assertGreater(admin_st["audits_passed"], 0)
+                    self.assertEqual(admin_st["audits_failed"], 0)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    srv_thr.join(timeout=5)
+
+    def test_cli_bind_guardrails_and_gpu_target_parsing(self):
+        self.assertEqual(c131.parse_gpu_targets("0"), [0])
+        self.assertEqual(c131.parse_gpu_targets("0, 2, 1, 2"), [0, 2, 1])
+        with self.assertRaises(ValueError):
+            c131.parse_gpu_targets("-1")
+        with self.assertRaises(ValueError):
+            c131.parse_gpu_targets(" , ")
+
+        # Refuses plaintext http:// to non-loopback hosts for ALL clients (both authenticated and public!)
+        with self.assertRaises(ValueError):
+            c131.CoordinatorClient("http://203.0.113.10:13100", auth_token="secret-tok")
+        with self.assertRaises(ValueError):
+            c131.CoordinatorClient("http://203.0.113.10:13100", auth_token=None)
+        ok_insecure = c131.CoordinatorClient("http://203.0.113.10:13100", auth_token=None, allow_insecure_http=True)
+        self.assertTrue(ok_insecure.allow_insecure_http)
+        ok_tls = c131.CoordinatorClient("https://203.0.113.10:13100", auth_token="secret-tok")
+        self.assertEqual(ok_tls.base_url, "https://203.0.113.10:13100")
+
+        # Refuses binding unauthenticated coordinator to 0.0.0.0 without --auth-token or --public-workers
+        with tempfile.TemporaryDirectory() as td:
+            saved_tok = os.environ.pop("ECCP131_AUTH_TOKEN", None)
+            try:
+                with self.assertRaises(ValueError):
+                    c131.main(["coordinator", "--data-dir", td, "--host", "0.0.0.0", "--port", "0"])
+            finally:
+                if saved_tok is not None:
+                    os.environ["ECCP131_AUTH_TOKEN"] = saved_tok
+
+    def test_adversarial_review_regressions_f01_through_f15(self):
+        """Regression suite covering F-01..F-15:
+        - F-01: Async background spot-audit (sync_audit_max_steps=1) catches forged long walks
+                without blocking HTTP, and lock-free background collision resolver attributes
+                and bans untrusted poison records while keeping locks free!
+        - F-02: Trust-domain principal separation (`trusted:<id>` vs `public:<id>`) prevents an
+                unauthenticated impersonator from banning a Bearer-authenticated fleet GPU!
+        - F-05: Overflow rescan (`eccp131_rescan_sorted_shard`) preserves `min_new_rec_id` so
+                historical equal-fp80 pairs cannot truncate new high-fp80 collisions!
+        - F-06: Path traversal in `lease_id` is rejected everywhere!
+        - F-08: `max_batch_dps` chunking, mid-lease quarantine sequence resync, and SHA-256
+                cross-file slot-checkpoint binding!
+        - F-10/F-11/F-13: Public lease pool cap (`503`) does not starve trusted fleet workers;
+                worker `auth_token` without `admin_token` cannot read `solution_hex`; multi-DP
+                same-seed abuse (`require_first_dp`) and bigint `steps_delta` are rejected!
+        """
+        w = 6
+        table = s131.build_eccp131_table()
+
+        # 1. F-06: Path traversal lease_id rejection
+        for evil_lid in ("../evil", "a/../../etc/passwd", "bad.id", "", "a" * 65):
+            with self.assertRaises(ValueError):
+                c131.validate_lease_id(evil_lid)
+
+        # 2. F-05: Direct C11 overflow rescan test preserving min_new_rec_id > 0
+        lib = c131.load_eccp131_radix_store_lib()
+        # 70 historical entries at low key_hi=0x0001 (rec_id 0..69, already sorted),
+        # plus 2 NEW colliding entries at high key_hi=0xFFFF (rec_id 100, 101)!
+        # With tail_n = 2 -> max_pairs = 64; if overflow rescan reset min_new_rec_id=0,
+        # the 69 historical pairs at 0x0001 would overflow 64 and truncate (100, 101)!
+        n_tot = 72
+        arr = (c131.RadixEntry131 * n_tot)()
+        for idx_r in range(70):
+            arr[idx_r].key_lo = 0x1111
+            arr[idx_r].key_hi_rec = (0x0001 << 48) | idx_r
+        # Also add 66 NEW entries in one run so pass 1 actually overflows max_pairs=64,
+        # PLUS 2 NEW entries at 0xFFFF!
+        n_tot2 = 70 + 66 + 2
+        arr2 = (c131.RadixEntry131 * n_tot2)()
+        for idx_r in range(70):
+            arr2[idx_r].key_lo = 0x1111
+            arr2[idx_r].key_hi_rec = (0x0001 << 48) | idx_r
+        for idx_r in range(66):
+            arr2[70 + idx_r].key_lo = 0x2222
+            arr2[70 + idx_r].key_hi_rec = (0x0002 << 48) | (100 + idx_r)
+        arr2[136].key_lo = 0x9999
+        arr2[136].key_hi_rec = (0xFFFF << 48) | 500
+        arr2[137].key_lo = 0x9999
+        arr2[137].key_hi_rec = (0xFFFF << 48) | 501
+        out_u = c131.ctypes.c_size_t(0)
+        out_min = c131.ctypes.c_uint64(0)
+        small_pairs = (c131.CollisionPair131 * 16)()
+        found1 = int(lib.eccp131_sort_and_scan_shard(
+            arr2, n_tot2, 70, c131.ctypes.byref(out_u), c131.ctypes.byref(out_min), small_pairs, 16
+        ))
+        self.assertEqual(found1, 65 + 1)  # 0 historical pairs emitted!
+        self.assertEqual(out_min.value, 100)
+        full_pairs = (c131.CollisionPair131 * found1)()
+        found2 = int(lib.eccp131_rescan_sorted_shard(arr2, out_u.value, out_min.value, full_pairs, found1))
+        self.assertEqual(found2, found1)
+        emitted = {(int(full_pairs[i].rec_id_a), int(full_pairs[i].rec_id_b)) for i in range(found2)}
+        self.assertIn((500, 501), emitted)
+
+        # 3. F-01, F-02, F-08, F-10, F-11, F-13 over live CoordinatorState
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            with c131.CoordinatorState(
+                data_dir=td_p / "coord",
+                w=w,
+                auth_token="private-gpu-secret",
+                admin_token=None,  # F-11: no admin_token -> HTTP /status NEVER leaks solution_hex!
+                allow_public_workers=True,
+                default_lease_seeds=50,
+                max_lease_seeds=200,
+                max_batch_dps=3,
+                max_public_active_leases=2,
+                max_total_active_leases=10,
+                audit_samples_untrusted=1,
+                sync_audit_max_steps=1,  # Force async background audit path (F-01)!
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                port = srv.server_address[1]
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr.start()
+                url = f"http://127.0.0.1:{port}"
+                try:
+                    tx = _build_wire_transport_if_tcp_sandboxed(srv)
+                    priv_cli = c131.CoordinatorClient(url, auth_token="private-gpu-secret", transport=tx)
+                    pub_cli = c131.CoordinatorClient(url, transport=tx)
+
+                    # F-02: Private GPU registers "shared-gpu0", then public attacker claims "shared-gpu0"
+                    # and cheats via async background audit!
+                    l_priv = priv_cli.acquire_lease("shared-gpu0", requested_seeds=30)["lease"]
+                    self.assertTrue(l_priv["trusted"])
+                    l_imp = pub_cli.acquire_lease("shared-gpu0", requested_seeds=30)["lease"]
+                    self.assertFalse(l_imp["trusted"])
+
+                    dp_real_0 = _find_first_real_dp(l_priv["seed_lo"], table, w=w)
+                    fake_long = {
+                        "t": l_imp["seed_lo"] + 2,
+                        "steps": 25,  # > sync_audit_max_steps=1 -> audited asynchronously!
+                        "x": dp_real_0["x"],
+                        "y": dp_real_0["y"],
+                    }
+                    pub_cli.submit_dpbin(
+                        l_imp["lease_id"], l_imp["lease_token"], batch_seq=1,
+                        raw_dpbin=c131.pack_dpbin_record(fake_long),
+                    )
+                    coord.flush_background_tasks()
+                    coord.store.scan_dirty_shards(force=True)
+
+                    # Public impersonator "public:shared-gpu0" is now banned AND its forged record pruned!
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_imp:
+                        pub_cli.acquire_lease("shared-gpu0", requested_seeds=10)
+                    self.assertEqual(ctx_imp.exception.status_code, 403)
+                    self.assertEqual(sum(coord.store.shard_counts), 0)
+
+                    # Meanwhile, private GPU "trusted:shared-gpu0" is 100% UNHARMED!
+                    # F-08: Enqueue 7 valid DPs (max_batch_dps=3 -> chunks into seq 1, 2, 3),
+                    # corrupt segment 2's .dpbin CRC so seq 2 gets 422-quarantined, and prove
+                    # StoreAndForwardSpooler resyncs seq 3 -> seq 2 and uploads 3 + 1 = 4 DPs!
+                    spool = c131.StoreAndForwardSpooler(td_p / "priv_spool", priv_cli)
+                    seven_dps = [
+                        _find_first_real_dp(l_priv["seed_lo"] + k, table, w=w)
+                        for k in range(7)
+                    ]
+                    spool.enqueue_dps(
+                        lease_id=l_priv["lease_id"],
+                        lease_token=l_priv["lease_token"],
+                        dps=seven_dps,
+                        seed_cursor=l_priv["seed_lo"] + 7,
+                        max_batch_dps=l_priv["max_batch_dps"],
+                    )
+                    seg_files = sorted(spool.spool_dir.glob("spool_*.dpbin"))
+                    self.assertEqual(len(seg_files), 3)
+                    bad_seg2 = bytearray(seg_files[1].read_bytes())
+                    bad_seg2[5] ^= 0xFF
+                    seg_files[1].write_bytes(bytes(bad_seg2))
+
+                    sent_n = spool.flush_pending()
+                    self.assertEqual(sent_n, 2)
+                    self.assertEqual(spool.uploaded_dps, 4)
+                    self.assertEqual(coord.store.total_records, 5)  # 1 pruned + 4 valid
+                    coord.store.scan_dirty_shards(force=True)
+                    self.assertEqual(sum(coord.store.shard_counts), 4)
+
+                    # F-13: Multi-DP-per-seed walk abuse (submitting the SECOND DP along seed_t)
+                    # is caught by C11 require_first_dp!
+                    coord.sync_audit_max_steps = 500_000
+                    l_pub2 = pub_cli.acquire_lease("second-dp-cheater", requested_seeds=20)["lease"]
+                    t_abuse = l_pub2["seed_lo"]
+                    first_dp = _find_first_real_dp(t_abuse, table, w=w)
+                    second_step = None
+                    for st_k in range(first_dp["steps"] + 1, first_dp["steps"] + 2048):
+                        rk = s131.replay_walk_fast(t_abuse, st_k, table, w=w)
+                        if rk is not None and (s131._to_mont(rk[0]) & ((1 << w) - 1)) == 0:
+                            second_step = (st_k, rk[0], rk[1])
+                            break
+                    self.assertIsNotNone(second_step)
+                    dp_second = {"t": t_abuse, "steps": second_step[0], "x": second_step[1], "y": second_step[2]}
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_2dp:
+                        pub_cli.submit_dpbin(
+                            l_pub2["lease_id"], l_pub2["lease_token"], batch_seq=1,
+                            raw_dpbin=c131.pack_dpbin_record(dp_second),
+                        )
+                    self.assertEqual(ctx_2dp.exception.status_code, 422)
+
+                    # F-13: Oversized steps_delta bigint is rejected with HTTP 409
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_big:
+                        priv_cli.heartbeat(l_priv["lease_id"], l_priv["lease_token"], steps_delta=1 << 80)
+                    self.assertEqual(ctx_big.exception.status_code, 409)
+
+                    # F-10: Saturating max_public_active_leases=2 returns HTTP 503 to public Sybils
+                    # while STILL allowing trusted private fleet GPUs to acquire leases!
+                    _p_a = pub_cli.acquire_lease("pub-sybil-1", requested_seeds=10)
+                    _p_b = pub_cli.acquire_lease("pub-sybil-2", requested_seeds=10)
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_full:
+                        pub_cli.acquire_lease("pub-sybil-3", requested_seeds=10)
+                    self.assertEqual(ctx_full.exception.status_code, 503)
+                    l_priv2 = priv_cli.acquire_lease("shared-gpu1", requested_seeds=10)["lease"]
+                    self.assertTrue(l_priv2["trusted"])
+
+                    # F-08: Torn worker checkpoint (slots_gpu0.ckpt modified without updating lease_gpu0.json)
+                    # is rejected via slot_ckpt_sha256 mismatch and discarded cleanly!
+                    w_torn = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "torn_worker",
+                        worker_id="spot-torn-test",
+                        auth_token="private-gpu-secret",
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=2,
+                        lease_seeds=10,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=table),
+                        transport=tx,
+                    )
+                    w_torn.run(max_batches=1, release_on_stop=False)
+                    self.assertTrue(w_torn.slot_ckpt_path.exists())
+                    w_torn.slot_ckpt_path.write_bytes(w_torn.slot_ckpt_path.read_bytes() + b" ")
+                    camp_now = priv_cli.status()["campaign"]
+                    resumed_m, ok_res = w_torn._try_resume_saved_leases(camp_now)
+                    self.assertIsNone(resumed_m)
+                    self.assertFalse(ok_res)
+                    self.assertFalse(w_torn.slot_ckpt_path.exists())
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
+            l_f11, q_f11, _tbl_f11, bs_f11, ov_f11, dp1_f11, dp2_f11 = _make_planted_131bit_collision(w=w)
+            with c131.CoordinatorState(
+                data_dir=td_p / "coord_f11",
+                w=w,
+                q_point=q_f11,
+                auth_token="private-gpu-secret",
+                admin_token=None,
+                allow_public_workers=True,
+                start_overrides={bs_f11 + 1: ov_f11},
+            ) as coord_f11:
+                coord_f11.store.ingest_dpbin_batch(
+                    c131.pack_dpbin_record(dp1_f11) + c131.pack_dpbin_record(dp2_f11),
+                    reject_in_batch_duplicates=False,
+                )
+                self.assertEqual(coord_f11.store.solution, l_f11)
+                for tok_try in (None, "private-gpu-secret"):
+                    st_f11 = coord_f11.get_status(bearer_token=tok_try)
+                    self.assertTrue(st_f11["solved"])
+                    self.assertNotIn("solution_hex", st_f11)
+                    self.assertNotIn("solution_record", st_f11)
+
+    def test_pass2_adversarial_review_regressions(self):
+        """Regression suite covering all Pass 2 findings (P2-01..P2-10 & Astra Pass 2):
+        - P2-01: Startup config/parse error in CoordinatorState must NEVER wipe existing coordinator_state.json.
+        - P2-02: Pruned star-anchor (rec_id=0) must NEVER sever equivalence-class DL recovery between (dp1, dp2).
+        - P2-03: Tombstones persist across clean restarts & full rebuilds (0 shard rebuild on clean reopen,
+                 0 forged-DP resurrection), and pending_collisions journal recovers interrupted replays on reopen.
+        - P2-04: Right-shift spool sequence resync (3->4, 4->5) never clobbers sibling .dpbin segments.
+        - P2-05: Untrusted public workers cannot blackhole seed space via heartbeat/release/1-DP-at-end,
+                 caught cheaters lose all sibling leases & full [seed_lo, seed_hi) ranges, and code=-10 bans.
+        - P2-06 & Astra-P2-4: --trust-proxy-headers extracts rightmost X-Forwarded-For / /64 IPv6 bucket,
+                 and reserved authenticated HTTP concurrency serves private workers when public pool is full.
+        - P2-07: Auto-estimated lease_seeds clamps to coordinator max_lease_seeds, mid-run 503 lease rotation
+                 retries transparently, and unrecoverable mid-run refill failure spools DPs & checkpoints slots.
+        - P2-08/P2-09/P2-10 & Astra-P1/P2-1/P2-2: ABI v6, pure-Python require_first_dp/cancel_flag fallback,
+                 admin_token != auth_token, _NoRedirectHandler 302 rejection, sanitized nvidia-smi env,
+                 Unicode hostname sanitization, and IPv6 CoordinatorHTTPServer support.
+        """
+        w = 6
+        l_test, q_test, table, base_seed, ov2, dp1, dp2 = _make_planted_131bit_collision(w=w)
+        overrides = {base_seed + 1: ov2}
+
+        # 1. Astra-P2-1 & P2-09 & P2-10: admin_token != auth_token, ABI v6, hostname sanitization,
+        #    _NoRedirectHandler 3xx rejection, sanitized nvidia-smi env, and pure-Python require_first_dp!
+        self.assertEqual(s131.load_eccp131_cpu_replay_lib().eccp131_cpu_replay_abi_version(), 6)
+        self.assertEqual(c131._sanitize_hostname_prefix("User’s MacBook.local"), "User-s-MacBook")
+        with tempfile.TemporaryDirectory() as td_cfg:
+            with self.assertRaises(ValueError):
+                c131.CoordinatorState(td_cfg, w=w, auth_token="same-secret", admin_token="same-secret")
+            with self.assertRaises(ValueError):
+                c131.DistributedLeaseWorker("https://coord.example.com", td_cfg, steps_per_call=0)
+            with self.assertRaises(ValueError):
+                c131.DistributedLeaseWorker("https://coord.example.com", td_cfg, batch_per_thread=0)
+
+        # Verify _NoRedirectHandler refuses 302 redirect (e.g. https -> http downgrade)
+        redirect_cli = c131.CoordinatorClient("https://coord.example.com", auth_token="secret-tok")
+        req_redir = urllib.request.Request("https://coord.example.com/api/v1/status")
+        with self.assertRaises(urllib.error.HTTPError) as ctx_redir:
+            c131._NoRedirectHandler().redirect_request(
+                req_redir, io.BytesIO(b""), 302, "Found", {"Location": "http://evil.example.com/"}, "http://evil.example.com/"
+            )
+        self.assertEqual(ctx_redir.exception.code, 302)
+        self.assertIsNotNone(redirect_cli._opener)
+
+        # Verify check_spot_gpu_health strips ECCP131_* secrets from nvidia-smi subprocess environment
+        captured_env = {}
+
+        def _fake_smi_check_output(_cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return "550.0\n"
+
+        with mock.patch.dict(os.environ, {"ECCP131_AUTH_TOKEN": "top-secret", "ECCP131_ADMIN_TOKEN": "adm-secret", "PATH": "/usr/bin"}):
+            with mock.patch.object(c131.subprocess, "check_output", side_effect=_fake_smi_check_output):
+                with self.assertRaises(RuntimeError):  # 550W < required 580W stops before CUDA solver
+                    c131.check_spot_gpu_health(0, min_power_limit_watts=580.0)
+        self.assertNotIn("ECCP131_AUTH_TOKEN", captured_env)
+        self.assertNotIn("ECCP131_ADMIN_TOKEN", captured_env)
+        self.assertEqual(captured_env.get("PATH"), "/usr/bin")
+
+        # Pure-Python audit_or_replay_dp_walk fallback enforces require_first_dp (-3) and cancel_flag (-2)
+        first_std = _find_first_real_dp(1, s131.build_eccp131_table(), w=w)
+        std_tbl = s131.build_eccp131_table()
+        second_std_step = next(
+            st_i for st_i in range(first_std["steps"] + 1, first_std["steps"] + 1024)
+            if (s131._to_mont(s131.replay_walk_fast(1, st_i, std_tbl, w=w)[0]) & ((1 << w) - 1)) == 0
+        )
+        with mock.patch.object(s131, "load_eccp131_cpu_replay_lib", return_value=None):
+            rc_py_ok, rep_py_ok = c131.audit_or_replay_dp_walk(1, first_std["steps"], std_tbl, w, require_first_dp=True)
+            self.assertEqual(rc_py_ok, 0)
+            self.assertEqual((rep_py_ok[0], rep_py_ok[1]), (first_std["x"], first_std["y"]))
+            rc_py_2nd, _ = c131.audit_or_replay_dp_walk(1, second_std_step, std_tbl, w, require_first_dp=True)
+            self.assertEqual(rc_py_2nd, -3)
+            cflag = c131.ctypes.c_int(1)
+            rc_py_cancel, _ = c131.audit_or_replay_dp_walk(
+                1, first_std["steps"], std_tbl, w, require_first_dp=True, cancel_flag=cflag
+            )
+            self.assertEqual(rc_py_cancel, -2)
+
+        # 2. P2-01: CoordinatorState startup config mismatch / JSON parse error preserves coordinator_state.json!
+        with tempfile.TemporaryDirectory() as td_p01:
+            p01_dir = Path(td_p01)
+            with c131.CoordinatorState(p01_dir, w=w, auth_token="tok-a") as c_init:
+                c_init.acquire_lease("precious-worker", requested_seeds=123, bearer_token="tok-a")
+                saved_state_bytes = c_init.state_path.read_bytes()
+            self.assertIn(b"precious-worker", saved_state_bytes)
+            # Corrupt archive vs state or tamper state w to trigger _load_or_init_state ValueError:
+            tampered_doc = json.loads(saved_state_bytes.decode("utf-8"))
+            tampered_doc["w"] = 30
+            tampered_raw = json.dumps(tampered_doc).encode("utf-8")
+            (p01_dir / "coordinator_state.json").write_bytes(tampered_raw)
+            with self.assertRaises(ValueError):
+                c131.CoordinatorState(p01_dir, w=w, auth_token="tok-a")
+            # Pre-existing coordinator_state.json MUST NOT have been overwritten by close()!
+            self.assertEqual((p01_dir / "coordinator_state.json").read_bytes(), tampered_raw)
+
+        # 3. P2-02 & P2-03: Star-anchor forged rec_id=0 pruning + tombstone persistence + pending_collisions recovery!
+        forged_anchor = {"t": 88888, "steps": 9, "x": dp1["x"], "y": dp1["y"]}
+        with tempfile.TemporaryDirectory() as td_star:
+            # Case A: rec_id=0 is pruned AFTER shard scan emits star edges [(0, 1), (0, 2)]!
+            with c131.RadixDpStore(
+                td_star,
+                w=w,
+                q_point=q_test,
+                hot_cache_slots=4,
+                shard_scan_delta_threshold=1000,
+                immediate_small_shard_max_entries=0,
+                start_overrides=overrides,
+            ) as st_star:
+                st_star.ingest_dpbin_batch(
+                    c131.pack_dpbin_record(forged_anchor)
+                    + c131.pack_dpbin_record(dp1)
+                    + c131.pack_dpbin_record(dp2),
+                    reject_in_batch_duplicates=False,
+                    wait_collisions=False,
+                )
+                # Pause collision worker by marking rec_id=0 tombstoned right before background component resolution
+                with st_star._lock:
+                    pairs_star = []
+                    for sid in range(c131.RADIX_SHARDS):
+                        if st_star.shard_counts[sid] > 0:
+                            pairs_star.extend(st_star._scan_shard_unlocked(sid))
+                    # Star pairs emitted from C11 are [(0, 1), (0, 2)] anchored on forged rec_id=0!
+                    self.assertEqual(pairs_star, [(0, 1), (0, 2)])
+                    st_star._append_tombstones_unlocked([0])
+                    reg_s = st_star._register_collision_batch_unlocked(pairs_star)
+                    st_star._save_index_meta_unlocked()
+                st_star._collision_q.put(reg_s)
+                st_star.flush_collisions()
+                # Transitive closure across pruned anchor 0 MUST still connect (1, 2) and recover l_test!
+                self.assertEqual(st_star.solution, l_test)
+                st_star.scan_dirty_shards(force=True)
+                self.assertEqual(sum(st_star.shard_counts), 2)
+                shard_mtimes_before = {
+                    p.name: p.stat().st_mtime_ns for p in st_star.shards_dir.glob("shard_*.idx")
+                }
+
+            # P2-03(a): Reopening after pruning must NOT trigger a full rebuild or resurrect rec_id=0!
+            with c131.RadixDpStore(
+                td_star, w=w, q_point=q_test, hot_cache_slots=4, start_overrides=overrides
+            ) as st_reopen:
+                self.assertEqual(sum(st_reopen.shard_counts), 2)
+                self.assertEqual(st_reopen._compacted_tombstones, 1)
+                shard_mtimes_after = {
+                    p.name: p.stat().st_mtime_ns for p in st_reopen.shards_dir.glob("shard_*.idx")
+                }
+                self.assertEqual(shard_mtimes_after, shard_mtimes_before)
+
+            # Even if index_meta.json is deleted to force a full rebuild from archive.dpbin,
+            # shards/tombstones.bin prevents tombstoned rec_id=0 from being resurrected!
+            (Path(td_star) / "shards" / "index_meta.json").unlink()
+            with c131.RadixDpStore(
+                td_star, w=w, q_point=q_test, hot_cache_slots=4, start_overrides=overrides
+            ) as st_rebuilt:
+                self.assertEqual(sum(st_rebuilt.shard_counts), 2)
+                self.assertEqual(st_rebuilt._compacted_tombstones, 1)
+
+        # P2-03(b): Simulated crash while collision pair [[0, 1]] is in pending_collisions (before solution.json)
+        with tempfile.TemporaryDirectory() as td_pend:
+            with c131.RadixDpStore(
+                td_pend,
+                w=w,
+                q_point=q_test,
+                hot_cache_slots=4,
+                shard_scan_delta_threshold=1000,
+                immediate_small_shard_max_entries=0,
+                start_overrides=overrides,
+            ) as st_p1:
+                st_p1.ingest_dpbin_batch(c131.pack_dpbin_record(dp1), wait_collisions=False)
+                # Evict hot cache with 8 unrelated DPs so reopen hot-cache warm won't match dp1 if hot_cache_slots=4
+                for k_ev in range(8):
+                    st_p1.ingest_dpbin_batch(
+                        c131.pack_dpbin_record(_find_first_real_dp(300 + k_ev, table, w=w, q_point=q_test)),
+                        wait_collisions=False,
+                    )
+                st_p1.ingest_dpbin_batch(c131.pack_dpbin_record(dp2), wait_collisions=False)
+                # Simulate shard scan persisted pending_collisions=[[0, 9]] right before SIGKILL (no worker replay yet)
+                with st_p1._lock:
+                    for sid in range(c131.RADIX_SHARDS):
+                        st_p1.shard_sorted_prefixes[sid] = st_p1.shard_counts[sid]
+                    st_p1._pending_collision_batches[99] = [(0, 9)]
+                    st_p1._save_index_meta_unlocked()
+                self.assertIsNone(st_p1.solution)
+
+            with c131.RadixDpStore(
+                td_pend,
+                w=w,
+                q_point=q_test,
+                hot_cache_slots=4,
+                shard_scan_delta_threshold=1000,
+                immediate_small_shard_max_entries=0,
+                start_overrides=overrides,
+            ) as st_p2:
+                st_p2.flush_collisions()
+                self.assertEqual(st_p2.solution, l_test)
+
+        # 4. P2-04, P2-05, P2-06, P2-07 & Astra-P2-4 over live HTTP Coordinator
+        with tempfile.TemporaryDirectory() as td_live:
+            td_lp = Path(td_live)
+            with c131.CoordinatorState(
+                data_dir=td_lp / "coord",
+                w=w,
+                auth_token="fleet-tok",
+                admin_token="admin-tok",
+                allow_public_workers=True,
+                base_seed=100,
+                default_lease_seeds=12,
+                max_lease_seeds=16,  # Small max_lease_seeds to test P2-07 auto-clamp!
+                max_active_leases_per_public_ip=1,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(
+                    ("127.0.0.1", 0),
+                    coord,
+                    max_concurrent_requests=2,  # public_req_sem = 1, 1 reserved for trusted!
+                    trust_proxy_headers=True,
+                )
+                port = srv.server_address[1]
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr.start()
+                url = f"http://127.0.0.1:{port}"
+                try:
+                    tx = _build_wire_transport_if_tcp_sandboxed(srv)
+                    raw_tx = tx
+                    if raw_tx is None:
+                        def raw_tx(m, p, b, h, t):
+                            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=t)
+                            try:
+                                conn.request(m, p, body=b, headers=h)
+                                r = conn.getresponse()
+                                return int(r.status), r.read()
+                            finally:
+                                conn.close()
+
+                    # P2-06: Two distinct proxied public users (X-Forwarded-For rightmost IP) do NOT
+                    # collapse onto 127.0.0.1 despite max_active_leases_per_public_ip=1, whereas
+                    # client-prepended fake X-Forwarded-For from the SAME real proxy IP is blocked (403)!
+                    b1 = json.dumps({"worker_id": "pub-ip1", "requested_seeds": 10}).encode("utf-8")
+                    c_ip1, r_ip1 = raw_tx(
+                        "POST", "/api/v1/lease", b1,
+                        {"Content-Type": "application/json", "X-Forwarded-For": "10.0.0.1, 198.51.100.10"}, 5.0,
+                    )
+                    self.assertEqual(c_ip1, 200)
+                    l_ip1 = json.loads(r_ip1.decode("utf-8"))["lease"]
+
+                    # Spoofing prepended X-Forwarded-For from same real rightmost IP 198.51.100.10 -> 403!
+                    b1_spoof = json.dumps({"worker_id": "pub-ip1b", "requested_seeds": 10}).encode("utf-8")
+                    c_spoof, _ = raw_tx(
+                        "POST", "/api/v1/lease", b1_spoof,
+                        {"Content-Type": "application/json", "X-Forwarded-For": "8.8.8.8, 198.51.100.10"}, 5.0,
+                    )
+                    self.assertEqual(c_spoof, 403)
+
+                    # Distinct second public user IP 203.0.113.22 succeeds!
+                    b2 = json.dumps({"worker_id": "pub-ip2", "requested_seeds": 10}).encode("utf-8")
+                    c_ip2, r_ip2 = raw_tx(
+                        "POST", "/api/v1/lease", b2,
+                        {"Content-Type": "application/json", "X-Forwarded-For": "203.0.113.22"}, 5.0,
+                    )
+                    self.assertEqual(c_ip2, 200)
+                    l_ip2 = json.loads(r_ip2.decode("utf-8"))["lease"]
+
+                    # P2-05: Untrusted zero-work seed-cursor blackholing via heartbeat + release is ignored!
+                    pub_cli = c131.CoordinatorClient(url, transport=tx)
+                    hb_bh = pub_cli.heartbeat(l_ip1["lease_id"], l_ip1["lease_token"], seed_cursor=l_ip1["seed_hi"])
+                    self.assertEqual(hb_bh["confirmed_cursor"], l_ip1["seed_lo"])
+                    rel_bh = pub_cli.release(l_ip1["lease_id"], l_ip1["lease_token"], seed_cursor=l_ip1["seed_hi"])
+                    self.assertEqual(rel_bh["reclaimed_seeds"], l_ip1["seed_hi"] - l_ip1["seed_lo"])
+
+                    # P2-05: Submitting 1 valid DP at seed_hi - 1 only advances untrusted confirmed_cursor by 2,
+                    # AND caught cheater on sibling lease revokes ALL leases of that principal & reclaims seeds!
+                    dp_end = _find_first_real_dp(l_ip2["seed_hi"] - 1, std_tbl, w=w)
+                    sub_end = pub_cli.submit_dpbin(
+                        l_ip2["lease_id"], l_ip2["lease_token"], batch_seq=1,
+                        raw_dpbin=c131.pack_dpbin_record(dp_end), seed_cursor=l_ip2["seed_hi"],
+                    )
+                    self.assertEqual(sub_end["confirmed_cursor"], l_ip2["seed_lo"] + 2)
+                    # Now acquire a second sibling lease for pub-ip2 (from a /64 IPv6 address) and cheat via code=-10!
+                    b2_sib = json.dumps({"worker_id": "pub-ip2", "requested_seeds": 1}).encode("utf-8")
+                    c_sib, r_sib = raw_tx(
+                        "POST", "/api/v1/lease", b2_sib,
+                        {"Content-Type": "application/json", "X-Forwarded-For": "2001:db8:1111:2222::1"}, 5.0,
+                    )
+                    self.assertEqual(c_sib, 200)
+                    l_sib = json.loads(r_sib.decode("utf-8"))["lease"]
+                    # Also verify second IPv6 address in SAME /64 is bucketed together -> 403!
+                    c_v6_same64, _ = raw_tx(
+                        "POST", "/api/v1/lease", json.dumps({"worker_id": "other-v6", "requested_seeds": 1}).encode("utf-8"),
+                        {"Content-Type": "application/json", "X-Forwarded-For": "2001:db8:1111:2222::9999"}, 5.0,
+                    )
+                    self.assertEqual(c_v6_same64, 403)
+                    # Trigger code=-10 quota cheat on 1-seed l_sib (max_lease_dps = 2 * 1 = 2 -> 3rd DP fails!)
+                    for _q_seq in (1, 2):
+                        pub_cli.submit_dpbin(
+                            l_sib["lease_id"], l_sib["lease_token"], batch_seq=_q_seq,
+                            raw_dpbin=c131.pack_dpbin_record(_find_first_real_dp(l_sib["seed_lo"], std_tbl, w=w)),
+                        )
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_q10:
+                        pub_cli.submit_dpbin(
+                            l_sib["lease_id"], l_sib["lease_token"], batch_seq=3,
+                            raw_dpbin=c131.pack_dpbin_record(_find_first_real_dp(l_sib["seed_lo"], std_tbl, w=w)),
+                        )
+                    self.assertEqual(ctx_q10.exception.status_code, 422)
+                    # Both l_sib AND sibling l_ip2 are now revoked and pub-ip2 is banned!
+                    self.assertEqual(coord.leases[l_sib["lease_id"]]["status"], "revoked")
+                    self.assertEqual(coord.leases[l_ip2["lease_id"]]["status"], "revoked")
+                    self.assertTrue(coord.workers["public:pub-ip2"]["banned"])
+
+                    # Astra-P2-4: Hold the 1 public_req_sem slot -> unauthenticated status gets 503,
+                    # while Bearer-authenticated private worker still gets 200 OK!
+                    priv_cli = c131.CoordinatorClient(url, auth_token="fleet-tok", transport=tx)
+                    self.assertTrue(srv.public_req_sem.acquire(blocking=False))
+                    try:
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_pub_busy:
+                            pub_cli.status()
+                        self.assertEqual(ctx_pub_busy.exception.status_code, 503)
+                        st_priv_ok = priv_cli.status()
+                        self.assertIn("campaign", st_priv_ok)
+                    finally:
+                        srv.public_req_sem.release()
+
+                    # P2-04: Right-shift spool sequence resync (remaining=[seq 2, seq 3] while coordinator is at base_seq=2
+                    # so seq 2 -> 3 and seq 3 -> 4 without clobbering seq 3!)
+                    l_rs = priv_cli.acquire_lease("priv-resync", requested_seeds=16)["lease"]
+                    dp_a = _find_first_real_dp(l_rs["seed_lo"], std_tbl, w=w)
+                    dp_b = _find_first_real_dp(l_rs["seed_lo"] + 1, std_tbl, w=w)
+                    dp_c = _find_first_real_dp(l_rs["seed_lo"] + 2, std_tbl, w=w)
+                    dp_d = _find_first_real_dp(l_rs["seed_lo"] + 3, std_tbl, w=w)
+                    # Advance coordinator directly to last_batch_seq=2 using dp_a and dp_b
+                    priv_cli.submit_dpbin(l_rs["lease_id"], l_rs["lease_token"], 1, c131.pack_dpbin_record(dp_a))
+                    priv_cli.submit_dpbin(l_rs["lease_id"], l_rs["lease_token"], 2, c131.pack_dpbin_record(dp_b))
+                    # Create local spooler starting at stale seq 1, 2, 3 (where seq 1 fails 409, and remaining [2, 3]
+                    # MUST right-shift to [3, 4] without overwriting seq 3's dp_d!)
+                    rs_spool = c131.StoreAndForwardSpooler(td_lp / "rs_spool", priv_cli)
+                    rs_spool.enqueue_dps(l_rs["lease_id"], l_rs["lease_token"], [dp_a], l_rs["seed_lo"] + 1)  # stale seq 1 -> 409
+                    rs_spool.enqueue_dps(l_rs["lease_id"], l_rs["lease_token"], [dp_c], l_rs["seed_lo"] + 3)  # seq 2 -> shifts to 3!
+                    rs_spool.enqueue_dps(l_rs["lease_id"], l_rs["lease_token"], [dp_d], l_rs["seed_lo"] + 4)  # seq 3 -> shifts to 4!
+                    sent_rs = rs_spool.flush_pending()
+                    self.assertEqual(sent_rs, 2)
+                    self.assertEqual(rs_spool.uploaded_dps, 2)
+                    self.assertEqual(coord.leases[l_rs["lease_id"]]["last_batch_seq"], 4)
+                    self.assertEqual(coord.leases[l_rs["lease_id"]]["dps_accepted"], 4)
+
+                    # P2-07: Worker with lease_seeds=None clamps auto-estimate to max_lease_seeds=16,
+                    # survives a transient 503 during mid-run MultiLeaseSeedAllocator rotation,
+                    # AND preserves pending DPs + slot checkpoint if an unrecoverable 403 occurs later!
+                    flaky_calls = {"n": 0}
+                    orig_acq = c131.CoordinatorClient.acquire_lease
+
+                    def _flaky_acquire(self_cli, worker_id, requested_seeds=None, gpu_info=None):
+                        flaky_calls["n"] += 1
+                        if flaky_calls["n"] == 2:
+                            raise c131.CoordinatorHTTPError(503, "POST", "/api/v1/lease", '{"error":"transient busy"}')
+                        if flaky_calls["n"] >= 4:
+                            raise c131.CoordinatorHTTPError(403, "POST", "/api/v1/lease", '{"error":"simulated auth revoke"}')
+                        return orig_acq(self_cli, worker_id, requested_seeds=requested_seeds, gpu_info=gpu_info)
+
+                    with mock.patch.object(c131.CoordinatorClient, "acquire_lease", _flaky_acquire):
+                        w_p07 = c131.DistributedLeaseWorker(
+                            coordinator_url=url,
+                            work_dir=td_lp / "w_p07",
+                            worker_id="spot-p07",
+                            auth_token="fleet-tok",
+                            num_threads=4,
+                            batch_per_thread=4,  # 16 walks -> forces rotation on very first DP!
+                            steps_per_call=256,
+                            lease_seeds=None,  # Auto-estimates >16 -> must clamp to campaign max_lease_seeds=16!
+                            engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                            transport=tx,
+                        )
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_p07:
+                            w_p07.run(max_batches=20, release_on_stop=False)
+                        self.assertEqual(ctx_p07.exception.status_code, 403)
+                        self.assertGreaterEqual(flaky_calls["n"], 4)  # Proves call #2 (503) retried and succeeded on #3!
+                        self.assertTrue(w_p07.slot_ckpt_path.exists())
+                        self.assertTrue(w_p07.lease_meta_path.exists())
+                        self.assertGreater(w_p07.spooler.uploaded_dps, 0)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
+            # P2-10: IPv6 CoordinatorHTTPServer(("::1", 0), coord) bind check (when host OS enables ::1)
+            with c131.CoordinatorState(td_lp / "coord_v6", w=w, auth_token="v6-tok") as coord_v6:
+                try:
+                    srv6 = c131.CoordinatorHTTPServer(("::1", 0), coord_v6)
+                except OSError:
+                    srv6 = None
+                if srv6 is not None:
+                    try:
+                        self.assertEqual(srv6.address_family, socket.AF_INET6)
+                    finally:
+                        srv6.server_close()
+
+    def test_pass3_adversarial_review_regressions(self):
+        """Regression suite covering Pass 3 findings (P3-01..P3-09):
+        - P3-01: Untrusted cross-batch duplicate DP replay cannot inflate confirmed_cursor or bloat archive.dpbin.
+        - P3-02: Lossless in-place spool sequence-gap recovery after transient heartbeat failure (zero valid DPs quarantined).
+        - P3-03: DistributedLeaseWorker retires 409-expired leases on heartbeat & clamps MAX_STEPS_DELTA transmissions.
+        - P3-04: Multi-header X-Forwarded-For spoofing defense (`get_all`) & duplicate Content-Length 400 rejection.
+        - P3-05/07/08/09: C11 eccp131_filter_pruned_entries, startup tombstone compaction clearing _pruned_rids,
+                 archive recovery independent of lowered max_steps, and strict URL query/fragment/userinfo rejection.
+        """
+        w = 6
+        std_tbl = s131.build_eccp131_table()
+
+        # 1. P3-09: Reject query, fragment, userinfo, and hostless coordinator URLs
+        for bad_url in (
+            "https://coord.example.com/api?foo=1",
+            "https://coord.example.com#frag",
+            "https://user:pass@coord.example.com",
+            "https://:13100",
+        ):
+            with self.assertRaises(ValueError):
+                c131.CoordinatorClient(bad_url)
+
+        # 2. P3-01 bitmap promotion unit check + P3-05 C11 filter_pruned_entries + P3-08 max_steps archive preservation
+        tr = c131._UntrustedLeaseSeedTracker(1000, 1064)
+        for s_off in range(64):
+            self.assertFalse(tr.is_seen(1000 + s_off))
+            tr.mark_seen(1000 + s_off)
+            self.assertTrue(tr.is_seen(1000 + s_off))
+        self.assertIsNotNone(tr._bitmap)
+        self.assertIsNone(tr._sparse)
+
+        dp_long_step = _find_first_real_dp(7, std_tbl, w=w)
+        self.assertGreater(dp_long_step["steps"], 2)
+        with tempfile.TemporaryDirectory() as td_p08:
+            with c131.RadixDpStore(td_p08, w=w, hot_cache_slots=16) as st1:
+                st1.ingest_dpbin_batch(c131.pack_dpbin_record(dp_long_step))
+                st1.ingest_dpbin_batch(c131.pack_dpbin_record(_find_first_real_dp(8, std_tbl, w=w)))
+                # Simulate crash after writing duplicate/uncompacted tombstones to tombstones.bin
+                st1._tombstones_fh.write(struct.pack("<QQ", 0, 0))
+                st1._tombstones_fh.flush()
+            # Reopen with max_steps=1 (lower than historical steps!) -> must NOT peel valid tail records,
+            # AND startup compaction must compact rec_id=0 and leave _pruned_rids empty!
+            with c131.RadixDpStore(td_p08, w=w, max_steps=1, hot_cache_slots=16) as st2:
+                self.assertEqual(st2.total_records, 2)
+                self.assertEqual(sum(st2.shard_counts), 1)
+                self.assertEqual(st2._compacted_tombstones, 1)
+                self.assertEqual(st2._pruned_rids, set())
+
+        # 3. Live HTTP tests for P3-01, P3-02, P3-03, P3-04
+        with tempfile.TemporaryDirectory() as td_p3:
+            td_p = Path(td_p3)
+            with c131.CoordinatorState(
+                data_dir=td_p / "coord",
+                w=w,
+                auth_token="fleet-p3",
+                admin_token="admin-p3",
+                allow_public_workers=True,
+                base_seed=500,
+                default_lease_seeds=50,
+                max_lease_seeds=200,
+                max_untrusted_lease_seeds=60,
+                lease_ttl_sec=0.12,
+                max_active_leases_per_public_ip=1,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord, trust_proxy_headers=True)
+                port = srv.server_address[1]
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True)
+                thr.start()
+                url = f"http://127.0.0.1:{port}"
+                try:
+                    tx = _build_wire_transport_if_tcp_sandboxed(srv)
+                    pub_cli = c131.CoordinatorClient(url, transport=tx)
+                    priv_cli = c131.CoordinatorClient(url, auth_token="fleet-p3", transport=tx)
+
+                    # P3-04: Raw multi-line X-Forwarded-For spoofing + duplicate Content-Length 400 check
+                    def _send_raw_http(raw_wire: bytes) -> int:
+                        if tx is not None:
+                            cli_s, srv_s = socket.socketpair()
+                            try:
+                                cli_s.settimeout(5.0)
+                                srv.process_request(srv_s, ("127.0.0.1", 0))
+                                cli_s.sendall(raw_wire)
+                                resp_b = b""
+                                while True:
+                                    part = cli_s.recv(4096)
+                                    if not part:
+                                        break
+                                    resp_b += part
+                                return int(resp_b.split(b" ", 2)[1])
+                            finally:
+                                cli_s.close()
+                        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s_tcp:
+                            s_tcp.sendall(raw_wire)
+                            resp_b = b""
+                            while True:
+                                part = s_tcp.recv(4096)
+                                if not part:
+                                    break
+                                resp_b += part
+                            return int(resp_b.split(b" ", 2)[1])
+
+                    # Duplicate Content-Length header lines -> HTTP 400 Bad Request
+                    dup_cl_req = (
+                        b"POST /api/v1/lease HTTP/1.1\r\n"
+                        b"Host: 127.0.0.1\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: 2\r\n"
+                        b"Content-Length: 2\r\n\r\n{}"
+                    )
+                    self.assertEqual(_send_raw_http(dup_cl_req), 400)
+
+                    # Multi-line X-Forwarded-For: attacker sends line 1 (1.1.1.1 then 2.2.2.2), proxy appends line 2 (198.51.100.88)
+                    body_m1 = json.dumps({"worker_id": "mhdr-1", "requested_seeds": 10}).encode("utf-8")
+                    req_m1 = (
+                        b"POST /api/v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                        b"X-Forwarded-For: 1.1.1.1\r\n"
+                        b"X-Forwarded-For: 198.51.100.88\r\n"
+                        b"Content-Length: " + str(len(body_m1)).encode("ascii") + b"\r\n\r\n" + body_m1
+                    )
+                    self.assertEqual(_send_raw_http(req_m1), 200)
+                    body_m2 = json.dumps({"worker_id": "mhdr-2", "requested_seeds": 10}).encode("utf-8")
+                    req_m2 = (
+                        b"POST /api/v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                        b"X-Forwarded-For: 2.2.2.2\r\n"
+                        b"X-Forwarded-For: 198.51.100.88\r\n"
+                        b"Content-Length: " + str(len(body_m2)).encode("ascii") + b"\r\n\r\n" + body_m2
+                    )
+                    self.assertEqual(_send_raw_http(req_m2), 403)
+                    time.sleep(0.16)  # let short TTL expire mhdr-1
+
+                    # P3-01: Cross-batch duplicate replay on 50-seed untrusted lease cannot inflate cursor or bloat archive!
+                    coord.lease_ttl_sec = 30.0
+                    # Drain the 10-seed reclaimed range from mhdr-1 first so l_dup gets a full 50-seed lease
+                    l_drain = priv_cli.acquire_lease("drain-10", requested_seeds=10)["lease"]
+                    priv_cli.release(l_drain["lease_id"], l_drain["lease_token"], seed_cursor=l_drain["seed_hi"])
+                    l_dup = pub_cli.acquire_lease("dup-replayer", requested_seeds=50)["lease"]
+                    self.assertEqual(l_dup["seed_hi"] - l_dup["seed_lo"], 50)
+                    dp_lo = _find_first_real_dp(l_dup["seed_lo"], std_tbl, w=w)
+                    dp_hi = _find_first_real_dp(l_dup["seed_hi"] - 1, std_tbl, w=w)
+                    r_b1 = pub_cli.submit_dpbin(
+                        l_dup["lease_id"], l_dup["lease_token"], 1,
+                        c131.pack_dpbin_record(dp_lo) + c131.pack_dpbin_record(dp_hi),
+                    )
+                    self.assertEqual(r_b1["accepted"], 2)
+                    self.assertEqual(r_b1["confirmed_cursor"], l_dup["seed_lo"] + 4)
+                    recs_before = coord.store.total_records
+                    # Re-submit reversed order (distinct SHA-256!) across seq 2 & 3 -> accepted=0, 0 archive growth!
+                    for seq_dup in (2, 3):
+                        r_dup = pub_cli.submit_dpbin(
+                            l_dup["lease_id"], l_dup["lease_token"], seq_dup,
+                            c131.pack_dpbin_record(dp_hi) + c131.pack_dpbin_record(dp_lo),
+                        )
+                        self.assertEqual(r_dup["accepted"], 0)
+                        self.assertEqual(r_dup["confirmed_cursor"], l_dup["seed_lo"] + 4)
+                    self.assertEqual(coord.store.total_records, recs_before)
+                    rel_dup = pub_cli.release(l_dup["lease_id"], l_dup["lease_token"], seed_cursor=l_dup["seed_hi"])
+                    self.assertEqual(rel_dup["reclaimed_seeds"], 46)
+
+                    # P3-02: Sequence-gap recovery after transient heartbeat failure during 422 quarantine!
+                    l_gap = priv_cli.acquire_lease("priv-gap", requested_seeds=20)["lease"]
+                    g_dps = [_find_first_real_dp(l_gap["seed_lo"] + k, std_tbl, w=w) for k in range(3)]
+                    gap_spool = c131.StoreAndForwardSpooler(td_p / "gap_spool", priv_cli)
+                    for idx_g, d_g in enumerate(g_dps):
+                        gap_spool.enqueue_dps(l_gap["lease_id"], l_gap["lease_token"], [d_g], l_gap["seed_lo"] + idx_g + 1)
+                    seg_bins = sorted(gap_spool.spool_dir.glob("spool_*.dpbin"))
+                    self.assertEqual(len(seg_bins), 3)
+                    # Corrupt segment 1's CRC -> 422, and fail the first heartbeat (503) so [2, 3] remain un-renumbered!
+                    corrupt1 = bytearray(seg_bins[0].read_bytes())
+                    corrupt1[3] ^= 0xFF
+                    seg_bins[0].write_bytes(bytes(corrupt1))
+                    hb_calls = {"n": 0}
+                    orig_hb = priv_cli.heartbeat
+
+                    def _flaky_hb(*a, **kw):
+                        hb_calls["n"] += 1
+                        if hb_calls["n"] == 1:
+                            raise c131.CoordinatorHTTPError(503, "POST", "/api/v1/heartbeat", '{"error":"busy"}')
+                        return orig_hb(*a, **kw)
+
+                    with mock.patch.object(priv_cli, "heartbeat", side_effect=_flaky_hb):
+                        sent_gap = gap_spool.flush_pending()
+                    self.assertEqual(sent_gap, 2)
+                    self.assertEqual(gap_spool.uploaded_dps, 2)
+                    q_gap = list((gap_spool.spool_dir / "quarantine").glob("spool_*.json"))
+                    self.assertEqual(len(q_gap), 1)  # ONLY corrupt segment 1 was quarantined!
+
+                    # P3-03: Expired lease replacement on heartbeat + MAX_STEPS_DELTA clamping!
+                    coord.lease_ttl_sec = 0.08
+                    w_exp = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_exp",
+                        worker_id="spot-exp",
+                        auth_token="fleet-p3",
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=2,
+                        lease_seeds=10,
+                        heartbeat_interval_sec=0.01,
+                        spool_flush_dps=1,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                    )
+                    # Acquire lease, let it expire before stepping, and verify worker replaces expired lease on heartbeat!
+                    first_l, camp_e = w_exp._acquire_one_lease(campaign=priv_cli.status()["campaign"])
+                    old_lid = first_l.lease_id
+                    multi_e = c131.MultiLeaseSeedAllocator([first_l], lambda: w_exp._acquire_one_lease(campaign=camp_e)[0])
+                    rem_clamped = w_exp._spool_harvested_dps(
+                        [_find_first_real_dp(first_l.seed_lo, std_tbl, w=w)],
+                        multi_e,
+                        c131.MAX_STEPS_DELTA + 777,
+                        try_upload=True,
+                    )
+                    self.assertEqual(rem_clamped, 777)
+                    w_exp._save_worker_checkpoint(
+                        c131.CpuSimulatedWalkEngine(w=w, num_threads=1, batch_per_thread=2, rng_t=multi_e, table=std_tbl),
+                        multi_e,
+                        camp_e["cfg_digest_hex"],
+                    )
+                    time.sleep(0.12)  # expire old_lid!
+                    coord.lease_ttl_sec = 30.0
+                    res_exp = w_exp.run(max_batches=2, release_on_stop=True)
+                    self.assertEqual(res_exp["batches_ran"], 2)
+                    self.assertEqual(coord.leases[old_lid]["status"], "expired")
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
+    def test_pass4_adversarial_review_regressions(self):
+        """Regression suite covering Pass 4 findings (P1-1, P1-2, P2-1, P3-1, P3-2):
+          - P1-1: Size-aliased shard file after pre-crash tombstone compaction triggers full
+                  rebuild on restart and recovers the unscanned delta 131-bit DL collision
+          - P1-2: Untrusted cross-batch duplicate decoy padding cannot dilute spot-audit sampling
+          - P2-1: DistributedLeaseWorker evicts & re-initializes active walk slots on 404/409
+                  heartbeat lease expiry
+          - P3-1: StoreAndForwardSpooler isolates underscore-prefixed lease IDs ('l1' vs 'l1_b')
+          - P3-2: _CoordinatorHTTPHandler rejects non-RFC-9110 Content-Length ('+52', '5_2')
+        """
+        w = 6
+        l_test, q_test, table, base_seed, override_t2, dp1, dp2 = _make_planted_131bit_collision(w=w)
+        overrides = {base_seed + 1: override_t2}
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. P1-1: Pre-crash tombstone compaction + post-ir delta byte-size alias on shard_s.idx
+            p11_dir = td_p / "p11_store"
+            with c131.RadixDpStore(
+                p11_dir,
+                w=w,
+                q_point=q_test,
+                start_overrides=overrides,
+                hot_cache_slots=16,
+                shard_scan_delta_threshold=100,
+                immediate_small_shard_max_entries=0,
+            ) as store1:
+                s_target = int(store1.verify_dpbin_bytes(c131.pack_dpbin_record(dp1))[0][0])
+                same_shard_dps: list[dict] = []
+                evict_dps: list[dict] = []
+                probe_seed = base_seed + 100
+                while len(same_shard_dps) < 2 or len(evict_dps) < 32:
+                    cand = _find_first_real_dp(probe_seed, table, w=w, q_point=q_test)
+                    probe_seed += 1
+                    if cand["x"] == dp1["x"]:
+                        continue
+                    s_cand = int(store1.verify_dpbin_bytes(c131.pack_dpbin_record(cand))[0][0])
+                    if s_cand == s_target and len(same_shard_dps) < 2:
+                        same_shard_dps.append(cand)
+                    elif len(evict_dps) < 32:
+                        evict_dps.append(cand)
+                dp_bad, dp_post = same_shard_dps[0], same_shard_dps[1]
+
+                # Ingest dp1 (rec_id=0), dp_bad (rec_id=1), and 32 cache-evicting DPs; compact shards!
+                init_batch = b"".join(c131.pack_dpbin_record(d) for d in ([dp1, dp_bad] + evict_dps))
+                store1.ingest_dpbin_batch(init_batch, wait_collisions=True)
+                store1.scan_dirty_shards(force=True, wait_collisions=True)
+                self.assertIsNone(store1.solution)
+
+                # Ingest dp2 as an unscanned delta entry in s_target (cold-shard miss, immediate=0)
+                store1.ingest_dpbin_batch(c131.pack_dpbin_record(dp2), wait_collisions=False)
+                self.assertIsNone(store1.solution)
+                old_shard_bytes = store1._shard_path(s_target).stat().st_size
+
+                # Tombstone rec_id=1 (dp_bad) in tombstones.bin without rewriting index_meta.json
+                store1.mark_records_for_pruning([1])
+
+                # Simulate crash inside ingest_preverified_batch AFTER archive append + shard compaction
+                # (removing 1 tombstone + adding 1 post-ir record => identical shard byte size!)
+                # BEFORE _save_index_meta_unlocked() persists pending_collisions or updated ir/ct:
+                raw_post = c131.pack_dpbin_record(dp_post)
+                sh_p, klo_p, khi_p, _, _ = store1.verify_dpbin_bytes(raw_post)
+                with store1._lock:
+                    fh = store1._archive_fh
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(raw_post)
+                    fh.flush()
+                    store1._append_shard_entries_unlocked(sh_p, klo_p, khi_p, store1.total_records, 0, 1)
+                    store1.total_records += 1
+                    leaked_pairs = store1._scan_shard_unlocked(s_target)
+                    self.assertTrue(len(leaked_pairs) >= 1)
+                    # Confirm exact byte-size alias on disk without rewriting index_meta.json!
+                    self.assertEqual(store1._shard_path(s_target).stat().st_size, old_shard_bytes)
+
+            # Reopen RadixDpStore: boot invariant must detect size-aliased tombstone compaction,
+            # rebuild all shards from archive.dpbin, and recover the 131-bit discrete log l_test!
+            with c131.RadixDpStore(
+                p11_dir,
+                w=w,
+                q_point=q_test,
+                start_overrides=overrides,
+                hot_cache_slots=16,
+            ) as store2:
+                self.assertEqual(store2.flush_collisions(), l_test)
+                self.assertEqual(store2.solution, l_test)
+
+            # 2. P1-2, P2-1, P3-1, P3-2 over live HTTP coordinator
+            std_tbl = s131.build_eccp131_table()
+            with c131.CoordinatorState(
+                td_p / "coord_p4",
+                w=w,
+                auth_token="fleet-p4",
+                admin_token="admin-p4",
+                allow_public_workers=True,
+                default_lease_seeds=200,
+                max_lease_seeds=500,
+                audit_samples_untrusted=1,
+                audit_rate_untrusted=0.0,
+                max_strikes=1,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                tx = _build_wire_transport_if_tcp_sandboxed(srv)
+                thr = threading.Thread(target=srv.serve_forever, daemon=True)
+                thr.start()
+                host, port = srv.server_address[:2]
+                url = f"http://{host}:{port}"
+                try:
+                    pub_cli = c131.CoordinatorClient(url, transport=tx)
+                    priv_cli = c131.CoordinatorClient(url, auth_token="fleet-p4", transport=tx)
+
+                    # P3-2: Reject non-RFC-9110 Content-Length ('+52', '5_2') with HTTP 400
+                    for bad_cl in ("+2", "0_2"):
+                        body_min = b"{}"
+                        hdr_cl = {"Content-Type": "application/json", "Content-Length": bad_cl}
+                        if tx is not None:
+                            st_cl, _ = tx("POST", "/api/v1/lease", body_min, hdr_cl, 5.0)
+                        else:
+                            c_cl = http.client.HTTPConnection(host, port, timeout=5.0)
+                            try:
+                                c_cl.request("POST", "/api/v1/lease", body=body_min, headers=hdr_cl)
+                                r_cl = c_cl.getresponse()
+                                r_cl.read()
+                                st_cl = r_cl.status
+                            finally:
+                                c_cl.close()
+                        self.assertEqual(st_cl, 400)
+
+                    # P1-2: 99 already-seen valid decoy DPs + 1 novel forged DP must audit the 1 novel
+                    # forged DP with 100% certainty (audit_samples_untrusted=1, audit_rate_untrusted=0.0)!
+                    l_pad = pub_cli.acquire_lease("pub-padder", requested_seeds=150)["lease"]
+                    s_lo = l_pad["seed_lo"]
+                    decoys = [_find_first_real_dp(s_lo + i, std_tbl, w=w) for i in range(99)]
+                    res_b1 = pub_cli.submit_dpbin(
+                        l_pad["lease_id"],
+                        l_pad["lease_token"],
+                        batch_seq=1,
+                        raw_dpbin=b"".join(c131.pack_dpbin_record(d) for d in decoys),
+                        seed_cursor=s_lo + 99,
+                    )
+                    self.assertEqual(res_b1["accepted"], 99)
+
+                    # Forge a valid curve point with w-mask == 0 for novel seed s_lo + 100 at wrong step count
+                    real_100 = _find_first_real_dp(s_lo + 100, std_tbl, w=w)
+                    forged_100 = dict(real_100, steps=real_100["steps"] + 1)
+                    padded_payload = b"".join(c131.pack_dpbin_record(d) for d in (decoys + [forged_100]))
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_pad:
+                        pub_cli.submit_dpbin(
+                            l_pad["lease_id"],
+                            l_pad["lease_token"],
+                            batch_seq=2,
+                            raw_dpbin=padded_payload,
+                            seed_cursor=s_lo + 101,
+                        )
+                    self.assertEqual(ctx_pad.exception.status_code, 422)
+                    self.assertTrue(coord.workers["public:pub-padder"]["banned"])
+
+                    # P3-1: StoreAndForwardSpooler underscore lease-ID prefix isolation ('a1' vs 'a1_b')
+                    sp_p31 = c131.StoreAndForwardSpooler(td_p / "sp_p31", priv_cli)
+                    dp_sample = decoys[0]
+                    m_a1 = sp_p31.enqueue_dps("a1", "tok1", [dp_sample], seed_cursor=None)
+                    m_a1b = sp_p31.enqueue_dps("a1_b", "tok2", [dp_sample], seed_cursor=None)
+                    with sp_p31._lock:
+                        sp_p31._renumber_lease_segments_in_place_unlocked("a1", 10)
+                        doc_a1 = json.loads(m_a1.read_text(encoding="utf-8"))
+                        doc_a1b = json.loads(m_a1b.read_text(encoding="utf-8"))
+                        self.assertEqual(doc_a1["batch_seq"], 11)
+                        self.assertEqual(doc_a1b["batch_seq"], 1)  # untouched!
+                        sp_p31._quarantine_all_for_dead_lease_unlocked("a1", "expired")
+                        self.assertFalse(m_a1.exists())
+                        self.assertTrue(m_a1b.exists())
+
+                    # P2-1: Live in-flight walk slot eviction when active lease expires (404/409) mid-run!
+                    created_engines: list[c131.CpuSimulatedWalkEngine] = []
+
+                    def _make_tracked_engine(**kw):
+                        eng = c131.CpuSimulatedWalkEngine(**kw, table=std_tbl)
+                        created_engines.append(eng)
+                        return eng
+
+                    w_p21 = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_p21",
+                        worker_id="spot-p21",
+                        auth_token="fleet-p4",
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=1,
+                        lease_seeds=20,
+                        heartbeat_interval_sec=1e-6,
+                        spool_flush_dps=1,
+                        engine_factory=_make_tracked_engine,
+                        transport=tx,
+                    )
+                    orig_step = c131.CpuSimulatedWalkEngine.step
+                    expired_range: list[tuple[int, int]] = []
+
+                    def _expire_on_first_step(eng_self, num_steps=64, auto_replace=True):
+                        if not expired_range:
+                            # Capture initial active lease seed range, force-expire it on coordinator,
+                            # and let another worker claim the reclaimed range during the simulated outage!
+                            with coord._lock:
+                                for info in coord.leases.values():
+                                    if info["worker_id"] == "spot-p21" and info["status"] == "active":
+                                        expired_range.append((int(info["seed_lo"]), int(info["seed_hi"])))
+                                        info["expires_at"] = 0.0
+                                coord._reap_expired_leases_unlocked(time.time())
+                            while coord.reclaimed_ranges:
+                                priv_cli.acquire_lease("other-spot", requested_seeds=200)
+                            self.assertTrue(len(expired_range) == 1)
+                            self.assertTrue(eng_self.has_active_seed_in_range(*expired_range[0]))
+                            time.sleep(0.002)
+                        return orig_step(eng_self, num_steps=num_steps, auto_replace=auto_replace)
+
+                    with mock.patch.object(c131.CpuSimulatedWalkEngine, "step", _expire_on_first_step):
+                        res_p21 = w_p21.run(max_batches=2, release_on_stop=True)
+                    self.assertEqual(res_p21["batches_ran"], 2)
+                    self.assertEqual(len(created_engines), 1)
+                    exp_lo, exp_hi = expired_range[0]
+                    # Every active slot in the expired [exp_lo, exp_hi) range must have been evicted & replaced!
+                    self.assertFalse(created_engines[0].has_active_seed_in_range(exp_lo, exp_hi))
+                    self.assertTrue(all(s["active"] == 1 and not (exp_lo <= s["t"] < exp_hi) for s in created_engines[0]._slots))
+
+                    # Pass 5 Astra filesystem & multi-GPU supervisor lifecycle regressions:
+                    # (a) Startup metadata EIO must NEVER delete paired .dpbin as an orphan!
+                    sp_eio_dir = td_p / "sp_eio"
+                    sp_eio = c131.StoreAndForwardSpooler(sp_eio_dir, priv_cli)
+                    m_eio = sp_eio.enqueue_dps("b1", "tok-eio", [dp_sample], seed_cursor=10)
+                    b_eio = m_eio.with_suffix(".dpbin")
+                    orig_read_text = Path.read_text
+
+                    def _eio_on_meta(path_self, *a, **kw):
+                        if path_self == m_eio:
+                            raise OSError(5, "Simulated EIO")
+                        return orig_read_text(path_self, *a, **kw)
+
+                    with mock.patch.object(Path, "read_text", _eio_on_meta):
+                        sp_eio_reopen = c131.StoreAndForwardSpooler(sp_eio_dir, priv_cli)
+                    self.assertTrue(b_eio.exists())
+                    self.assertTrue(m_eio.exists())
+                    self.assertGreaterEqual(sp_eio_reopen._file_id_by_lease.get("b1", 0), 1)
+
+                    # (b) ENOSPC during quarantine metadata write falls back to atomic os.replace without deleting files!
+                    with mock.patch.object(c131, "_atomic_write_json", side_effect=OSError(28, "No space left on device")):
+                        with sp_eio._lock:
+                            self.assertTrue(sp_eio._quarantine_rejected_segment_unlocked(m_eio, b_eio, "simulated ENOSPC"))
+                    self.assertTrue((sp_eio_dir / "quarantine" / m_eio.name).exists())
+                    self.assertTrue((sp_eio_dir / "quarantine" / b_eio.name).exists())
+
+                    # (b2) Read-only / EROFS quarantine failure terminates flush_pending cleanly (no infinite spin)
+                    # and preserves original files; seed_cursor=None flushes cleanly!
+                    l_none_cur = priv_cli.acquire_lease("spot-none-cur", requested_seeds=10)["lease"]
+                    sp_ro = c131.StoreAndForwardSpooler(td_p / "sp_ro", priv_cli)
+                    dp_none = _find_first_real_dp(l_none_cur["seed_lo"], std_tbl, w=w)
+                    sp_ro.enqueue_dps(l_none_cur["lease_id"], l_none_cur["lease_token"], [dp_none], seed_cursor=None)
+                    self.assertEqual(sp_ro.flush_pending(), 1)
+                    m_corrupt = sp_ro.enqueue_dps("c1", "tok-ro", [dp_none], seed_cursor=None)
+                    m_corrupt.write_text("{corrupt-json", encoding="utf-8")
+                    with mock.patch.object(Path, "mkdir", side_effect=OSError(30, "Read-only file system")):
+                        self.assertEqual(sp_ro.flush_pending(), 0)
+                    self.assertTrue(m_corrupt.exists())
+                    self.assertTrue(m_corrupt.with_suffix(".dpbin").exists())
+
+                    # (c) Multi-GPU supervisor kills ALL stuck children even if post-SIGKILL wait times out, and returns non-zero (1)!
+                    import argparse as _ap
+                    sup_args = _ap.Namespace(
+                        gpus="0,1",
+                        auth_token="fleet-p4",
+                        coordinator=url,
+                        work_dir=str(td_p / "sup_wd"),
+                        worker_id="sup-node",
+                        batch_per_thread=2,
+                        num_threads=1,
+                        steps_per_call=1,
+                        lease_seeds=10,
+                        checkpoint_interval_sec=30.0,
+                        heartbeat_interval_sec=5.0,
+                        min_power_limit_watts=None,
+                        release_on_stop=False,
+                        allow_insecure_http=True,
+                    )
+                    p0, p1 = mock.MagicMock(), mock.MagicMock()
+                    p0.poll.return_value = None
+                    p1.poll.return_value = None
+                    p0.wait.side_effect = [
+                        subprocess.TimeoutExpired("w0", 15.0),
+                        subprocess.TimeoutExpired("w0", 2.0),
+                    ]
+                    p1.wait.side_effect = [
+                        subprocess.TimeoutExpired("w1", 0.05),
+                        -9,
+                    ]
+                    sig_handlers = {}
+                    with mock.patch.object(signal, "signal", side_effect=lambda s, h: sig_handlers.setdefault(s, h)), \
+                         mock.patch.object(subprocess, "Popen", side_effect=[p0, p1]), \
+                         mock.patch.object(c131, "CoordinatorClient") as m_cli, \
+                         mock.patch.object(time, "sleep", side_effect=lambda _: sig_handlers[signal.SIGTERM](signal.SIGTERM, None)):
+                        m_cli.return_value.status.return_value = {"solved": False}
+                        rc_sup = c131.run_multi_gpu_supervisor(sup_args)
+                    self.assertEqual(rc_sup, 1)
+                    self.assertEqual(p0.kill.call_count, 1)
+                    self.assertEqual(p1.kill.call_count, 1)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()
