@@ -295,7 +295,7 @@ class EccP131SolverTests(unittest.TestCase):
             # Exercise mont_sqr_sub2_p3_28 at its b34 == UINT64_MAX (-1 mod 2^64) wrap-and-cancel
             # ceiling ((x1_m >> 84) + ((rx_m + p) >> 84) == P3_EX34 + 1 == 0xdaa57cbd7b9c) across
             # all 4 GPU call sites: General fallback, escape_cycles_kernel, WarpSpec slow bank,
-            # and WarpSpec am == FULL_MASK fast hot path (both nonzero lam and lam == 0).
+            # and WarpSpec am == FULL_MASK fast hot path (incl. ry == y1 => lam === 0 mod p).
             p_f = s131.ECCP131_P
             curve = s131.ECCP131_CURVE
             inv_r140 = pow(1 << 140, -1, p_f)
@@ -329,7 +329,7 @@ class EccP131SolverTests(unittest.TestCase):
             custom_tbl = list(table)
             custom_tbl[j0] = (pt_rx2[0], pt_rx2[1], 1, 0)
             custom_tbl[j1] = (pt_rx1[0], pt_rx1[1], 1, 0)
-            custom_tbl[j_zero] = (pt_rx1[0], pt_x1[1], 1, 0)  # ry == y1 => lam == 0 & b34 == UINT64_MAX
+            custom_tbl[j_zero] = (pt_rx1[0], pt_x1[1], 1, 0)  # ry == y1 => lam === 0 (mod p) & b34 == UINT64_MAX
 
             pt_x2, _, _, j2, _ = s131._step_one_point(pt_x1, 1, 0, j1, custom_tbl, 32)
             pt_xz, _, _, jz, _ = s131._step_one_point(pt_x1, 1, 0, j_zero, custom_tbl, 32)

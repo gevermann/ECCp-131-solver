@@ -454,8 +454,9 @@ static constexpr uint64_t P3_EX34 = (uint64_t)(P3_3 - 2u) | ((uint64_t)P3_4 << 2
 static_assert(((uint64_t)P3_EX0 + ((uint64_t)P3_EX1 << 28)) ==
               ((uint64_t)P3_0 + ((uint64_t)P3_1 << 28) + (2ULL << 56)),
               "P3 excess low limbs mismatch");
-static_assert(((uint64_t)P3_EX2 + (P3_EX34 << 28) + 2ULL) ==
-              ((uint64_t)P3_2 + ((uint64_t)P3_3 << 28) + ((uint64_t)P3_4 << 56)),
+static_assert(((uint64_t)P3_EX2 + ((P3_EX34 & (uint64_t)MASK28) << 28) + 2ULL) ==
+              ((uint64_t)P3_2 + ((uint64_t)P3_3 << 28)) &&
+              (P3_EX34 >> 28) == (uint64_t)P3_4,
               "P3 excess high limbs mismatch");
 
 __device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rxp) {
