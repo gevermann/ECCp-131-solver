@@ -1914,7 +1914,48 @@ class EccP131SolverTests(unittest.TestCase):
             # Calling flush(fsync=True) after close() must raise RuntimeError rather than silently doing 0 fsyncs
             with self.assertRaises(RuntimeError):
                 sink_dl.flush(fsync=True)
+            # Overwriting an existing valid .ckpt exercises held advisory flock across os.replace
+            mock_s.dp_sink = None
+            mock_s.save_slot_checkpoint(slot_mock_path)
             mock_s.close()
+
+            # Unclosed AsyncDpSink dropped on exception / scope exit must be GC-finalized cleanly
+            # (releasing flock, FD, and _ACTIVE_CHECKPOINT_PATHS / _ACTIVE_CHECKPOINT_INODES)
+            import gc
+            import warnings
+            gc_ckpt = Path(td) / "gc_unclosed.dpbin"
+
+            def _drop_unclosed_sink():
+                _s_leak = s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=gc_ckpt,
+                                           track_collisions=False)
+                raise ValueError("caller failed before entering context manager")
+
+            with self.assertRaises(ValueError):
+                _drop_unclosed_sink()
+            gc.collect()
+            gc.collect()
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=gc_ckpt,
+                                  track_collisions=False) as s_reopen_gc:
+                s_reopen_gc.submit([dp1])
+                s_reopen_gc.flush()
+                self.assertEqual(s_reopen_gc.processed, 1)
+
+            # Multi-record JSONL checkpoint with torn trailing bytes containing '[' (0x5b) must
+            # truncate the torn tail cleanly, whereas balanced non-DP JSON array raises ValueError
+            for idx_tb, torn_tail_b in enumerate((b'{"t": 2, "steps": \xff[\x80', b"[[[")):
+                tb_path = Path(td) / f"torn_bracket_tail_{idx_tb}.jsonl"
+                tb_path.write_bytes(dp1_json + b"\n" + torn_tail_b)
+                with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=tb_path,
+                                      track_collisions=False) as s_tb:
+                    self.assertEqual(s_tb.recovered_records, 1)
+                self.assertEqual(tb_path.read_bytes(), dp1_json + b"\n")
+
+            bal_non_dp = Path(td) / "balanced_non_dp.jsonl"
+            bal_payload = dp1_json + b"\n[{}, {}]"
+            bal_non_dp.write_bytes(bal_payload)
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=bal_non_dp, track_collisions=False)
+            self.assertEqual(bal_non_dp.read_bytes(), bal_payload)
 
             # 4g) Strict parameter validation in benchmark_eccp131 & benchmarks/soak_600w.py + -i GPU scoping
             for bad_args in (
@@ -1963,6 +2004,21 @@ class EccP131SolverTests(unittest.TestCase):
                     cmd_passed = m_co.call_args[0][0]
                     self.assertIn("-i", cmd_passed)
                     self.assertEqual(cmd_passed[cmd_passed.index("-i") + 1], "2")
+
+                fake_stdout = io.StringIO("600.0, 66, 2680, P0\n")
+                fake_proc = SimpleNamespace(
+                    stdout=fake_stdout,
+                    terminate=lambda: None,
+                    wait=lambda timeout=None: 0,
+                    kill=lambda: None,
+                )
+                with warnings.catch_warnings(record=True) as w_rec:
+                    warnings.simplefilter("always", ResourceWarning)
+                    with mock.patch.object(soak_600w.subprocess, "Popen", return_value=fake_proc):
+                        mon = soak_600w.SmiMonitor(interval_sec=2)
+                        mon.close()
+                    self.assertTrue(fake_stdout.closed)
+                    self.assertEqual([x for x in w_rec if issubclass(x.category, ResourceWarning)], [])
 
             if not self.has_cuda:
                 return

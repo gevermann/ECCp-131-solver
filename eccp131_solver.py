@@ -47,6 +47,7 @@ import tempfile
 import threading
 import time
 import warnings
+import weakref
 import zlib
 from pathlib import Path
 
@@ -804,6 +805,7 @@ class AsyncDpSink:
     _ACTIVE_CHECKPOINTS_LOCK = threading.Lock()
     _ACTIVE_CHECKPOINT_PATHS: set[Path] = set()
     _ACTIVE_CHECKPOINT_INODES: set[tuple[int, int]] = set()
+    _ACTIVE_SLOT_SAVES: set[Path] = set()
 
     def __init__(self, table, w: int = DEFAULT_DP_WIDTH, q_point: tuple[int, int] = ECCP131_Q_POINT,
                  tag: bytes = b"eccp131-v1", checkpoint_path: str | Path | None = None,
@@ -874,9 +876,10 @@ class AsyncDpSink:
                     except OSError:
                         inode_key = None
                 with self._ACTIVE_CHECKPOINTS_LOCK:
-                    if res_path in self._ACTIVE_CHECKPOINT_PATHS or (
-                            inode_key is not None and inode_key in self._ACTIVE_CHECKPOINT_INODES):
-                        raise BlockingIOError(errno.EAGAIN, f"Checkpoint {self.checkpoint_path} is already open")
+                    if (res_path in self._ACTIVE_CHECKPOINT_PATHS or
+                            res_path in self._ACTIVE_SLOT_SAVES or
+                            (inode_key is not None and inode_key in self._ACTIVE_CHECKPOINT_INODES)):
+                        raise BlockingIOError(errno.EAGAIN, f"Checkpoint {self.checkpoint_path} is already in use")
                     self._ACTIVE_CHECKPOINT_PATHS.add(res_path)
                     self._registered_path = res_path
                     if inode_key is not None:
@@ -895,15 +898,56 @@ class AsyncDpSink:
                 fh.close()
                 raise
             self._fh = fh
-        self._thread = threading.Thread(target=self._run, name="eccp131-dp-sink", daemon=True)
+        self._gc_state: list = [self._fh, self._registered_path, self._registered_inode]
+        self._finalizer = weakref.finalize(
+            self, AsyncDpSink._finalize_gc, self._q, self._fsync_lock, self._gc_state
+        )
+        self._thread = threading.Thread(
+            target=AsyncDpSink._worker_entry,
+            args=(weakref.ref(self), self._q, self._fsync_lock, self._gc_state),
+            name="eccp131-dp-sink",
+            daemon=True,
+        )
         try:
             self._thread.start()
         except BaseException:
+            self._finalizer.detach()
+            self._gc_state[0] = None
+            self._gc_state[1] = None
+            self._gc_state[2] = None
             self._unregister_active_checkpoint()
             if self._fh is not None:
                 self._fh.close()
                 self._fh = None
             raise
+
+    @staticmethod
+    def _finalize_gc(q: queue.Queue, fsync_lock: threading.Lock, gc_state: list) -> None:
+        with fsync_lock:
+            fh, reg_path, reg_inode = gc_state
+            gc_state[0] = None
+            gc_state[1] = None
+            gc_state[2] = None
+            with AsyncDpSink._ACTIVE_CHECKPOINTS_LOCK:
+                if reg_path is not None:
+                    AsyncDpSink._ACTIVE_CHECKPOINT_PATHS.discard(reg_path)
+                if reg_inode is not None:
+                    AsyncDpSink._ACTIVE_CHECKPOINT_INODES.discard(reg_inode)
+            if fh is not None:
+                try:
+                    fh.close()
+                except BaseException:
+                    pass
+        while True:
+            try:
+                q.put_nowait(None)
+                break
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.task_done()
+                except queue.Empty:
+                    pass
 
     def _unregister_active_checkpoint(self) -> None:
         with self._ACTIVE_CHECKPOINTS_LOCK:
@@ -1180,9 +1224,15 @@ class AsyncDpSink:
                                 f"Corrupt or foreign JSONL checkpoint in {self.checkpoint_path}"
                             )
                     else:
-                        self._check_json_delimiter_budget(raw_line)
                         try:
-                            rec_obj = json.loads(raw_line.decode("utf-8"))
+                            text = raw_line.decode("utf-8")
+                            if (raw_line.count(b"{") != raw_line.count(b"}") or
+                                    raw_line.count(b"[") != raw_line.count(b"]")):
+                                raise json.JSONDecodeError(
+                                    "unbalanced JSON delimiters in trailing fragment", text, 0
+                                )
+                            self._check_json_delimiter_budget(raw_line)
+                            rec_obj = json.loads(text)
                         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                             if self.recovered_records > 0 or (
                                     valid_end == 0 and _is_torn_dp_json_prefix(raw_line)):
@@ -1272,6 +1322,11 @@ class AsyncDpSink:
         with self._fsync_lock:
             fh = self._fh
             self._fh = None
+            gc_state = getattr(self, "_gc_state", None)
+            if gc_state is not None:
+                gc_state[0] = None
+                gc_state[1] = None
+                gc_state[2] = None
             self._unregister_active_checkpoint()
             if fh is not None:
                 try:
@@ -1281,187 +1336,204 @@ class AsyncDpSink:
                         if self.error is None:
                             self.error = exc
                         self._failed = True
+        fin = getattr(self, "_finalizer", None)
+        if fin is not None:
+            fin.detach()
 
-    def _run(self) -> None:
-        fh = self._fh
+    @staticmethod
+    def _worker_entry(self_ref: weakref.ReferenceType, q: queue.Queue,
+                      fsync_lock: threading.Lock, gc_state: list) -> None:
         try:
             while True:
-                batch = self._q.get()
-                if batch is None:
+                batch = q.get()
+                sink = self_ref()
+                if batch is None or sink is None:
                     try:
-                        self._close_fh_under_fsync_lock()
+                        if sink is not None:
+                            sink._close_fh_under_fsync_lock()
                     finally:
-                        self._q.task_done()
+                        sink = None
+                        q.task_done()
                     break
-                if self._failed:
-                    self.unprocessed_dps.extend(batch)
-                    self._q.task_done()
-                    continue
-                batch_exc: BaseException | None = None
                 try:
-                    if fh is None:
-                        for idx, dp in enumerate(batch):
-                            try:
-                                self._apply_dp_in_memory(dp)
-                                self.processed += 1
-                            except BaseException as exc:
-                                self.unprocessed_dps.extend(batch[idx:])
-                                batch_exc = exc
-                                break
-                    else:
-                        is_bin = (self.checkpoint_format == "binary")
-                        staged: list[tuple[int, dict, bytes, int]] = []
-                        cum_bytes = 0
-                        val_fail_idx: int | None = None
-                        for idx, raw_dp in enumerate(batch):
-                            try:
-                                dp = self._validate_checkpoint_dp(raw_dp)
-                                if is_bin:
-                                    rec_bytes = self._pack_validated_dpbin_record(dp)
-                                else:
-                                    rec_bytes = (
-                                        json.dumps({"t": dp["t"], "steps": dp["steps"], "x": dp["x"], "y": dp["y"]}) + "\n"
-                                    ).encode("utf-8")
-                                cum_bytes += len(rec_bytes)
-                                staged.append((idx, dp, rec_bytes, cum_bytes))
-                            except BaseException as exc:
-                                val_fail_idx = idx
-                                batch_exc = exc
-                                break
+                    sink._process_one_batch(batch)
+                finally:
+                    sink = None
+                    q.task_done()
+        finally:
+            sink = self_ref()
+            if sink is not None:
+                sink._close_fh_under_fsync_lock()
+                sink = None
+            else:
+                AsyncDpSink._finalize_gc(q, fsync_lock, gc_state)
 
-                        start_pos = 0
+    def _process_one_batch(self, batch: list[dict]) -> None:
+        if self._failed:
+            self.unprocessed_dps.extend(batch)
+            return
+        fh = self._fh
+        batch_exc: BaseException | None = None
+        try:
+            if fh is None:
+                for idx, dp in enumerate(batch):
+                    try:
+                        self._apply_dp_in_memory(dp)
+                        self.processed += 1
+                    except BaseException as exc:
+                        self.unprocessed_dps.extend(batch[idx:])
+                        batch_exc = exc
+                        break
+            else:
+                is_bin = (self.checkpoint_format == "binary")
+                staged: list[tuple[int, dict, bytes, int]] = []
+                cum_bytes = 0
+                val_fail_idx: int | None = None
+                for idx, raw_dp in enumerate(batch):
+                    try:
+                        dp = self._validate_checkpoint_dp(raw_dp)
+                        if is_bin:
+                            rec_bytes = self._pack_validated_dpbin_record(dp)
+                        else:
+                            rec_bytes = (
+                                json.dumps({"t": dp["t"], "steps": dp["steps"], "x": dp["x"], "y": dp["y"]}) + "\n"
+                            ).encode("utf-8")
+                        cum_bytes += len(rec_bytes)
+                        staged.append((idx, dp, rec_bytes, cum_bytes))
+                    except BaseException as exc:
+                        val_fail_idx = idx
+                        batch_exc = exc
+                        break
+
+                start_pos = 0
+                if staged:
+                    with self._fsync_lock:
+                        try:
+                            fh.seek(0, os.SEEK_END)
+                            start_pos = fh.tell()
+                        except BaseException as exc:
+                            self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged)
+                            if val_fail_idx is not None:
+                                self.unprocessed_dps.extend(batch[val_fail_idx:])
+                                val_fail_idx = None
+                            batch_exc = exc
+                            staged = []
+
                         if staged:
+                            try:
+                                payload = b"".join(rb for _, _, rb, _ in staged)
+                                _write_all_unbuffered(fh, payload)
+                                fh.flush()
+                            except BaseException as exc:
+                                persisted_k = 0
+                                size_known = True
+                                try:
+                                    fh.truncate(start_pos)
+                                    fh.seek(start_pos)
+                                except BaseException as rb_exc:
+                                    self.rollback_failed = True
+                                    cur_end = self._try_file_end(fh)
+                                    if cur_end is None:
+                                        size_known = False
+                                        self.rollback_state_unknown = True
+                                        if hasattr(exc, "add_note"):
+                                            exc.add_note(
+                                                f"rollback truncate({start_pos}) failed ({rb_exc!r}) and "
+                                                "post-error file length could not be determined; "
+                                                "on-disk record count is unknown"
+                                            )
+                                    else:
+                                        written_n = max(0, cur_end - start_pos)
+                                        for _, _, _, end_off in staged:
+                                            if end_off <= written_n:
+                                                persisted_k += 1
+                                            else:
+                                                break
+                                        if hasattr(exc, "add_note"):
+                                            exc.add_note(
+                                                f"rollback truncate({start_pos}) failed ({rb_exc!r}); "
+                                                f"{persisted_k}/{len(staged)} complete unprocessed records "
+                                                "remain physically on disk in persisted_unprocessed_dps"
+                                            )
+                                if size_known and persisted_k > 0:
+                                    self.persisted_unprocessed_dps.extend(
+                                        batch[i] for i, _, _, _ in staged[:persisted_k]
+                                    )
+                                    self.unprocessed_dps.extend(
+                                        batch[i] for i, _, _, _ in staged[persisted_k:]
+                                    )
+                                else:
+                                    self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged)
+                                if val_fail_idx is not None:
+                                    self.unprocessed_dps.extend(batch[val_fail_idx:])
+                                    val_fail_idx = None
+                                batch_exc = exc
+                                staged = []
+
+                if staged:
+                    committed_end = start_pos
+                    for k, (idx, dp, _, end_off) in enumerate(staged):
+                        try:
+                            self._apply_dp_in_memory(dp)
+                            committed_end = start_pos + end_off
+                            self.processed += 1
+                        except BaseException as exc:
+                            persisted_extra = 0
+                            size_known = True
                             with self._fsync_lock:
                                 try:
-                                    fh.seek(0, os.SEEK_END)
-                                    start_pos = fh.tell()
-                                except BaseException as exc:
-                                    self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged)
-                                    if val_fail_idx is not None:
-                                        self.unprocessed_dps.extend(batch[val_fail_idx:])
-                                        val_fail_idx = None
-                                    batch_exc = exc
-                                    staged = []
-
-                                if staged:
-                                    try:
-                                        payload = b"".join(rb for _, _, rb, _ in staged)
-                                        _write_all_unbuffered(fh, payload)
-                                        fh.flush()
-                                    except BaseException as exc:
-                                        persisted_k = 0
-                                        size_known = True
-                                        try:
-                                            fh.truncate(start_pos)
-                                            fh.seek(start_pos)
-                                        except BaseException as rb_exc:
-                                            self.rollback_failed = True
-                                            cur_end = self._try_file_end(fh)
-                                            if cur_end is None:
-                                                size_known = False
-                                                self.rollback_state_unknown = True
-                                                if hasattr(exc, "add_note"):
-                                                    exc.add_note(
-                                                        f"rollback truncate({start_pos}) failed ({rb_exc!r}) and "
-                                                        "post-error file length could not be determined; "
-                                                        "on-disk record count is unknown"
-                                                    )
-                                            else:
-                                                written_n = max(0, cur_end - start_pos)
-                                                for _, _, _, end_off in staged:
-                                                    if end_off <= written_n:
-                                                        persisted_k += 1
-                                                    else:
-                                                        break
-                                                if hasattr(exc, "add_note"):
-                                                    exc.add_note(
-                                                        f"rollback truncate({start_pos}) failed ({rb_exc!r}); "
-                                                        f"{persisted_k}/{len(staged)} complete unprocessed records "
-                                                        "remain physically on disk in persisted_unprocessed_dps"
-                                                    )
-                                        if size_known and persisted_k > 0:
-                                            self.persisted_unprocessed_dps.extend(
-                                                batch[i] for i, _, _, _ in staged[:persisted_k]
+                                    fh.truncate(committed_end)
+                                    fh.seek(committed_end)
+                                except BaseException as rb_exc:
+                                    self.rollback_failed = True
+                                    cur_end = self._try_file_end(fh)
+                                    if cur_end is None:
+                                        size_known = False
+                                        self.rollback_state_unknown = True
+                                        if hasattr(exc, "add_note"):
+                                            exc.add_note(
+                                                f"callback rollback truncate({committed_end}) failed ({rb_exc!r}) "
+                                                "and post-error file length could not be determined; "
+                                                "on-disk record count is unknown"
                                             )
-                                            self.unprocessed_dps.extend(
-                                                batch[i] for i, _, _, _ in staged[persisted_k:]
-                                            )
-                                        else:
-                                            self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged)
-                                        if val_fail_idx is not None:
-                                            self.unprocessed_dps.extend(batch[val_fail_idx:])
-                                            val_fail_idx = None
-                                        batch_exc = exc
-                                        staged = []
-
-                        if staged:
-                            committed_end = start_pos
-                            for k, (idx, dp, _, end_off) in enumerate(staged):
-                                try:
-                                    self._apply_dp_in_memory(dp)
-                                    committed_end = start_pos + end_off
-                                    self.processed += 1
-                                except BaseException as exc:
-                                    persisted_extra = 0
-                                    size_known = True
-                                    with self._fsync_lock:
-                                        try:
-                                            fh.truncate(committed_end)
-                                            fh.seek(committed_end)
-                                        except BaseException as rb_exc:
-                                            self.rollback_failed = True
-                                            cur_end = self._try_file_end(fh)
-                                            if cur_end is None:
-                                                size_known = False
-                                                self.rollback_state_unknown = True
-                                                if hasattr(exc, "add_note"):
-                                                    exc.add_note(
-                                                        f"callback rollback truncate({committed_end}) failed ({rb_exc!r}) "
-                                                        "and post-error file length could not be determined; "
-                                                        "on-disk record count is unknown"
-                                                    )
-                                            else:
-                                                for _, _, _, tail_end_off in staged[k:]:
-                                                    if start_pos + tail_end_off <= cur_end:
-                                                        persisted_extra += 1
-                                                    else:
-                                                        break
-                                                if hasattr(exc, "add_note"):
-                                                    exc.add_note(
-                                                        f"callback rollback truncate({committed_end}) failed ({rb_exc!r}); "
-                                                        f"{persisted_extra}/{len(staged) - k} unprocessed records "
-                                                        "remain physically on disk in persisted_unprocessed_dps"
-                                                    )
-                                    if size_known and persisted_extra > 0:
-                                        self.persisted_unprocessed_dps.extend(
-                                            batch[i] for i, _, _, _ in staged[k:k + persisted_extra]
-                                        )
-                                        self.unprocessed_dps.extend(
-                                            batch[i] for i, _, _, _ in staged[k + persisted_extra:]
-                                        )
                                     else:
-                                        self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged[k:])
-                                    if val_fail_idx is not None:
-                                        self.unprocessed_dps.extend(batch[val_fail_idx:])
-                                        val_fail_idx = None
-                                    batch_exc = exc
-                                    break
+                                        for _, _, _, tail_end_off in staged[k:]:
+                                            if start_pos + tail_end_off <= cur_end:
+                                                persisted_extra += 1
+                                            else:
+                                                break
+                                        if hasattr(exc, "add_note"):
+                                            exc.add_note(
+                                                f"callback rollback truncate({committed_end}) failed ({rb_exc!r}); "
+                                                f"{persisted_extra}/{len(staged) - k} unprocessed records "
+                                                "remain physically on disk in persisted_unprocessed_dps"
+                                            )
+                            if size_known and persisted_extra > 0:
+                                self.persisted_unprocessed_dps.extend(
+                                    batch[i] for i, _, _, _ in staged[k:k + persisted_extra]
+                                )
+                                self.unprocessed_dps.extend(
+                                    batch[i] for i, _, _, _ in staged[k + persisted_extra:]
+                                )
+                            else:
+                                self.unprocessed_dps.extend(batch[i] for i, _, _, _ in staged[k:])
+                            if val_fail_idx is not None:
+                                self.unprocessed_dps.extend(batch[val_fail_idx:])
+                                val_fail_idx = None
+                            batch_exc = exc
+                            break
 
-                        if val_fail_idx is not None:
-                            self.unprocessed_dps.extend(batch[val_fail_idx:])
-                except BaseException as exc:
-                    if batch_exc is None:
-                        batch_exc = exc
-                finally:
-                    # Publish failure only after checkpoint flush & unprocessed_dps are finalized.
-                    if batch_exc is not None:
-                        with self._lifecycle_lock:
-                            if self.error is None:
-                                self.error = batch_exc
-                            self._failed = True
-                    self._q.task_done()
+                if val_fail_idx is not None:
+                    self.unprocessed_dps.extend(batch[val_fail_idx:])
+        except BaseException as exc:
+            if batch_exc is None:
+                batch_exc = exc
         finally:
-            self._close_fh_under_fsync_lock()
+            if batch_exc is not None:
+                with self._lifecycle_lock:
+                    if self.error is None:
+                        self.error = batch_exc
+                    self._failed = True
 
     def flush(self, fsync: bool = False) -> None:
         if threading.current_thread() is self._thread:
@@ -2004,9 +2076,12 @@ class EccP131CudaSolver:
             raise RuntimeError(f"Cannot call {method_name}() from AsyncDpSink worker thread")
 
     @staticmethod
-    def _validate_slot_checkpoint_dest(dst: Path, sink_ref: AsyncDpSink | None) -> None:
+    def _validate_slot_checkpoint_dest(dst: Path, sink_ref: AsyncDpSink | None,
+                                       hold_lock_for_replace: bool = False):
         """Prevent atomic os.replace() from unlinking an active/locked AsyncDpSink file,
-        symlink/directory/device, or non-empty non-slot-checkpoint user file."""
+        symlink/directory/device, or non-empty non-slot-checkpoint user file. When
+        ``hold_lock_for_replace=True`` on POSIX, returns an open locked file handle on
+        any pre-existing ``dst`` so the advisory lock is held continuously across ``os.replace``."""
         dst_res = dst.resolve(strict=False)
         if sink_ref is not None and sink_ref.checkpoint_path is not None:
             sink_res = sink_ref.checkpoint_path.resolve(strict=False)
@@ -2030,25 +2105,32 @@ class EccP131CudaSolver:
                 raise ValueError(f"Slot checkpoint destination {dst} must be a regular file (not symlink/dir)")
             if lst.st_ino != 0 and (int(lst.st_dev), int(lst.st_ino)) in active_inodes:
                 raise BlockingIOError(errno.EAGAIN, f"Destination {dst} aliases an active AsyncDpSink checkpoint")
-            with open(dst, "rb") as efh:
-                locked = False
-                try:
-                    if fcntl is not None:
-                        fcntl.flock(efh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        locked = True
-                    st_efh = os.fstat(efh.fileno())
-                    if st_efh.st_ino != 0 and (int(st_efh.st_dev), int(st_efh.st_ino)) in active_inodes:
-                        raise BlockingIOError(errno.EAGAIN, f"Destination {dst} aliases an active AsyncDpSink checkpoint")
-                    if st_efh.st_size > 0:
-                        magic_prefix = _read_exact(efh, len(_SLOT_CKPT_MAGIC))
-                        if magic_prefix != _SLOT_CKPT_MAGIC:
-                            raise ValueError(f"Refusing to overwrite existing non-slot-checkpoint file {dst}")
-                finally:
+            efh = open(dst, "rb")
+            keep_open = False
+            locked = False
+            try:
+                if fcntl is not None:
+                    fcntl.flock(efh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                st_efh = os.fstat(efh.fileno())
+                if st_efh.st_ino != 0 and (int(st_efh.st_dev), int(st_efh.st_ino)) in active_inodes:
+                    raise BlockingIOError(errno.EAGAIN, f"Destination {dst} aliases an active AsyncDpSink checkpoint")
+                if st_efh.st_size > 0:
+                    magic_prefix = _read_exact(efh, len(_SLOT_CKPT_MAGIC))
+                    if magic_prefix != _SLOT_CKPT_MAGIC:
+                        raise ValueError(f"Refusing to overwrite existing non-slot-checkpoint file {dst}")
+                if hold_lock_for_replace and fcntl is not None:
+                    keep_open = True
+                    return efh
+            finally:
+                if not keep_open:
                     if locked and fcntl is not None:
                         try:
                             fcntl.flock(efh.fileno(), fcntl.LOCK_UN)
                         except OSError:
                             pass
+                    efh.close()
+        return None
 
     def save_slot_checkpoint(self, path: str | Path) -> None:
         """Atomically persist all live GPU walk slots (x, y, branch_j, active, t, steps, snap_x),
@@ -2058,6 +2140,7 @@ class EccP131CudaSolver:
         spot-instance preemptions."""
         self._reject_sink_worker_thread("save_slot_checkpoint")
         dst = Path(path)
+        dst_res = dst.resolve(strict=False)
         with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
@@ -2066,83 +2149,102 @@ class EccP131CudaSolver:
                 if sink_ref is None and self._unprocessed_dps:
                     self._drain_unprocessed_dps_unlocked()
             self._validate_slot_checkpoint_dest(dst, sink_ref)
-            if sink_ref is not None:
-                self._submit_sink_unlocked_lock()
-                sink_ref.flush(fsync=True)
-
-            with self._lock:
-                if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
-                n = self.total_walks
-                slot_buf = bytearray(64 * n)
-                c_buf = ctypes.c_char * (64 * n)
-                raw = c_buf.from_buffer(slot_buf)
-                base_addr = ctypes.addressof(raw)
-                rc = self.lib.eccp131_cuda_export_slots(
-                    self.ctx,
-                    ctypes.c_void_p(base_addr),
-                    ctypes.c_void_p(base_addr + 16 * n),
-                    ctypes.c_void_p(base_addr + 32 * n),
-                    ctypes.c_void_p(base_addr + 40 * n),
-                    ctypes.c_void_p(base_addr + 48 * n),
-                    ctypes.c_void_p(base_addr + 56 * n),
-                )
-                if rc != 0:
-                    raise RuntimeError("eccp131_cuda_export_slots failed")
-                self.cycle_escapes = int(self.lib.eccp131_cuda_cycle_escapes(self.ctx))
-                steps_done = self.steps_done
-                abandoned = self.abandoned
-                cycle_escapes = self.cycle_escapes
-                refills = list(self._pending_refills)
-                cfg_digest = _solver_config_digest(self.w, self.q_point, self.tag, tuple(self.table))
-
-            refills_bytes = struct.pack(f"<{len(refills)}I", *refills) if refills else b""
-            hdr = _SLOT_CKPT_HDR_STRUCT.pack(
-                _SLOT_CKPT_MAGIC,
-                WALK_CONFIG_MAGIC,
-                self.w,
-                self.num_threads,
-                self.batch_per_thread,
-                len(refills),
-                self.max_len,
-                steps_done,
-                abandoned,
-                cycle_escapes,
-                cfg_digest,
-            )
-            h = hashlib.sha256()
-            h.update(hdr)
-            h.update(slot_buf)
-            h.update(refills_bytes)
-            digest = h.digest()
-
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            self._validate_slot_checkpoint_dest(dst, sink_ref)
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
-            fd_owned = False
+            with AsyncDpSink._ACTIVE_CHECKPOINTS_LOCK:
+                if dst_res in AsyncDpSink._ACTIVE_CHECKPOINT_PATHS or dst_res in AsyncDpSink._ACTIVE_SLOT_SAVES:
+                    raise BlockingIOError(errno.EAGAIN, f"Destination {dst} is actively in use")
+                AsyncDpSink._ACTIVE_SLOT_SAVES.add(dst_res)
             try:
-                tfh = os.fdopen(fd, "wb", buffering=0)
-                fd_owned = True
-                with tfh:
-                    _write_all_unbuffered(tfh, hdr)
-                    _write_all_unbuffered(tfh, slot_buf)
-                    if refills_bytes:
-                        _write_all_unbuffered(tfh, refills_bytes)
-                    _write_all_unbuffered(tfh, digest)
-                    os.fsync(tfh.fileno())
-                os.replace(tmp_name, dst)
-                _fsync_parent_dir(dst)
-            except BaseException:
-                if not fd_owned:
+                if sink_ref is not None:
+                    self._submit_sink_unlocked_lock()
+                    sink_ref.flush(fsync=True)
+
+                with self._lock:
+                    if not self.ctx:
+                        raise RuntimeError("EccP131CudaSolver is closed")
+                    n = self.total_walks
+                    slot_buf = bytearray(64 * n)
+                    c_buf = ctypes.c_char * (64 * n)
+                    raw = c_buf.from_buffer(slot_buf)
+                    base_addr = ctypes.addressof(raw)
+                    rc = self.lib.eccp131_cuda_export_slots(
+                        self.ctx,
+                        ctypes.c_void_p(base_addr),
+                        ctypes.c_void_p(base_addr + 16 * n),
+                        ctypes.c_void_p(base_addr + 32 * n),
+                        ctypes.c_void_p(base_addr + 40 * n),
+                        ctypes.c_void_p(base_addr + 48 * n),
+                        ctypes.c_void_p(base_addr + 56 * n),
+                    )
+                    if rc != 0:
+                        raise RuntimeError("eccp131_cuda_export_slots failed")
+                    self.cycle_escapes = int(self.lib.eccp131_cuda_cycle_escapes(self.ctx))
+                    steps_done = self.steps_done
+                    abandoned = self.abandoned
+                    cycle_escapes = self.cycle_escapes
+                    refills = list(self._pending_refills)
+                    cfg_digest = _solver_config_digest(self.w, self.q_point, self.tag, tuple(self.table))
+
+                refills_bytes = struct.pack(f"<{len(refills)}I", *refills) if refills else b""
+                hdr = _SLOT_CKPT_HDR_STRUCT.pack(
+                    _SLOT_CKPT_MAGIC,
+                    WALK_CONFIG_MAGIC,
+                    self.w,
+                    self.num_threads,
+                    self.batch_per_thread,
+                    len(refills),
+                    self.max_len,
+                    steps_done,
+                    abandoned,
+                    cycle_escapes,
+                    cfg_digest,
+                )
+                h = hashlib.sha256()
+                h.update(hdr)
+                h.update(slot_buf)
+                h.update(refills_bytes)
+                digest = h.digest()
+
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+                fd_owned = False
+                held_dest_fh = None
+                try:
+                    tfh = os.fdopen(fd, "wb", buffering=0)
+                    fd_owned = True
+                    with tfh:
+                        _write_all_unbuffered(tfh, hdr)
+                        _write_all_unbuffered(tfh, slot_buf)
+                        if refills_bytes:
+                            _write_all_unbuffered(tfh, refills_bytes)
+                        _write_all_unbuffered(tfh, digest)
+                        os.fsync(tfh.fileno())
+                    held_dest_fh = self._validate_slot_checkpoint_dest(
+                        dst, sink_ref, hold_lock_for_replace=True
+                    )
+                    os.replace(tmp_name, dst)
+                    _fsync_parent_dir(dst)
+                except BaseException:
+                    if not fd_owned:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
                     try:
-                        os.close(fd)
+                        os.unlink(tmp_name)
                     except OSError:
                         pass
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
+                    raise
+                finally:
+                    if held_dest_fh is not None:
+                        if fcntl is not None:
+                            try:
+                                fcntl.flock(held_dest_fh.fileno(), fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                        held_dest_fh.close()
+            finally:
+                with AsyncDpSink._ACTIVE_CHECKPOINTS_LOCK:
+                    AsyncDpSink._ACTIVE_SLOT_SAVES.discard(dst_res)
 
     def load_slot_checkpoint(self, path: str | Path) -> None:
         """Validate and atomically restore all GPU walk slots, counters, and pending refills

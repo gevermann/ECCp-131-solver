@@ -112,8 +112,16 @@ class SmiMonitor:
         except Exception:
             try:
                 self._proc.kill()
+                self._proc.wait(timeout=1)
             except Exception:
                 pass
+        finally:
+            if self._proc.stdout is not None:
+                try:
+                    self._proc.stdout.close()
+                except Exception:
+                    pass
+            self._thr.join(timeout=1)
 
 
 def _format_window_label(sec: float, upper: bool = False) -> str:
