@@ -14,9 +14,9 @@ Architecture highlights:
     inverter warp per CTA, Ping-Pong fused single-pass, 3-warp symmetric
     barrier.sync pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee,
     mont_sqr_sub2_p3_28 + mont_mul_sub_p_28 + L1::no_allocate / L2::evict_last
-    streaming loads + compile-time w=28/w=32 specialization) delivering 30.37 B raw /
-    42.95 B equiv plain steps/s sustained (10-min soak @ 600 W, CUDA 13.3; 30.48 B
-    w=28 / 30.53 B w=32 in 30 s bench) on NVIDIA RTX 5090
+    streaming loads + compile-time w in {28, 30, 32} specialization) delivering 30.37 B raw /
+    42.95 B equiv plain steps/s sustained (5m pre-warm + 5m timed soak @ 600 W, CUDA 13.3;
+    30.48 B w=28 / 30.53 B w=32 in 30 s bench) on NVIDIA RTX 5090
   - Per-context 256-entry SMEM walk table (10 KiB) + 5 vectorized uint4 SMEM prefix
     slots/bank with register high-limb packing (97.5 KiB SMEM <= 99 KiB, 0 global
     prefix traffic at B = 12); DP-only emission
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import deque
 import argparse
+import array
 import ctypes
 import errno
 try:
@@ -484,10 +485,10 @@ def load_eccp131_cpu_replay_lib():
             lib.eccp131_cpu_replay_walk_config.restype = ctypes.c_uint64
             abi = lib.eccp131_cpu_replay_abi_version()
             wcfg = lib.eccp131_cpu_replay_walk_config()
-            if abi != 5 or wcfg != WALK_CONFIG_MAGIC:
+            if abi != 6 or wcfg != WALK_CONFIG_MAGIC:
                 warnings.warn(
                     f"{path.name} ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}; "
-                    f"expected abi=5, walk_config={WALK_CONFIG_MAGIC:#x}); "
+                    f"expected abi=6, walk_config={WALK_CONFIG_MAGIC:#x}); "
                     "falling back to pure-Python replay (rebuild with `make`)",
                     RuntimeWarning,
                     stacklevel=2,
@@ -510,6 +511,37 @@ def load_eccp131_cpu_replay_lib():
                 ctypes.POINTER(ctypes.c_uint64),
             ]
             lib.eccp131_cpu_replay_walk.restype = ctypes.c_int
+            lib.eccp131_cpu_step_slot.argtypes = [
+                ctypes.POINTER(CpuReplayTableEntry),
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.eccp131_cpu_step_slot.restype = ctypes.c_int
+            lib.eccp131_cpu_audit_dp_walk.argtypes = [
+                ctypes.POINTER(CpuReplayTableEntry),
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            lib.eccp131_cpu_audit_dp_walk.restype = ctypes.c_int
             _CPU_REPLAY_LIB = lib
             _CPU_REPLAY_TRIED = True
         except (OSError, AttributeError) as exc:
@@ -1606,16 +1638,22 @@ def load_eccp131_cuda_lib():
             abi = lib.eccp131_cuda_abi_version()
             wcfg = lib.eccp131_cuda_walk_config()
             psz = lib.eccp131_cuda_params_size()
-            if abi != 9 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
+            if abi != 10 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
                 raise RuntimeError(
                     f"libeccp131_cuda.so ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
-                    f"params_size={psz}; expected abi=9, walk_config={WALK_CONFIG_MAGIC:#x}, "
+                    f"params_size={psz}; expected abi=10, walk_config={WALK_CONFIG_MAGIC:#x}, "
                     f"params_size={ctypes.sizeof(EccP131Params)})"
                 )
+            lib.eccp131_cuda_device_count.argtypes = []
+            lib.eccp131_cuda_device_count.restype = ctypes.c_int
             lib.eccp131_cuda_has_device.argtypes = []
             lib.eccp131_cuda_has_device.restype = ctypes.c_int
             lib.eccp131_cuda_recommended_threads.argtypes = []
             lib.eccp131_cuda_recommended_threads.restype = ctypes.c_uint32
+            lib.eccp131_cuda_recommended_threads_for_device.argtypes = [ctypes.c_int]
+            lib.eccp131_cuda_recommended_threads_for_device.restype = ctypes.c_uint32
+            lib.eccp131_cuda_context_device_id.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_context_device_id.restype = ctypes.c_int
             lib.eccp131_cuda_is_warpspec.argtypes = [ctypes.c_void_p]
             lib.eccp131_cuda_is_warpspec.restype = ctypes.c_int
             lib.eccp131_cuda_cycle_escapes.argtypes = [ctypes.c_void_p]
@@ -1639,6 +1677,12 @@ def load_eccp131_cuda_lib():
                 ctypes.POINTER(TableEntry131),
             ]
             lib.eccp131_cuda_create.restype = ctypes.c_void_p
+            lib.eccp131_cuda_create_on_device.argtypes = [
+                ctypes.POINTER(EccP131Params),
+                ctypes.POINTER(TableEntry131),
+                ctypes.c_int,
+            ]
+            lib.eccp131_cuda_create_on_device.restype = ctypes.c_void_p
             lib.eccp131_cuda_set_slot.argtypes = [
                 ctypes.c_void_p, ctypes.c_uint32,
                 ctypes.POINTER(U160), ctypes.POINTER(U160),
@@ -1679,16 +1723,20 @@ def load_eccp131_cuda_lib():
         return _ECCP131_LIB
 
 
-def eccp131_cuda_has_device() -> bool:
+def eccp131_cuda_device_count() -> int:
     if sys.platform == "darwin":
-        return False
+        return 0
     if not (NATIVE_DIR / "libeccp131_cuda.so").exists():
-        return False
+        return 0
     try:
         lib = load_eccp131_cuda_lib()
     except OSError:
-        return False
-    return bool(lib.eccp131_cuda_has_device())
+        return 0
+    return max(0, int(lib.eccp131_cuda_device_count()))
+
+
+def eccp131_cuda_has_device() -> bool:
+    return eccp131_cuda_device_count() > 0
 
 
 class EccP131CudaSolver:
@@ -1697,10 +1745,19 @@ class EccP131CudaSolver:
     def __init__(self, w: int = DEFAULT_DP_WIDTH, num_threads: int | None = None, batch_per_thread: int = 12,
                  max_len: int | None = None, max_events: int | None = None,
                  q_point: tuple[int, int] = ECCP131_Q_POINT, tag: bytes = b"eccp131-v1",
-                 rng_t=None, init_walks: bool = True, dp_sink: AsyncDpSink | None = None):
+                 rng_t=None, init_walks: bool = True, dp_sink: AsyncDpSink | None = None,
+                 device_id: int | None = None, track_collisions: bool = True):
+        if not isinstance(track_collisions, bool):
+            raise TypeError("track_collisions must be a bool")
+        if device_id is not None and (type(device_id) is not int or not (0 <= device_id <= INT32_MAX)):
+            raise ValueError(f"device_id must be None or an int in [0, {INT32_MAX}]")
         self.lib = load_eccp131_cuda_lib()
+        c_dev = -1 if device_id is None else device_id
         if num_threads is None:
-            num_threads = int(self.lib.eccp131_cuda_recommended_threads())
+            rec_thr = int(self.lib.eccp131_cuda_recommended_threads_for_device(c_dev))
+            if rec_thr <= 0:
+                raise ValueError(f"Invalid or unavailable CUDA device_id={device_id}")
+            num_threads = rec_thr
         if type(w) is not int or not (1 <= w <= 63):
             raise ValueError("w must be an int in [1, 63]")
         if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
@@ -1748,6 +1805,7 @@ class EccP131CudaSolver:
         self.max_events = max_events
         self.rng_t = rng_t
         self.dp_sink = dp_sink
+        self.track_collisions = track_collisions
         self.table = table
 
         t_arr = (TableEntry131 * TABLE_LEN)()
@@ -1766,10 +1824,11 @@ class EccP131CudaSolver:
             num_steps=1,
             max_events=max_events,
         )
-        self.ctx = self.lib.eccp131_cuda_create(ctypes.byref(self.params), self.table_arr)
+        self.ctx = self.lib.eccp131_cuda_create_on_device(ctypes.byref(self.params), self.table_arr, c_dev)
         if not self.ctx:
-            raise RuntimeError("eccp131_cuda_create failed")
+            raise RuntimeError(f"eccp131_cuda_create_on_device failed (device_id={c_dev})")
         try:
+            self.device_id = int(self.lib.eccp131_cuda_context_device_id(self.ctx))
             ev_ptr = self.lib.eccp131_cuda_events_ptr(self.ctx)
             self._events = (EccP131Event * max_events).from_address(ev_ptr)
             raw_name = self.lib.eccp131_cuda_device_name(self.ctx)
@@ -1784,6 +1843,8 @@ class EccP131CudaSolver:
             self._pending_refills: deque[int] = deque()
             self._unprocessed_dps: deque[dict] = deque()
             self._pending_dps: list[dict] = []
+            self._slot_seeds = array.array("Q", [0]) * total_walks
+            self._slot_active = bytearray(total_walks)
 
             pq_pt = ECCP131_CURVE.add(ECCP131_P_POINT, self.q_point)
             if pq_pt is not None:
@@ -1821,6 +1882,17 @@ class EccP131CudaSolver:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+    def _ensure_slot_tracking_unlocked(self) -> tuple[array.array, bytearray]:
+        seeds = getattr(self, "_slot_seeds", None)
+        act = getattr(self, "_slot_active", None)
+        if seeds is None or act is None:
+            n = getattr(self, "total_walks", 0)
+            seeds = array.array("Q", [0]) * max(1, n)
+            act = bytearray(max(1, n))
+            self._slot_seeds = seeds
+            self._slot_active = act
+        return seeds, act
 
     def _set_slot_raw_unlocked(self, idx: int, x: int, y: int, seed_t: int,
                                steps: int = 0, active: int = 1,
@@ -1862,6 +1934,10 @@ class EccP131CudaSolver:
         )
         if rc != 0:
             raise RuntimeError(f"eccp131_cuda_set_slot failed for slot {idx}")
+        seeds, act = self._ensure_slot_tracking_unlocked()
+        if idx < len(seeds):
+            seeds[idx] = seed_t
+            act[idx] = active
 
     def set_slot_raw(self, idx: int, x: int, y: int, seed_t: int,
                      steps: int = 0, active: int = 1,
@@ -1941,6 +2017,10 @@ class EccP131CudaSolver:
             )
             if rc != 0:
                 raise RuntimeError("eccp131_cuda_init_slots_batch failed")
+            seeds, act = self._ensure_slot_tracking_unlocked()
+            for idx, t in gpu_pairs:
+                seeds[idx] = t
+                act[idx] = 1
             if out_inf.value > 0:
                 # Rare point-at-infinity (~2^-131): fall back to Python retry loop for inactive slots
                 xm, ym = U160(), U160()
@@ -1954,6 +2034,7 @@ class EccP131CudaSolver:
                     ) != 0:
                         raise RuntimeError(f"eccp131_cuda_get_slot failed for slot {idx}")
                     if act_c.value == 0:
+                        act[idx] = 0
                         fallback_pairs.append((idx, t))
         for idx, t in fallback_pairs:
             self._init_slot_with_seed_unlocked(idx, t)
@@ -2015,6 +2096,82 @@ class EccP131CudaSolver:
                 "branch_j": int(branch_j.value),
             }
 
+    def has_active_seed_in_range(self, seed_lo: int, seed_hi: int) -> bool:
+        """Return True if any currently active GPU walk slot carries a seed ``t`` in ``[seed_lo, seed_hi)``."""
+        with self._lock:
+            seeds, act = self._ensure_slot_tracking_unlocked()
+            for idx in range(min(self.total_walks, len(seeds))):
+                if act[idx] and seed_lo <= seeds[idx] < seed_hi:
+                    return True
+            return False
+
+    def replace_active_seeds_in_ranges(self, ranges: list[tuple[int, int]]) -> int:
+        """Re-initialize all currently active GPU walk slots carrying a seed ``t`` in any
+        ``[seed_lo, seed_hi)`` interval of ``ranges`` in a single pass using ``self.rng_t``
+        (so replacement seeds drawn from a reclaimed lease range are never evicted twice).
+        If ``self.rng_t`` raises ``StopIteration``, any remaining un-replaced target slots
+        are deactivated and queued onto ``self._pending_refills``."""
+        if not ranges:
+            return 0
+        norm_ranges = [(int(lo), int(hi)) for lo, hi in ranges if int(lo) < int(hi)]
+        if not norm_ranges:
+            return 0
+        self._reject_sink_worker_thread("replace_active_seeds_in_ranges")
+        with self._get_step_lock():
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                if self.rng_t is None:
+                    raise ValueError("rng_t is required for replace_active_seeds_in_ranges")
+                seeds, act = self._ensure_slot_tracking_unlocked()
+                target_indices = [
+                    idx
+                    for idx in range(min(self.total_walks, len(seeds)))
+                    if act[idx] and any(lo <= seeds[idx] < hi for lo, hi in norm_ranges)
+                ]
+                if not target_indices:
+                    return 0
+                pairs: list[tuple[int, int]] = []
+                exhausted_at: int | None = None
+                for pos, idx in enumerate(target_indices):
+                    try:
+                        t = self.rng_t()
+                    except StopIteration:
+                        exhausted_at = pos
+                        break
+                    if type(t) is not int or not (0 <= t <= UINT64_MAX):
+                        raise ValueError(f"rng_t() must return an int in [0, {UINT64_MAX}], got {t!r}")
+                    pairs.append((idx, t))
+                if pairs:
+                    self._init_slots_batch_unlocked(pairs)
+                if exhausted_at is not None:
+                    xm0 = U160()
+                    ym0 = U160()
+                    pending_set = set(self._pending_refills)
+                    for idx in target_indices[exhausted_at:]:
+                        rc = self.lib.eccp131_cuda_set_slot(
+                            self.ctx, idx, ctypes.byref(xm0), ctypes.byref(ym0),
+                            seeds[idx], 0, 0, 0, 0,
+                        )
+                        if rc != 0:
+                            raise RuntimeError(f"eccp131_cuda_set_slot failed for slot {idx}")
+                        act[idx] = 0
+                        if idx not in pending_set:
+                            self._pending_refills.append(idx)
+                            pending_set.add(idx)
+                    raise StopIteration
+                return len(pairs)
+
+    def replace_active_seeds_in_range(self, seed_lo: int, seed_hi: int) -> int:
+        return self.replace_active_seeds_in_ranges([(seed_lo, seed_hi)])
+
+    def pop_pending_dps(self) -> list[dict]:
+        """Pop and return any harvested DPs preserved across a ``StopIteration`` refill interruption."""
+        with self._lock:
+            out = list(self._pending_dps)
+            self._pending_dps.clear()
+            return out
+
     def _drain_unprocessed_dps_unlocked(self, start_overrides: dict | None = None):
         if self.dp_sink is not None:
             batch = list(self._unprocessed_dps)
@@ -2025,6 +2182,10 @@ class EccP131CudaSolver:
                 self._pending_dps.extend(batch)
             if self.dp_sink.solution is not None:
                 self.solution = self.dp_sink.solution
+        elif not getattr(self, "track_collisions", True):
+            if self._unprocessed_dps:
+                self._pending_dps.extend(self._unprocessed_dps)
+                self._unprocessed_dps.clear()
         else:
             while self._unprocessed_dps:
                 dp = self._unprocessed_dps[0]
@@ -2340,6 +2501,12 @@ class EccP131CudaSolver:
                 self._pending_refills = deque(refills)
                 self._unprocessed_dps.clear()
                 self._pending_dps.clear()
+                seeds, act = self._ensure_slot_tracking_unlocked()
+                t_off = 40 * n
+                xy4_off = 32 * n
+                for idx in range(min(n, len(seeds))):
+                    seeds[idx] = struct.unpack_from("<Q", slot_buf, t_off + 8 * idx)[0]
+                    act[idx] = slot_buf[xy4_off + 8 * idx + 7] & 1
 
     def step(self, num_steps: int = SNAP_MASK + 1, auto_replace: bool = True,
              start_overrides: dict | None = None) -> list[dict]:
@@ -2392,10 +2559,13 @@ class EccP131CudaSolver:
                 # Phase 1: copy all GPU events into Python memory before any callback/replay
                 # so exceptions cannot silently discard remaining events in the GPU buffer.
                 # (Short-cycle escapes are handled 100% on-GPU by eccp131_escape_cycles_kernel.)
+                _, act_arr = self._ensure_slot_tracking_unlocked()
                 for k in range(out_ev.value):
                     ev = self._events[k]
                     idx = int(ev.walk_idx)
                     if ev.kind == EVENT_DP:
+                        if idx < len(act_arr):
+                            act_arr[idx] = 0
                         dp = {
                             "t": int(ev.t),
                             "steps": int(ev.steps),
@@ -2406,6 +2576,8 @@ class EccP131CudaSolver:
                         if auto_replace:
                             self._pending_refills.append(idx)
                     elif ev.kind == EVENT_ABANDONED:
+                        if idx < len(act_arr):
+                            act_arr[idx] = 0
                         self.abandoned += 1
                         if auto_replace:
                             self._pending_refills.append(idx)

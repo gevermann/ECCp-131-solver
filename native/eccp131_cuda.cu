@@ -4,10 +4,10 @@
  * Prime field:
  *   p = 0x04_8E1D43F2_93469E33_194C4318_6B3ABC0B  (131 bits, R = 2^140 in 5x28-bit)
  *
- * Architecture (ABI v9 — 30.37 B raw / 42.95 B equiv sustained 10-min soak @ 600 W; 30.48 B w=28 / 30.53 B w=32 in 30 s bench, CUDA 13.3 on RTX 5090):
+ * Architecture (ABI v10; w=28/32 hot walk kernel unchanged from ABI v9 — 30.37 B raw / 42.95 B equiv sustained 5m pre-warm + 5m timed soak @ 600 W; 30.48 B w=28 / 30.53 B w=32 in 30 s bench, CUDA 13.3 on RTX 5090):
  *   1. PTX mad.wide.u32 + funnelshift shr28_u32 + add.cc/addc 5x28-bit Montgomery arithmetic
  *      (R = 2^140, literal immediates for p/2p/3p, fused mont_sqr_sub2_p3_28 + mont_mul_sub_p_28
- *      via excess-borrow decomposition into free high columns, compile-time W_MODE in {28, 32}
+ *      via excess-borrow decomposition into free high columns, compile-time W_MODE in {28, 30, 32}
  *      specialization, ZERO mont_reduce in the hot loop).
  *   2. Early-exit Bernstein-Yang divsteps30_ee2 with sm_120 IADD.64 packed 2x32-bit transition
  *      matrix P(x,y) = (x<<32)+y, mad.wide.s32, warp-synchronous g==0 early break at round >= 9,
@@ -37,7 +37,7 @@
 #include <string.h>
 #include <limits.h>
 
-#define ECCP131_CUDA_ABI_VERSION 9u
+#define ECCP131_CUDA_ABI_VERSION 10u
 
 static constexpr uint32_t EVENT_DP          = 2u;
 static constexpr uint32_t EVENT_ABANDONED   = 3u;
@@ -801,6 +801,8 @@ template <int W_MODE>
 __device__ __forceinline__ uint32_t branch_index28_t(u140m x_m, uint32_t w) {
     if constexpr (W_MODE == 28) {
         return x_m.v[1] & TABLE_MASK;
+    } else if constexpr (W_MODE == 30) {
+        return (x_m.v[1] >> 2) & TABLE_MASK;
     } else if constexpr (W_MODE == 32) {
         return (x_m.v[1] >> 4) & TABLE_MASK;
     } else {
@@ -815,6 +817,8 @@ template <int W_MODE>
 __device__ __forceinline__ bool is_dp28_t(u140m x_m, uint64_t dp_mask) {
     if constexpr (W_MODE == 28) {
         return x_m.v[0] == 0u;
+    } else if constexpr (W_MODE == 30) {
+        return (x_m.v[0] | (x_m.v[1] & 0x3u)) == 0u;
     } else if constexpr (W_MODE == 32) {
         return (x_m.v[0] | (x_m.v[1] & 0xfu)) == 0u;
     } else {
@@ -824,6 +828,7 @@ __device__ __forceinline__ bool is_dp28_t(u140m x_m, uint64_t dp_mask) {
 
 __device__ __forceinline__ uint32_t branch_index28(u140m x_m, uint32_t w) {
     if (w == 28u) return x_m.v[1] & TABLE_MASK;
+    if (w == 30u) return (x_m.v[1] >> 2) & TABLE_MASK;
     if (w == 32u) return (x_m.v[1] >> 4) & TABLE_MASK;
     uint64_t lo = u140_lo64(x_m);
     uint64_t hi = (uint64_t)(x_m.v[2] >> 8) | ((uint64_t)x_m.v[3] << 20) | ((uint64_t)x_m.v[4] << 48);
@@ -833,6 +838,7 @@ __device__ __forceinline__ uint32_t branch_index28(u140m x_m, uint32_t w) {
 
 __device__ __forceinline__ bool is_dp28(u140m x_m, uint32_t w, uint64_t dp_mask) {
     if (w == 28u) return x_m.v[0] == 0u;
+    if (w == 30u) return (x_m.v[0] | (x_m.v[1] & 0x3u)) == 0u;
     if (w == 32u) return (x_m.v[0] | (x_m.v[1] & 0xfu)) == 0u;
     return (u140_lo64(x_m) & dp_mask) == 0ULL;
 }
@@ -1473,7 +1479,9 @@ void eccp131_walk_warpspec_kernel(
                     xy4_buf[idx]  = make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24));
 
                     u140m d_new = sub_pre_28(load_rxp_only(jn), x3);
-                    bool maybe_rare = ((W_MODE == 28 || W_MODE == 32) ? (x3.v[0] == 0u) : is_dp28_t<W_MODE>(x3, dp_mask))
+                    bool maybe_rare = ((W_MODE == 28 || W_MODE == 30 || W_MODE == 32)
+                                           ? (x3.v[0] == 0u)
+                                           : is_dp28_t<W_MODE>(x3, dp_mask))
                                       || (d_new.v[0] == P0);
                     if (__builtin_expect(maybe_rare, 0)) {
                         if (is_dp28_t<W_MODE>(x3, dp_mask)) {
@@ -2219,17 +2227,17 @@ struct CudaDeviceGuard {
     bool ok;
 
     explicit CudaDeviceGuard(int target_dev) : prev_dev(-1), switched(false), ok(true) {
-        if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+        bool has_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!has_prev) {
             (void)cudaGetLastError();
-            ok = false;
-            return;
+            prev_dev = -1;
         }
-        if (prev_dev != target_dev) {
+        if (!has_prev || prev_dev != target_dev) {
             if (cudaSetDevice(target_dev) != cudaSuccess) {
                 (void)cudaGetLastError();
                 ok = false;
             } else {
-                switched = true;
+                switched = has_prev;
             }
         }
     }
@@ -2372,6 +2380,7 @@ static bool configure_warpspec_smem(void) {
 template <int B_BANK>
 static bool configure_warpspec_for_b(uint32_t w) {
     if (w == 28u) return configure_warpspec_smem<B_BANK, 28>();
+    if (w == 30u) return configure_warpspec_smem<B_BANK, 30>();
     if (w == 32u) return configure_warpspec_smem<B_BANK, 32>();
     return configure_warpspec_smem<B_BANK, 0>();
 }
@@ -2383,6 +2392,12 @@ static void launch_warpspec_for_b(
 ) {
     if (p.w == 28u) {
         eccp131_walk_warpspec_kernel<B_BANK, 28><<<grid, WS_CTA_THREADS, shmem_bytes, stream>>>(
+            p, ctx->d_table, ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+            ctx->d_t, ctx->d_steps, ctx->d_snap,
+            ctx->d_pref_lo, ctx->d_pref_hi,
+            ctx->d_events, ctx->d_cycles, ctx->d_counters);
+    } else if (p.w == 30u) {
+        eccp131_walk_warpspec_kernel<B_BANK, 30><<<grid, WS_CTA_THREADS, shmem_bytes, stream>>>(
             p, ctx->d_table, ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
             ctx->d_t, ctx->d_steps, ctx->d_snap,
             ctx->d_pref_lo, ctx->d_pref_hi,
@@ -2418,28 +2433,32 @@ uint32_t eccp131_cuda_params_size(void) {
     return (uint32_t)sizeof(EccP131Params);
 }
 
-int eccp131_cuda_has_device(void) {
+int eccp131_cuda_device_count(void) {
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
-    if (err != cudaSuccess) {
+    if (err != cudaSuccess || count < 0) {
         (void)cudaGetLastError();
         return 0;
     }
-    return count > 0 ? 1 : 0;
+    return count;
 }
 
-/* Recommended num_threads for peak WarpSpec 15+1 throughput on active GPU (sm_count * 480) */
-uint32_t eccp131_cuda_recommended_threads(void) {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
-        (void)cudaGetLastError();
-        return 81600u;
+int eccp131_cuda_has_device(void) {
+    return eccp131_cuda_device_count() > 0 ? 1 : 0;
+}
+
+uint32_t eccp131_cuda_recommended_threads_for_device(int device_id) {
+    if (device_id < -1) return 0u;
+    int count = eccp131_cuda_device_count();
+    if (count <= 0) return (device_id <= 0) ? 81600u : 0u;
+    int dev = device_id;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            dev = 0;
+        }
     }
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        dev = 0;
-    }
+    if (dev < 0 || dev >= count) return 0u;
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.multiProcessorCount <= 0) {
         (void)cudaGetLastError();
@@ -2448,9 +2467,15 @@ uint32_t eccp131_cuda_recommended_threads(void) {
     return (uint32_t)prop.multiProcessorCount * WS_WALKER_THREADS;
 }
 
-void *eccp131_cuda_create(
+/* Recommended num_threads for peak WarpSpec 15+1 throughput on active GPU (sm_count * 480) */
+uint32_t eccp131_cuda_recommended_threads(void) {
+    return eccp131_cuda_recommended_threads_for_device(-1);
+}
+
+void *eccp131_cuda_create_on_device(
     const EccP131Params *params,
-    const TableEntry131 *table
+    const TableEntry131 *table,
+    int device_id
 ) {
     if (!params || !table ||
         params->w < 1u || params->w > 63u ||
@@ -2486,17 +2511,28 @@ void *eccp131_cuda_create(
         (void)cudaGetLastError();
         return NULL;
     }
-    int dev = 0;
-    err = cudaGetDevice(&dev);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        dev = 0;
-        err = cudaSetDevice(dev);
+    if (device_id < -1 || device_id >= count) {
+        fprintf(stderr, "[eccp131_cuda] invalid CUDA device_id=%d (count=%d)\n", device_id, count);
+        return NULL;
+    }
+    int dev = device_id;
+    if (dev < 0) {
+        err = cudaGetDevice(&dev);
         if (err != cudaSuccess) {
             (void)cudaGetLastError();
-            fprintf(stderr, "[eccp131_cuda] cudaSetDevice failed: %s\n", cudaGetErrorString(err));
-            return NULL;
+            dev = 0;
+            err = cudaSetDevice(dev);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                fprintf(stderr, "[eccp131_cuda] cudaSetDevice failed: %s\n", cudaGetErrorString(err));
+                return NULL;
+            }
         }
+    }
+    CudaDeviceGuard dev_guard(dev);
+    if (!dev_guard.ok) {
+        fprintf(stderr, "[eccp131_cuda] unable to select CUDA device %d\n", dev);
+        return NULL;
     }
     cudaDeviceProp prop;
     err = cudaGetDeviceProperties(&prop, dev);
@@ -2639,6 +2675,18 @@ void *eccp131_cuda_create(
         return NULL;
     }
     return (void *)ctx;
+}
+
+void *eccp131_cuda_create(
+    const EccP131Params *params,
+    const TableEntry131 *table
+) {
+    return eccp131_cuda_create_on_device(params, table, -1);
+}
+
+int eccp131_cuda_context_device_id(void *vctx) {
+    if (!vctx) return -1;
+    return ((EccP131Context *)vctx)->device_id;
 }
 
 int eccp131_cuda_is_warpspec(void *vctx) {

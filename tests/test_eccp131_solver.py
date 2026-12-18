@@ -123,11 +123,12 @@ class EccP131SolverTests(unittest.TestCase):
         # Cross-check age-independent canonical doubled vertex at esc_step
         self.assertEqual(fast_esc[0], 827927649807856034863959210067373508718)
         self.assertEqual(fast_esc[1], 308940735354493143640287330743414533210)
-        # Also verify w=28 branch specialization in C11 matches pure-Python across 5,000 steps
-        self.assertEqual(
-            s131.replay_walk(1, 5000, table, w=28),
-            s131.replay_walk_fast(1, 5000, table, w=28),
-        )
+        # Also verify w=28 and w=30 branch specializations in C11 match pure-Python across 5,000 steps
+        for w_spec in (28, 30):
+            self.assertEqual(
+                s131.replay_walk(1, 5000, table, w=w_spec),
+                s131.replay_walk_fast(1, 5000, table, w=w_spec),
+            )
 
     def test_async_dp_sink_checkpoint_and_collision_recovery(self):
         """AsyncDpSink persists DPs, invokes callbacks, and recovers 131-bit DL off-thread."""
@@ -934,12 +935,17 @@ class EccP131SolverTests(unittest.TestCase):
                 self.assertEqual(st5["steps"], 5)
                 self.assertEqual((st5["x"], st5["y"]), (ref5[0], ref5[1]))
 
-        # Multi-w bit-exact parity across General and WarpSpec (w = 1, 28 [W_MODE=28], 31, 32 [W_MODE=32], 33, 63)
-        for w_val in (1, 28, 31, 32, 33, 63):
+        # Multi-w bit-exact parity across General and WarpSpec (w = 1, 28, 30, 31, 32, 33, 63) + device_id=0
+        self.assertGreaterEqual(s131.eccp131_cuda_device_count(), 1)
+        with self.assertRaises((ValueError, RuntimeError)):
+            s131.EccP131CudaSolver(w=30, num_threads=1, batch_per_thread=1, device_id=999, init_walks=False)
+        for w_val in (1, 28, 30, 31, 32, 33, 63):
             with s131.EccP131CudaSolver(w=w_val, num_threads=1, batch_per_thread=1,
-                                        init_walks=False) as sg, \
+                                        init_walks=False, device_id=0) as sg, \
                  s131.EccP131CudaSolver(w=w_val, num_threads=480, batch_per_thread=14,
-                                        init_walks=False) as sw:
+                                        init_walks=False, device_id=0) as sw:
+                self.assertEqual(sg.device_id, 0)
+                self.assertEqual(sw.device_id, 0)
                 sg.set_slot_raw(0, x0, y0, seed_t=1, steps=0, active=1)
                 sw.set_slot_raw(0, x0, y0, seed_t=1, steps=0, active=1)
                 sg.step(30, auto_replace=False)

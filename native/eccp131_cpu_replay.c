@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define ECCP131_CPU_REPLAY_ABI_VERSION 5u
+#define ECCP131_CPU_REPLAY_ABI_VERSION 6u
 
 static const uint32_t MASK28      = 0x0fffffffu;
 static const uint32_t MASK30      = 0x3fffffffu;
@@ -494,6 +494,7 @@ static inline uint64_t snap_tag28(u140m x, uint32_t j) {
 
 static inline uint32_t branch_index28(u140m x_m, uint32_t w) {
     if (w == 28u) return x_m.v[1] & TABLE_MASK;
+    if (w == 30u) return (x_m.v[1] >> 2) & TABLE_MASK;
     if (w == 32u) return (x_m.v[1] >> 4) & TABLE_MASK;
     uint64_t lo = u140_lo64(x_m);
     uint64_t hi = (uint64_t)(x_m.v[2] >> 8) | ((uint64_t)x_m.v[3] << 20) | ((uint64_t)x_m.v[4] << 48);
@@ -702,5 +703,200 @@ int eccp131_cpu_replay_walk(
     memcpy(out_b, b_s.v, sizeof(b_s.v));
     *out_branch_j = j;
     *out_snap_x = snap_x;
+    return 0;
+}
+
+/*
+ * Incremental C11 slot stepper matching GPU kernel terminal priority (DP > cycle escape > max_len).
+ * Advances (io_x_m, io_y_m, io_steps, io_snap_x, io_branch_j) by up to num_steps steps.
+ * Returns:
+ *   0  if slot remains active after num_steps
+ *   1  if slot hit a distinguished point (EVENT_DP; out_x_norm/out_y_norm populated)
+ *   2  if slot was abandoned (degeneracy or steps >= max_len)
+ *  -1  on invalid arguments
+ */
+int eccp131_cpu_step_slot(
+    const CpuReplayTableEntry *table,
+    uint32_t w,
+    uint64_t max_len,
+    uint32_t num_steps,
+    uint32_t *io_x_m,
+    uint32_t *io_y_m,
+    uint64_t *io_steps,
+    uint64_t *io_snap_x,
+    uint32_t *io_branch_j,
+    uint64_t *out_steps_taken,
+    uint32_t *out_x_norm,
+    uint32_t *out_y_norm
+) {
+    if (out_steps_taken) *out_steps_taken = 0ULL;
+    if (!table || !io_x_m || !io_y_m || !io_steps || !io_snap_x || !io_branch_j ||
+        !out_steps_taken || !out_x_norm || !out_y_norm) {
+        return -1;
+    }
+    if (w < 1u || w > 63u || max_len == 0ULL || *io_branch_j > TABLE_MASK) return -1;
+    if (!u140_canonical_lt_p(io_x_m) || !u140_canonical_lt_p(io_y_m)) return -1;
+    for (uint32_t i = 0u; i <= TABLE_MASK; i++) {
+        if (!u140_canonical_lt_p(table[i].rx_m) || !u140_canonical_lt_p(table[i].ry_m)) {
+            return -1;
+        }
+    }
+    if (*io_steps >= max_len) return 2;
+    if (num_steps == 0u) return 0;
+
+    u140m x_m, y_m;
+    u192 a_dummy = {{0ULL, 0ULL, 0ULL}};
+    u192 b_dummy = {{0ULL, 0ULL, 0ULL}};
+    memcpy(x_m.v, io_x_m, sizeof(x_m.v));
+    memcpy(y_m.v, io_y_m, sizeof(y_m.v));
+    uint64_t steps = *io_steps;
+    uint64_t snap_x = *io_snap_x;
+    uint32_t j = *io_branch_j;
+    uint64_t dp_mask = (1ULL << w) - 1ULL;
+    uint64_t taken = 0ULL;
+    int status = 0;
+
+    for (uint32_t s = 0u; s < num_steps; s++) {
+        if (step_one(table, w, &x_m, &y_m, &a_dummy, &b_dummy, &j) != 0) {
+            status = 2;
+            break;
+        }
+        steps += 1ULL;
+        taken += 1ULL;
+        uint32_t m = (uint32_t)(steps & SNAP_MASK);
+        uint64_t x64 = u140_lo64(x_m);
+        uint64_t stag = (x64 << 8) | (uint64_t)(j & TABLE_MASK);
+        bool hit_dp = (x64 & dp_mask) == 0ULL;
+        bool hit_cycle = false;
+        if (m == 0u) {
+            snap_x = stag;
+        } else if (m <= SNAP_WINDOW && stag == snap_x) {
+            hit_cycle = true;
+        }
+        if (hit_dp) {
+            status = 1;
+            break;
+        }
+        if (hit_cycle) {
+            if (canonical_cycle_escape_cpu(table, w, m, &x_m, &y_m, &a_dummy, &b_dummy, &j, &snap_x) != 0) {
+                status = 2;
+                break;
+            }
+            if ((u140_lo64(x_m) & dp_mask) == 0ULL) {
+                status = 1;
+                break;
+            }
+            if (steps >= max_len) {
+                status = 2;
+            }
+            /* Match GPU end-of-launch cycle escape boundary: pause remaining steps in this launch */
+            break;
+        }
+        if (steps >= max_len) {
+            status = 2;
+            break;
+        }
+    }
+
+    memcpy(io_x_m, x_m.v, sizeof(x_m.v));
+    memcpy(io_y_m, y_m.v, sizeof(y_m.v));
+    *io_steps = steps;
+    *io_snap_x = snap_x;
+    *io_branch_j = j;
+    *out_steps_taken = taken;
+    if (status == 1) {
+        u140m x_out = u140_to_u160_packed(mont_reduce28(x_m));
+        u140m y_out = u140_to_u160_packed(mont_reduce28(y_m));
+        memcpy(out_x_norm, x_out.v, sizeof(x_out.v));
+        memcpy(out_y_norm, y_out.v, sizeof(y_out.v));
+    }
+    return status;
+}
+
+/*
+ * Cancelable C11 DP walk verifier / replayer for background coordinator spot-audits and
+ * lock-free collision resolution.
+ * - Polls *cancel_flag every 4,096 steps (returning -2 immediately on shutdown/cancel).
+ * - When require_first_dp != 0, returns -3 if any earlier step 1 <= step < target_steps
+ *   already satisfied the w-bit distinguished-point condition (catching multi-DP-per-seed abuse).
+ * - Returns 0 on valid completion, -1 on degeneracy or invalid arguments.
+ */
+int eccp131_cpu_audit_dp_walk(
+    const CpuReplayTableEntry *table,
+    uint32_t w,
+    uint64_t target_steps,
+    const uint32_t *init_x_m,
+    const uint32_t *init_y_m,
+    const uint64_t *init_a,
+    const uint64_t *init_b,
+    int require_first_dp,
+    const volatile int *cancel_flag,
+    uint32_t *out_x_norm,
+    uint32_t *out_y_norm,
+    uint64_t *out_a,
+    uint64_t *out_b
+) {
+    if (!table || !init_x_m || !init_y_m || !init_a || !init_b ||
+        !out_x_norm || !out_y_norm || !out_a || !out_b) {
+        return -1;
+    }
+    if (w < 1u || w > 63u) return -1;
+    if (!u140_canonical_lt_p(init_x_m) || !u140_canonical_lt_p(init_y_m) ||
+        !u192_canonical_lt_n(init_a) || !u192_canonical_lt_n(init_b)) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i <= TABLE_MASK; i++) {
+        if (!u140_canonical_lt_p(table[i].rx_m) || !u140_canonical_lt_p(table[i].ry_m) ||
+            !u192_canonical_lt_n(table[i].cj) || !u192_canonical_lt_n(table[i].dj)) {
+            return -1;
+        }
+    }
+
+    u140m x_m, y_m;
+    u192 a_s, b_s;
+    memcpy(x_m.v, init_x_m, sizeof(x_m.v));
+    memcpy(y_m.v, init_y_m, sizeof(y_m.v));
+    memcpy(a_s.v, init_a, sizeof(a_s.v));
+    memcpy(b_s.v, init_b, sizeof(b_s.v));
+
+    uint32_t j = branch_index28(x_m, w);
+    uint64_t snap_x = snap_tag28(x_m, j);
+    uint64_t dp_mask = (1ULL << w) - 1ULL;
+
+    for (uint64_t iter = 0ULL; iter < target_steps; iter++) {
+        if (cancel_flag && ((iter & 0xfffULL) == 0ULL) && *cancel_flag != 0) {
+            return -2;
+        }
+        uint64_t step = iter + 1ULL;
+        if (step_one(table, w, &x_m, &y_m, &a_s, &b_s, &j) != 0) {
+            return -1;
+        }
+        uint32_t m = (uint32_t)(step & SNAP_MASK);
+        uint64_t x64 = u140_lo64(x_m);
+        uint64_t stag = (x64 << 8) | (uint64_t)(j & TABLE_MASK);
+        bool hit_dp = (x64 & dp_mask) == 0ULL;
+        if (require_first_dp != 0 && step < target_steps && hit_dp) {
+            return -3;
+        }
+        if (m == 0u) {
+            snap_x = stag;
+        } else if (m <= SNAP_WINDOW && stag == snap_x) {
+            if (!(step == target_steps && hit_dp)) {
+                if (canonical_cycle_escape_cpu(table, w, m, &x_m, &y_m, &a_s, &b_s, &j, &snap_x) != 0) {
+                    return -1;
+                }
+                if (require_first_dp != 0 && step < target_steps && (u140_lo64(x_m) & dp_mask) == 0ULL) {
+                    return -3;
+                }
+            }
+        }
+    }
+
+    u140m x_out = u140_to_u160_packed(mont_reduce28(x_m));
+    u140m y_out = u140_to_u160_packed(mont_reduce28(y_m));
+    memcpy(out_x_norm, x_out.v, sizeof(x_out.v));
+    memcpy(out_y_norm, y_out.v, sizeof(y_out.v));
+    memcpy(out_a, a_s.v, sizeof(a_s.v));
+    memcpy(out_b, b_s.v, sizeof(b_s.v));
     return 0;
 }

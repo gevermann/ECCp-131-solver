@@ -1,0 +1,4915 @@
+#!/usr/bin/env python3
+"""Distributed coordinator, C11 256-shard radix collision engine, and multi-GPU
+lease/spot worker daemon for Certicom ECCp-131 campaigns.
+
+Supports BOTH deployment models simultaneously:
+  1. Private spot/on-demand GPU fleets (Bearer auth token, HTTPS transport guard,
+     multi-GPU per-host process supervisor, boot WarpSpec GPU bit-exact self-test
+     & power-cap watchdog, SHA-256-linked live GPU slot checkpoints, SIGTERM
+     checkpoint-first preemption trap, and local store-and-forward .dpbin spooling).
+  2. Public / crowdsourced untrusted contributors (trust-domain-isolated worker
+     principals, dedicated public vs. private lease quotas, per-lease capability
+     tokens, C11 batch curve/parity/CRC26/w-mask/lease verification, two-tier
+     synchronous + bounded background C11 first-DP walk-replay spot-auditing with
+     automatic strike banning and record pruning, lock-free background collision
+     resolution, pre-thread Slowloris/request-deadline caps, and 0o600 local
+     solution persistence requiring an explicit admin token over HTTP).
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import ctypes
+import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+import hashlib
+import hmac
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import weakref
+
+import eccp131_solver as solver_mod
+from eccp131_solver import (
+    DEFAULT_DP_WIDTH,
+    ECCP131_CURVE,
+    ECCP131_N,
+    ECCP131_P,
+    ECCP131_P_POINT,
+    ECCP131_Q_POINT,
+    NATIVE_DIR,
+    SNAP_MASK,
+    UINT32_MAX,
+    UINT64_MAX,
+    WALK_CONFIG_MAGIC,
+    _DPBIN_CRC_INPUT,
+    _DPBIN_HDR_STRUCT,
+    _DPBIN_MAGIC,
+    _DPBIN_REC_STRUCT,
+    _fsync_parent_dir,
+    _read_exact,
+    _read_into_exact,
+    _solver_config_digest,
+    _to_mont,
+    _validate_q_point,
+    _write_all_unbuffered,
+    build_eccp131_table,
+    eccp131_cuda_device_count,
+    replay_walk,
+    replay_walk_fast,
+)
+
+RADIX_SHARDS = 256
+RADIX_ENTRY_STRUCT = struct.Struct("<QQ")  # (key_lo, (key_hi16 << 48) | rec_id48), 16 B
+MAX_REC_ID48 = (1 << 48) - 2               # 0xFFFF_FFFF_FFFF reserved as empty cache sentinel
+MAX_STEPS_DELTA = 1 << 50                  # Upper bound on per-request steps_delta telemetry
+_LEASE_ID_CHARS = frozenset("0123456789abcdefABCDEF_-")
+
+
+class RadixEntry131(ctypes.Structure):
+    _fields_ = [
+        ("key_lo", ctypes.c_uint64),
+        ("key_hi_rec", ctypes.c_uint64),
+    ]
+
+
+class CollisionPair131(ctypes.Structure):
+    _fields_ = [
+        ("rec_id_a", ctypes.c_uint64),
+        ("rec_id_b", ctypes.c_uint64),
+    ]
+
+
+_RADIX_LIB = None
+_RADIX_LIB_LOCK = threading.Lock()
+
+
+def load_eccp131_radix_store_lib():
+    global _RADIX_LIB
+    if _RADIX_LIB is not None:
+        return _RADIX_LIB
+    with _RADIX_LIB_LOCK:
+        if _RADIX_LIB is None:
+            ext = "dylib" if sys.platform == "darwin" else "so"
+            path = NATIVE_DIR / f"libeccp131_radix_store.{ext}"
+            if not path.exists():
+                raise RuntimeError(f"Missing {path}; run `make` first")
+            lib = ctypes.CDLL(str(path))
+            lib.eccp131_radix_store_abi_version.argtypes = []
+            lib.eccp131_radix_store_abi_version.restype = ctypes.c_uint32
+            abi = int(lib.eccp131_radix_store_abi_version())
+            if abi != 1:
+                raise RuntimeError(f"{path.name} ABI mismatch (got {abi}, expected 1); run `make`")
+            lib.eccp131_verify_dpbin_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_uint32,
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint16),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            lib.eccp131_verify_dpbin_batch.restype = ctypes.c_int
+            lib.eccp131_hot_cache_probe_insert.argtypes = [
+                ctypes.POINTER(RadixEntry131),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint16),
+                ctypes.c_uint64,
+                ctypes.c_size_t,
+                ctypes.POINTER(CollisionPair131),
+                ctypes.c_size_t,
+            ]
+            lib.eccp131_hot_cache_probe_insert.restype = ctypes.c_int64
+            lib.eccp131_rescan_sorted_shard.argtypes = [
+                ctypes.POINTER(RadixEntry131),
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+                ctypes.POINTER(CollisionPair131),
+                ctypes.c_size_t,
+            ]
+            lib.eccp131_rescan_sorted_shard.restype = ctypes.c_int64
+            lib.eccp131_sort_and_scan_shard.argtypes = [
+                ctypes.POINTER(RadixEntry131),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(CollisionPair131),
+                ctypes.c_size_t,
+            ]
+            lib.eccp131_sort_and_scan_shard.restype = ctypes.c_int64
+            lib.eccp131_filter_pruned_entries.argtypes = [
+                ctypes.POINTER(RadixEntry131),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_size_t),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_size_t,
+            ]
+            lib.eccp131_filter_pruned_entries.restype = ctypes.c_int64
+            _RADIX_LIB = lib
+        return _RADIX_LIB
+
+
+def validate_lease_id(lease_id: object) -> str:
+    """Strictly validate ``lease_id`` to prevent path traversal in spool filenames."""
+    if not isinstance(lease_id, str):
+        raise ValueError("lease_id must be a string")
+    lid = lease_id.strip()
+    if not (1 <= len(lid) <= 64) or not all(c in _LEASE_ID_CHARS for c in lid):
+        raise ValueError("lease_id must be 1..64 characters in [0-9A-Za-f_-]")
+    return lid
+
+
+def _sanitize_hostname_prefix(raw_host: str, max_len: int = 32) -> str:
+    """Sanitize a machine hostname into printable non-space ASCII [0x21..0x7E] for default worker_id."""
+    head = raw_host.split(".")[0]
+    cleaned = "".join(c if 0x21 <= ord(c) <= 0x7E else "-" for c in head).strip("-")
+    return (cleaned[:max_len] or "node")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def audit_or_replay_dp_walk(
+    seed_t: int,
+    target_steps: int,
+    table,
+    w: int,
+    q_point: tuple[int, int] = ECCP131_Q_POINT,
+    tag: bytes = b"eccp131-v1",
+    start_override: tuple[int, int, tuple[int, int]] | None = None,
+    require_first_dp: bool = False,
+    cancel_flag: ctypes.c_int | None = None,
+) -> tuple[int, tuple[int, int, int, int] | None]:
+    """Cancelable C11 DP walk auditor & collision scalar replayer.
+
+    Returns ``(rc, (x, y, a, b) | None)``:
+      - ``rc == 0``: walk succeeded
+      - ``rc == -2``: canceled cleanly via ``cancel_flag``
+      - ``rc == -3``: intermediate earlier step already hit a ``w``-bit DP (multi-DP abuse)
+      - ``rc == -1``: walk hit degeneracy or invalid input
+    """
+    table_key = solver_mod._validate_replay_args(target_steps, w, table)
+    if start_override is not None:
+        a, b, pt = solver_mod._validate_start_override(start_override)
+    else:
+        a, b, pt = solver_mod.derive_start(seed_t, q_point=q_point, tag=tag)
+
+    lib = solver_mod.load_eccp131_cpu_replay_lib()
+    if lib is not None and hasattr(lib, "eccp131_cpu_audit_dp_walk"):
+        t_arr = solver_mod._marshal_cpu_replay_table(table_key)
+        ix = solver_mod.U160.from_int_28(_to_mont(pt[0]))
+        iy = solver_mod.U160.from_int_28(_to_mont(pt[1]))
+        ia = solver_mod._int_to_u192_c(a % ECCP131_N)
+        ib = solver_mod._int_to_u192_c(b % ECCP131_N)
+        ox = (ctypes.c_uint32 * 5)()
+        oy = (ctypes.c_uint32 * 5)()
+        oa = (ctypes.c_uint64 * 3)()
+        ob = (ctypes.c_uint64 * 3)()
+        c_ptr = ctypes.byref(cancel_flag) if cancel_flag is not None else None
+        rc = int(lib.eccp131_cpu_audit_dp_walk(
+            t_arr,
+            w,
+            target_steps,
+            ix.v,
+            iy.v,
+            ia,
+            ib,
+            1 if require_first_dp else 0,
+            c_ptr,
+            ox,
+            oy,
+            oa,
+            ob,
+        ))
+        if rc != 0:
+            return rc, None
+        x_norm = sum(int(ox[k]) << (32 * k) for k in range(5))
+        y_norm = sum(int(oy[k]) << (32 * k) for k in range(5))
+        return 0, (
+            x_norm,
+            y_norm,
+            solver_mod._u192_c_to_int(oa),
+            solver_mod._u192_c_to_int(ob),
+        )
+
+    # Pure-Python fallback if native C11 shared library is unavailable (matches C11 require_first_dp & cancel_flag)
+    xm0 = _to_mont(pt[0])
+    j = (xm0 >> w) & solver_mod.TABLE_MASK
+    snap_x = solver_mod._snap_tag(xm0, j)
+    dp_mask = (1 << w) - 1
+    for iter_idx in range(target_steps):
+        if cancel_flag is not None and (iter_idx & 0xFFF) == 0 and cancel_flag.value != 0:
+            return -2, None
+        step = iter_idx + 1
+        res = solver_mod._step_one_point(pt, a, b, j, table_key, w)
+        if res is None:
+            return -1, None
+        pt, a, b, j, _ = res
+        m = step & SNAP_MASK
+        xm_cur = _to_mont(pt[0])
+        x64 = xm_cur & UINT64_MAX
+        stag = solver_mod._snap_tag(xm_cur, j)
+        hit_dp = (x64 & dp_mask) == 0
+        if require_first_dp and step < target_steps and hit_dp:
+            return -3, None
+        if m == 0:
+            snap_x = stag
+        elif m <= solver_mod.SNAP_WINDOW and stag == snap_x:
+            if not (step == target_steps and hit_dp):
+                esc = solver_mod.canonical_cycle_escape(pt, a, b, j, m, table_key, w)
+                if esc is None:
+                    return -1, None
+                pt, a, b, j, snap_x = esc
+                if require_first_dp and step < target_steps and (_to_mont(pt[0]) & dp_mask) == 0:
+                    return -3, None
+    return 0, (pt[0], pt[1], a, b)
+
+
+def pack_dpbin_record(dp: dict) -> bytes:
+    """Pack a validated ``{'t', 'steps', 'x', 'y'}`` dict into a 52-byte CRC26 `.dpbin` record."""
+    t = dp["t"]
+    steps = dp["steps"]
+    x = dp["x"]
+    y = dp["y"]
+    if (type(t) is not int or type(steps) is not int or
+            type(x) is not int or type(y) is not int):
+        raise ValueError("DP fields must be exact ints")
+    if not (0 <= t <= UINT64_MAX and 1 <= steps <= UINT64_MAX):
+        raise ValueError("DP t/steps out of valid uint64 range")
+    if not (0 <= x < ECCP131_P and 0 <= y < ECCP131_P):
+        raise ValueError("DP x/y out of field range")
+    x_lo = x & UINT64_MAX
+    x_mid = (x >> 64) & UINT64_MAX
+    y_lo = y & UINT64_MAX
+    y_mid = (y >> 64) & UINT64_MAX
+    hi6 = ((x >> 128) & 0x7) | (((y >> 128) & 0x7) << 3)
+    crc26 = (solver_mod.zlib.crc32(_DPBIN_CRC_INPUT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6)) & UINT32_MAX) >> 6
+    return _DPBIN_REC_STRUCT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6 | (crc26 << 6))
+
+
+def unpack_dpbin_record(raw52: bytes) -> tuple[bool, dict | None]:
+    if len(raw52) != _DPBIN_REC_STRUCT.size:
+        return False, None
+    t, steps, x_lo, x_mid, y_lo, y_mid, meta = _DPBIN_REC_STRUCT.unpack(raw52)
+    hi6 = meta & 0x3F
+    crc_stored = meta >> 6
+    crc_calc = (solver_mod.zlib.crc32(_DPBIN_CRC_INPUT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6)) & UINT32_MAX) >> 6
+    if crc_calc != crc_stored:
+        return False, None
+    x = x_lo | (x_mid << 64) | ((hi6 & 0x7) << 128)
+    y = y_lo | (y_mid << 64) | (((hi6 >> 3) & 0x7) << 128)
+    return True, {"t": t, "steps": steps, "x": x, "y": y}
+
+
+def make_dpbin_header(w: int, cfg_digest: bytes) -> bytes:
+    body = struct.pack("<10sHQ8s", _DPBIN_MAGIC, w, WALK_CONFIG_MAGIC, cfg_digest[:8])
+    crc = solver_mod.zlib.crc32(body) & UINT32_MAX
+    return _DPBIN_HDR_STRUCT.pack(_DPBIN_MAGIC, w, WALK_CONFIG_MAGIC, cfg_digest[:8], crc)
+
+
+def _atomic_write_json(dst: Path, payload: dict, mode: int = 0o600, compact: bool = False) -> None:
+    """Atomically write JSON to ``dst`` with restrictive permissions, fsync, and parent-dir sync."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if compact:
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    else:
+        raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    fd_owned = False
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+        tfh = os.fdopen(fd, "wb", buffering=0)
+        fd_owned = True
+        with tfh:
+            _write_all_unbuffered(tfh, raw)
+            os.fsync(tfh.fileno())
+        os.replace(tmp_name, dst)
+        _fsync_parent_dir(dst)
+    except BaseException:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_bytes(dst: Path, data: bytes | bytearray | memoryview, mode: int = 0o600) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    fd_owned = False
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
+        tfh = os.fdopen(fd, "wb", buffering=0)
+        fd_owned = True
+        with tfh:
+            _write_all_unbuffered(tfh, data)
+            os.fsync(tfh.fileno())
+        os.replace(tmp_name, dst)
+        _fsync_parent_dir(dst)
+    except BaseException:
+        if not fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _pread_exact(fd: int, n: int, offset: int) -> bytes:
+    chunks: list[bytes] = []
+    rem = n
+    cur = offset
+    while rem > 0:
+        part = os.pread(fd, rem, cur)
+        if not part:
+            break
+        chunks.append(part)
+        rem -= len(part)
+        cur += len(part)
+    return b"".join(chunks)
+
+
+_VERIFY_ERR_MESSAGES = {
+    -1: "invalid batch verification parameters",
+    -2: "corrupt .dpbin record (CRC26 mismatch)",
+    -3: "DP seed t is outside assigned lease [seed_lo, seed_hi)",
+    -4: "DP steps is 0 or exceeds max_steps",
+    -5: "DP coordinate x or y >= p",
+    -6: "DP point is off-curve or lacks canonical even Montgomery y_m",
+    -7: "DP x_m does not satisfy distinguished-point w mask",
+}
+
+
+class BatchValidationError(ValueError):
+    """Raised when an incoming worker .dpbin batch fails cryptographic or range validation."""
+
+    def __init__(self, message: str, code: int = -1, bad_index: int = 0, cheated: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.bad_index = bad_index
+        self.cheated = cheated
+
+
+class ServerBusyError(RuntimeError):
+    """Raised when lease tables or untrusted async audit queues are at capacity (HTTP 503)."""
+
+
+def _radix_collision_worker(
+    store_ref: weakref.ReferenceType,
+    work_q: queue.Queue,
+    cancel_flag: ctypes.c_int,
+) -> None:
+    """Background lock-free collision walk-replay worker so slow replays never hold store locks."""
+    while True:
+        item = work_q.get()
+        if item is None:
+            work_q.task_done()
+            return
+        try:
+            store = store_ref()
+            if store is not None and cancel_flag.value == 0:
+                store._process_collision_pairs_background(item, cancel_flag)
+        except Exception:
+            pass
+        finally:
+            work_q.task_done()
+
+
+class RadixDpStore:
+    """Disk-backed lossless .dpbin archive + 256-shard C11 LSD-radix collision index.
+
+    Uses a fixed 16 MiB 4-way set-associative hot collision cache in steady state,
+    geometric LSM-ratio 256-shard NVMe compaction (Theta(N log N) total disk writes;
+    2 x single-shard transient buffer during compaction), and a lock-free background
+    collision-replay thread so long walk replays never block ingestion.
+    """
+
+    _ACTIVE_DIRS_LOCK = threading.Lock()
+    _ACTIVE_DIRS: set[Path] = set()
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        w: int = DEFAULT_DP_WIDTH,
+        q_point: tuple[int, int] = ECCP131_Q_POINT,
+        tag: bytes = b"eccp131-v1",
+        max_steps: int | None = None,
+        hot_cache_slots: int = 1 << 20,
+        shard_scan_delta_threshold: int = 4096,
+        immediate_small_shard_max_entries: int = 65536,
+        fsync_archive: bool = True,
+        start_overrides: dict | None = None,
+        on_forged_record=None,
+    ):
+        if type(w) is not int or not (1 <= w <= 63):
+            raise ValueError("w must be an int in [1, 63]")
+        if type(hot_cache_slots) is not int or hot_cache_slots < 4 or (hot_cache_slots & (hot_cache_slots - 1)) != 0:
+            raise ValueError("hot_cache_slots must be a power-of-two int >= 4")
+        if type(shard_scan_delta_threshold) is not int or shard_scan_delta_threshold < 1:
+            raise ValueError("shard_scan_delta_threshold must be an int >= 1")
+        if type(immediate_small_shard_max_entries) is not int or immediate_small_shard_max_entries < 0:
+            raise ValueError("immediate_small_shard_max_entries must be an int >= 0")
+        if not isinstance(tag, (bytes, bytearray)):
+            raise TypeError("tag must be bytes")
+        _validate_q_point(q_point)
+
+        self.lib = load_eccp131_radix_store_lib()
+        self.w = w
+        self.q_point = q_point
+        self.tag = bytes(tag)
+        self.max_steps = min(UINT64_MAX, 20 * (1 << w)) if max_steps is None else int(max_steps)
+        if type(self.max_steps) is not int or not (1 <= self.max_steps <= UINT64_MAX):
+            raise ValueError(f"max_steps must be an int in [1, {UINT64_MAX}]")
+        self.table = tuple(build_eccp131_table(q_point=self.q_point, tag=self.tag))
+        self.cfg_digest = _solver_config_digest(self.w, self.q_point, self.tag, self.table)
+        self.start_overrides = start_overrides
+        self.fsync_archive = bool(fsync_archive)
+        self._on_forged_record = on_forged_record
+
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._res_dir = self.data_dir.resolve(strict=False)
+        self.shards_dir = self.data_dir / "shards"
+        self.shards_dir.mkdir(parents=True, exist_ok=True)
+        self.archive_path = self.data_dir / "archive.dpbin"
+        self.meta_path = self.shards_dir / "index_meta.json"
+        self.tombstones_path = self.shards_dir / "tombstones.bin"
+        self.solution_path = self.data_dir / "solution.json"
+        self._lock_path = self.data_dir / "store.lock"
+
+        self._lock = threading.Lock()
+        self._closed = False
+        self._cancel_flag = ctypes.c_int(0)
+        self._collision_q: queue.Queue = queue.Queue()
+        self._collision_thread: threading.Thread | None = None
+        self._lock_fh = open(self._lock_path, "a+b", buffering=0)
+        self._registered_dir = False
+        self._archive_fh = None
+        self._tombstones_fh = None
+        try:
+            if fcntl is not None:
+                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self._ACTIVE_DIRS_LOCK:
+                if self._res_dir in self._ACTIVE_DIRS:
+                    raise BlockingIOError(errno.EAGAIN, f"RadixDpStore directory {self.data_dir} is already open")
+                self._ACTIVE_DIRS.add(self._res_dir)
+                self._registered_dir = True
+
+            self.hot_cache_slots = hot_cache_slots
+            self._hot_cache_buf = bytearray(b"\xff" * (hot_cache_slots * ctypes.sizeof(RadixEntry131)))
+            self._hot_cache = (RadixEntry131 * hot_cache_slots).from_buffer(self._hot_cache_buf)
+            self.shard_scan_delta_threshold = shard_scan_delta_threshold
+            self.immediate_small_shard_max_entries = immediate_small_shard_max_entries
+
+            self.total_records = 0
+            self.shard_counts = [0] * RADIX_SHARDS
+            self.shard_sorted_prefixes = [0] * RADIX_SHARDS
+            self._tombstoned_rids: set[int] = set()
+            self._pruned_rids: set[int] = set()
+            self._compacted_tombstones = 0
+            self._next_collision_batch_id = 1
+            self._pending_collision_batches: dict[int, list[tuple[int, int]]] = {}
+            self.forged_records_pruned = 0
+            self.duplicate_records_pruned = 0
+            self.solution: int | None = None
+            self.solution_record: dict | None = None
+
+            self._archive_fh = open(self.archive_path, "a+b", buffering=0)
+            self._tombstones_fh = open(self.tombstones_path, "a+b", buffering=0)
+            self._load_existing_solution_if_any()
+            self._recover_archive_and_index()
+
+            cf = self._cancel_flag
+            cq = self._collision_q
+            thr = threading.Thread(
+                target=_radix_collision_worker,
+                args=(weakref.ref(self), cq, cf),
+                name="RadixDpStore-CollisionWorker",
+                daemon=True,
+            )
+            thr.start()
+            self._collision_thread = thr
+
+            def _cleanup_thread(q_obj: queue.Queue, c_flag: ctypes.c_int, t_obj: threading.Thread):
+                c_flag.value = 1
+                q_obj.put(None)
+                t_obj.join(timeout=2.0)
+
+            self._finalizer = weakref.finalize(self, _cleanup_thread, cq, cf, thr)
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _shard_path(self, shard_id: int) -> Path:
+        return self.shards_dir / f"shard_{shard_id:02x}.idx"
+
+    def _load_existing_solution_if_any(self) -> None:
+        if not self.solution_path.exists():
+            return
+        data = json.loads(self.solution_path.read_text(encoding="utf-8"))
+        sol_int = int(data["solution_hex"], 16)
+        if not (1 <= sol_int < ECCP131_N):
+            raise ValueError(f"Invalid persisted solution range in {self.solution_path}")
+        if ECCP131_CURVE.mul(sol_int, ECCP131_P_POINT) != self.q_point:
+            raise ValueError(f"Persisted solution in {self.solution_path} does not satisfy k*P == Q")
+        self.solution = sol_int
+        self.solution_record = data
+
+    def _load_tombstones_unlocked(self, max_rec_id: int) -> None:
+        tfh = self._tombstones_fh
+        if tfh is None:
+            return
+        tfh.seek(0, os.SEEK_END)
+        tsz = tfh.tell()
+        if tsz == 0:
+            self._tombstoned_rids = set()
+            return
+        valid_sz = tsz - (tsz % 8)
+        if valid_sz != tsz:
+            tfh.truncate(valid_sz)
+            if self.fsync_archive:
+                os.fsync(tfh.fileno())
+        tfh.seek(0)
+        raw = _read_exact(tfh, valid_sz)
+        n_q = len(raw) // 8
+        unpacked = [int(r) for r in struct.unpack(f"<{n_q}Q", raw[:n_q * 8])] if n_q > 0 else []
+        valid_rids = sorted({r for r in unpacked if 0 <= r < max_rec_id})
+        if unpacked != valid_rids:
+            # Atomic temp-file replacement avoids any 0-byte truncation crash window on tombstones.bin
+            payload = struct.pack(f"<{len(valid_rids)}Q", *valid_rids) if valid_rids else b""
+            tfh.close()
+            self._tombstones_fh = None
+            _atomic_write_bytes(self.tombstones_path, payload, mode=0o600)
+            self._tombstones_fh = open(self.tombstones_path, "a+b", buffering=0)
+            self._tombstones_fh.seek(0, os.SEEK_END)
+        else:
+            tfh.seek(0, os.SEEK_END)
+        self._tombstoned_rids = set(valid_rids)
+
+    def _append_tombstones_unlocked(self, rec_ids) -> list[int]:
+        added = sorted({
+            int(r) for r in rec_ids
+            if 0 <= int(r) < self.total_records and int(r) not in self._tombstoned_rids
+        })
+        if not added:
+            return []
+        tfh = self._tombstones_fh
+        if tfh is not None:
+            tfh.seek(0, os.SEEK_END)
+            tpos = tfh.tell()
+            payload = struct.pack(f"<{len(added)}Q", *added)
+            try:
+                _write_all_unbuffered(tfh, payload)
+                tfh.flush()
+                if self.fsync_archive:
+                    os.fsync(tfh.fileno())
+            except BaseException:
+                try:
+                    tfh.truncate(tpos)
+                    tfh.seek(tpos)
+                except OSError:
+                    pass
+                raise
+        self._tombstoned_rids.update(added)
+        self._pruned_rids.update(added)
+        return added
+
+    def _register_collision_batch_unlocked(
+        self, pairs: list[tuple[int, int]]
+    ) -> tuple[int, list[tuple[int, int]]] | None:
+        clean: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for a_raw, b_raw in pairs:
+            a, b = int(a_raw), int(b_raw)
+            if a == b:
+                continue
+            key = (a, b) if a < b else (b, a)
+            if key not in seen:
+                seen.add(key)
+                clean.append(key)
+        if not clean:
+            return None
+        bid = self._next_collision_batch_id
+        self._next_collision_batch_id += 1
+        self._pending_collision_batches[bid] = clean
+        return bid, clean
+
+    def _save_index_meta_unlocked(self) -> None:
+        pending_flat = [
+            [a, b]
+            for batch in self._pending_collision_batches.values()
+            for a, b in batch
+        ]
+        _atomic_write_json(
+            self.meta_path,
+            {
+                "version": 2,
+                "w": self.w,
+                "walk_config_magic": WALK_CONFIG_MAGIC,
+                "cfg_digest_hex": self.cfg_digest.hex(),
+                "indexed_records": self.total_records,
+                "compacted_tombstones": self._compacted_tombstones,
+                "shard_counts": self.shard_counts,
+                "shard_sorted_prefixes": self.shard_sorted_prefixes,
+                "pending_collisions": pending_flat,
+            },
+            mode=0o600,
+            compact=True,
+        )
+
+    def _warm_hot_cache_range_unlocked(
+        self, klo_c, khi_c, chunk_base_rec: int, start_off: int, end_off: int
+    ) -> list[tuple[int, int]]:
+        if start_off >= end_off:
+            return []
+        has_tomb = bool(self._tombstoned_rids) and any(
+            (chunk_base_rec + i) in self._tombstoned_rids for i in range(start_off, end_off)
+        )
+        if not has_tomb:
+            if start_off == 0:
+                return self._probe_insert_hot_cache_unlocked(klo_c, khi_c, chunk_base_rec, end_off)
+            sub_n = end_off - start_off
+            klo_sub = (ctypes.c_uint64 * sub_n)(*klo_c[start_off:end_off])
+            khi_sub = (ctypes.c_uint16 * sub_n)(*khi_c[start_off:end_off])
+            return self._probe_insert_hot_cache_unlocked(
+                klo_sub, khi_sub, chunk_base_rec + start_off, sub_n
+            )
+
+        pairs_out: list[tuple[int, int]] = []
+        run_lo = None
+        for i in range(start_off, end_off + 1):
+            is_valid = i < end_off and (chunk_base_rec + i) not in self._tombstoned_rids
+            if is_valid and run_lo is None:
+                run_lo = i
+            elif not is_valid and run_lo is not None:
+                sub_n = i - run_lo
+                klo_sub = (ctypes.c_uint64 * sub_n)(*klo_c[run_lo:i])
+                khi_sub = (ctypes.c_uint16 * sub_n)(*khi_c[run_lo:i])
+                pairs_out.extend(
+                    self._probe_insert_hot_cache_unlocked(
+                        klo_sub, khi_sub, chunk_base_rec + run_lo, sub_n
+                    )
+                )
+                run_lo = None
+        return pairs_out
+
+    def _recover_archive_and_index(self) -> None:
+        fh = self._archive_fh
+        exp_hdr = make_dpbin_header(self.w, self.cfg_digest)
+        hdr_sz = _DPBIN_HDR_STRUCT.size
+        rec_sz = _DPBIN_REC_STRUCT.size
+
+        fh.seek(0, os.SEEK_END)
+        file_sz = fh.tell()
+        if file_sz == 0:
+            _write_all_unbuffered(fh, exp_hdr)
+            fh.flush()
+            os.fsync(fh.fileno())
+            file_sz = hdr_sz
+        else:
+            fh.seek(0)
+            hdr_raw = _read_exact(fh, hdr_sz)
+            if len(hdr_raw) < hdr_sz:
+                if (file_sz < hdr_sz and len(hdr_raw) == file_sz and
+                        len(hdr_raw) >= len(_DPBIN_MAGIC) and hdr_raw == exp_hdr[:len(hdr_raw)]):
+                    fh.truncate(0)
+                    fh.seek(0)
+                    _write_all_unbuffered(fh, exp_hdr)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                    file_sz = hdr_sz
+                else:
+                    raise ValueError(f"Invalid or foreign archive header in {self.archive_path}")
+            elif hdr_raw != exp_hdr:
+                magic, fw, fcfg, fhash, fcrc = _DPBIN_HDR_STRUCT.unpack(hdr_raw)
+                body_crc = solver_mod.zlib.crc32(hdr_raw[:hdr_sz - 4]) & UINT32_MAX
+                if magic != _DPBIN_MAGIC or fcrc != body_crc:
+                    raise ValueError(f"Corrupt archive header in {self.archive_path}")
+                raise ValueError(
+                    f"Archive config mismatch in {self.archive_path} "
+                    f"(file w={fw}, cfg={fhash.hex()}; expected w={self.w}, cfg={self.cfg_digest[:8].hex()})"
+                )
+
+        # Peel partial trailing crash bytes (< 52 B) and ALL trailing torn/zeroed crash-tail records
+        rem = (file_sz - hdr_sz) % rec_sz
+        if rem != 0:
+            file_sz -= rem
+            fh.truncate(file_sz)
+        valid_recs = (file_sz - hdr_sz) // rec_sz
+        peeled = 0
+        while valid_recs > 0:
+            last_off = hdr_sz + (valid_recs - 1) * rec_sz
+            last_raw = _pread_exact(fh.fileno(), rec_sz, last_off)
+            try:
+                self.verify_dpbin_bytes(
+                    last_raw, enforce_seed_range=False, max_steps_override=UINT64_MAX
+                )
+                break
+            except BatchValidationError:
+                valid_recs -= 1
+                peeled += 1
+        if peeled > 0:
+            file_sz = hdr_sz + valid_recs * rec_sz
+            fh.truncate(file_sz)
+            os.fsync(fh.fileno())
+        fh.seek(0, os.SEEK_END)
+        self.total_records = valid_recs
+        self._load_tombstones_unlocked(valid_recs)
+
+        # Inspect index_meta.json and shard files; rebuild cleanly from archive.dpbin on any mismatch
+        need_full_rebuild = True
+        indexed_recs = 0
+        recovered_pairs: list[tuple[int, int]] = []
+        if self.meta_path.exists():
+            try:
+                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                if (meta.get("version") in (1, 2) and
+                        meta.get("w") == self.w and
+                        meta.get("walk_config_magic") == WALK_CONFIG_MAGIC and
+                        meta.get("cfg_digest_hex") == self.cfg_digest.hex()):
+                    sc = meta.get("shard_counts")
+                    sp = meta.get("shard_sorted_prefixes")
+                    ir = meta.get("indexed_records")
+                    ct = meta.get("compacted_tombstones", 0)
+                    if (isinstance(sc, list) and len(sc) == RADIX_SHARDS and
+                            isinstance(sp, list) and len(sp) == RADIX_SHARDS and
+                            type(ir) is int and 0 <= ir <= valid_recs and
+                            type(ct) is int):
+                        tomb_lt_ir = sum(1 for r in self._tombstoned_rids if r < ir)
+                        if 0 <= ct <= tomb_lt_ir and (sum(sc) + ct) == ir:
+                            sizes_match = True
+                            for s_id in range(RADIX_SHARDS):
+                                p_s = self._shard_path(s_id)
+                                actual_sz = p_s.stat().st_size if p_s.exists() else 0
+                                exp_sz = sc[s_id] * RADIX_ENTRY_STRUCT.size
+                                if actual_sz != exp_sz or not (0 <= sp[s_id] <= sc[s_id]):
+                                    sizes_match = False
+                                    break
+                            if sizes_match:
+                                self.shard_counts = list(sc)
+                                self.shard_sorted_prefixes = list(sp)
+                                self._compacted_tombstones = ct
+                                self._pruned_rids = (
+                                    {r for r in self._tombstoned_rids if r < ir}
+                                    if ct < tomb_lt_ir
+                                    else set()
+                                )
+                                raw_pc = meta.get("pending_collisions", [])
+                                if isinstance(raw_pc, list):
+                                    for pair_item in raw_pc:
+                                        if isinstance(pair_item, list) and len(pair_item) == 2:
+                                            pa, pb = int(pair_item[0]), int(pair_item[1])
+                                            if 0 <= pa < valid_recs and 0 <= pb < valid_recs and pa != pb:
+                                                recovered_pairs.append((pa, pb))
+                                indexed_recs = ir
+                                need_full_rebuild = False
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                need_full_rebuild = True
+
+        tomb_lt_ir = 0
+        compacted_at_boot = False
+        if not need_full_rebuild and self._pruned_rids:
+            # Compact any uncompacted pre-crash tombstones once at startup in C11 so
+            # _pruned_rids does not linger across clean shards during steady-state uptime.
+            tomb_lt_ir = sum(1 for r in self._tombstoned_rids if r < indexed_recs)
+            try:
+                compacted_at_boot = self._compact_pruned_from_all_shards_unlocked()
+                # Every tombstoned rec_id < indexed_recs must either already have been
+                # counted in compacted_tombstones (ct) or removed during boot compaction.
+                # Any mismatch indicates a pre-crash shard compaction removed tombstones
+                # and appended an equal number of post-ir records (byte-size alias) before
+                # index_meta.json was saved; fall back to full shard rebuild so no delta
+                # collision is skipped.
+                if (self._compacted_tombstones != tomb_lt_ir or
+                        (sum(self.shard_counts) + self._compacted_tombstones) != indexed_recs):
+                    need_full_rebuild = True
+                    compacted_at_boot = False
+            except (OSError, RuntimeError):
+                need_full_rebuild = True
+                compacted_at_boot = False
+
+        if need_full_rebuild:
+            for s_id in range(RADIX_SHARDS):
+                p_s = self._shard_path(s_id)
+                if p_s.exists():
+                    p_s.unlink()
+            self.shard_counts = [0] * RADIX_SHARDS
+            self.shard_sorted_prefixes = [0] * RADIX_SHARDS
+            self._compacted_tombstones = 0
+            self._pruned_rids = set()
+            recovered_pairs = []
+            indexed_recs = 0
+
+        # Stream any un-indexed archive records (or warm hot cache on recent tail)
+        warm_start = max(0, valid_recs - self.hot_cache_slots)
+        stream_start = min(indexed_recs, warm_start)
+        chunk_recs = 4096
+        cur_rec = stream_start
+        while cur_rec < valid_recs:
+            take = min(chunk_recs, valid_recs - cur_rec)
+            raw_chunk = _pread_exact(fh.fileno(), take * rec_sz, hdr_sz + cur_rec * rec_sz)
+            shards_c, klo_c, khi_c, _, _ = self.verify_dpbin_bytes(
+                raw_chunk,
+                enforce_seed_range=False,
+                seed_lo=0,
+                seed_hi=0,
+                max_steps_override=UINT64_MAX,
+            )
+            if cur_rec + take > warm_start:
+                off_w = max(0, warm_start - cur_rec)
+                hot_p = self._warm_hot_cache_range_unlocked(klo_c, khi_c, cur_rec, off_w, take)
+                if hot_p and (cur_rec + take > indexed_recs):
+                    for ra, rb in hot_p:
+                        if ra >= indexed_recs or rb >= indexed_recs:
+                            recovered_pairs.append((ra, rb))
+
+            if cur_rec + take > indexed_recs:
+                idx_off = max(0, indexed_recs - cur_rec)
+                self._append_shard_entries_unlocked(
+                    shards_c, klo_c, khi_c, cur_rec, idx_off, take, skip_tombstoned=True
+                )
+            cur_rec += take
+
+        if (need_full_rebuild or indexed_recs < valid_recs) and self.solution is None:
+            for s_id in range(RADIX_SHARDS):
+                if self.shard_counts[s_id] > self.shard_sorted_prefixes[s_id] and self.shard_counts[s_id] > 1:
+                    recovered_pairs.extend(self._scan_shard_unlocked(s_id))
+
+        reg_batch = None
+        if recovered_pairs and self.solution is None:
+            reg_batch = self._register_collision_batch_unlocked(recovered_pairs)
+
+        if (need_full_rebuild or indexed_recs != valid_recs or compacted_at_boot or
+                not self.meta_path.exists() or reg_batch is not None):
+            self._save_index_meta_unlocked()
+
+        if reg_batch is not None:
+            self._collision_q.put(reg_batch)
+
+    def verify_dpbin_bytes(
+        self,
+        raw_bytes: bytes | bytearray | memoryview,
+        enforce_seed_range: bool = False,
+        seed_lo: int = 0,
+        seed_hi: int = 0,
+        max_steps_override: int | None = None,
+    ):
+        """Run C11 batch verification (upper 26 bits of IEEE CRC-32, lease seed bounds,
+        step bounds, <p, canonical even y_m, on_curve, w-mask) and extract shard + 80-bit fingerprints."""
+        raw_len = len(raw_bytes)
+        rec_sz = _DPBIN_REC_STRUCT.size
+        if raw_len == 0 or (raw_len % rec_sz) != 0:
+            raise BatchValidationError(
+                f"Invalid .dpbin payload length {raw_len} (must be a positive multiple of {rec_sz})"
+            )
+        count = raw_len // rec_sz
+        if isinstance(raw_bytes, bytes):
+            c_ptr = ctypes.c_char_p(raw_bytes)
+        else:
+            mv = memoryview(raw_bytes)
+            buf_t = ctypes.c_char * raw_len
+            c_arr = buf_t.from_buffer(mv) if not mv.readonly else buf_t.from_buffer_copy(mv)
+            c_ptr = ctypes.cast(c_arr, ctypes.c_void_p)
+
+        out_shards = (ctypes.c_uint8 * count)()
+        out_klo = (ctypes.c_uint64 * count)()
+        out_khi = (ctypes.c_uint16 * count)()
+        out_t = (ctypes.c_uint64 * count)()
+        out_steps = (ctypes.c_uint64 * count)()
+        bad_idx = ctypes.c_size_t(0)
+        eff_max_steps = self.max_steps if max_steps_override is None else int(max_steps_override)
+
+        rc = int(self.lib.eccp131_verify_dpbin_batch(
+            c_ptr,
+            count,
+            self.w,
+            1 if enforce_seed_range else 0,
+            seed_lo,
+            seed_hi,
+            eff_max_steps,
+            out_shards,
+            out_klo,
+            out_khi,
+            out_t,
+            out_steps,
+            ctypes.byref(bad_idx),
+        ))
+        if rc != 0:
+            msg = _VERIFY_ERR_MESSAGES.get(rc, f"batch verification error {rc}")
+            raise BatchValidationError(
+                f"Record {bad_idx.value}: {msg}",
+                code=rc,
+                bad_index=int(bad_idx.value),
+                cheated=(rc in (-3, -4, -5, -6, -7)),
+            )
+        return out_shards, out_klo, out_khi, out_t, out_steps
+
+    def _probe_insert_hot_cache_unlocked(self, klo_c, khi_c, base_rec_id: int, count: int) -> list[tuple[int, int]]:
+        max_pairs = max(64, count * 4)
+        pairs_arr = (CollisionPair131 * max_pairs)()
+        found = int(self.lib.eccp131_hot_cache_probe_insert(
+            self._hot_cache,
+            self.hot_cache_slots,
+            klo_c,
+            khi_c,
+            base_rec_id,
+            count,
+            pairs_arr,
+            max_pairs,
+        ))
+        if found < 0:
+            raise RuntimeError("eccp131_hot_cache_probe_insert failed")
+        take = min(found, max_pairs)
+        return [(int(pairs_arr[i].rec_id_a), int(pairs_arr[i].rec_id_b)) for i in range(take)]
+
+    def _append_shard_entries_unlocked(
+        self,
+        shards_c,
+        klo_c,
+        khi_c,
+        base_rec_id: int,
+        start_idx: int,
+        end_idx: int,
+        skip_tombstoned: bool = False,
+    ) -> set[int]:
+        if end_idx > start_idx and (base_rec_id + end_idx - 1) > MAX_REC_ID48:
+            raise OverflowError("Archive exceeded 48-bit record ID capacity")
+        by_shard: dict[int, bytearray] = {}
+        counts_delta: dict[int, int] = {}
+        skipped_tombstones = 0
+        pack = RADIX_ENTRY_STRUCT.pack
+        for i in range(start_idx, end_idx):
+            rec_id = base_rec_id + i
+            if skip_tombstoned and rec_id in self._tombstoned_rids:
+                skipped_tombstones += 1
+                continue
+            s_id = int(shards_c[i])
+            khr = (int(khi_c[i]) << 48) | rec_id
+            buf = by_shard.get(s_id)
+            if buf is None:
+                buf = bytearray()
+                by_shard[s_id] = buf
+                counts_delta[s_id] = 0
+            buf.extend(pack(int(klo_c[i]), khr))
+            counts_delta[s_id] += 1
+
+        committed_shards: list[tuple[int, Path, int]] = []
+        try:
+            for s_id, payload in by_shard.items():
+                s_path = self._shard_path(s_id)
+                existed = s_path.exists()
+                with open(s_path, "a+b", buffering=0) as sfh:
+                    sfh.seek(0, os.SEEK_END)
+                    s_pos = sfh.tell()
+                    try:
+                        _write_all_unbuffered(sfh, payload)
+                    except BaseException:
+                        try:
+                            sfh.truncate(s_pos)
+                        except OSError:
+                            pass
+                        raise
+                committed_shards.append((s_id, s_path, s_pos if existed else -1))
+        except BaseException:
+            # Atomic rollback across all touched shard files on disk-full / EMFILE
+            for _, prev_path, prev_pos in reversed(committed_shards):
+                try:
+                    if prev_pos < 0:
+                        prev_path.unlink(missing_ok=True)
+                    else:
+                        with open(prev_path, "r+b", buffering=0) as rfh:
+                            rfh.truncate(prev_pos)
+                except OSError:
+                    pass
+            raise
+
+        touched: set[int] = set()
+        for s_id, delta in counts_delta.items():
+            self.shard_counts[s_id] += delta
+            touched.add(s_id)
+        if skipped_tombstones > 0:
+            self._compacted_tombstones += skipped_tombstones
+        return touched
+
+    def _read_dp_by_rec_id_pread(self, fd: int, rec_id: int) -> dict:
+        off = _DPBIN_HDR_STRUCT.size + rec_id * _DPBIN_REC_STRUCT.size
+        raw = _pread_exact(fd, _DPBIN_REC_STRUCT.size, off)
+        ok, dp = unpack_dpbin_record(raw)
+        if not ok or dp is None:
+            raise RuntimeError(f"Corrupt record at rec_id={rec_id} in {self.archive_path}")
+        return dp
+
+    def _record_solution_unlocked(self, sol: int, rid_a: int, dp_a: dict, rid_b: int, dp_b: dict) -> int:
+        if ECCP131_CURVE.mul(sol, ECCP131_P_POINT) != self.q_point:
+            raise RuntimeError("Recovered collision scalar failed k*P == Q verification")
+        if self.solution is not None:
+            return self.solution
+        self.solution = sol
+        sol_doc = {
+            "solved_at_unix": time.time(),
+            "w": self.w,
+            "walk_config_magic_hex": f"{WALK_CONFIG_MAGIC:#018x}",
+            "q_point_x_hex": hex(self.q_point[0]),
+            "q_point_y_hex": hex(self.q_point[1]),
+            "tag_hex": self.tag.hex(),
+            "solution_hex": hex(sol),
+            "solution_dec": str(sol),
+            "total_records_at_solve": self.total_records,
+            "dp_a": {
+                "rec_id": rid_a,
+                "t": dp_a["t"],
+                "steps": dp_a["steps"],
+                "x_hex": hex(dp_a["x"]),
+                "y_hex": hex(dp_a["y"]),
+            },
+            "dp_b": {
+                "rec_id": rid_b,
+                "t": dp_b["t"],
+                "steps": dp_b["steps"],
+                "x_hex": hex(dp_b["x"]),
+                "y_hex": hex(dp_b["y"]),
+            },
+        }
+        _atomic_write_json(self.solution_path, sol_doc, mode=0o600)
+        self.solution_record = sol_doc
+        return sol
+
+    def _process_collision_pairs_background(
+        self, item: tuple[int, list[tuple[int, int]]], cancel_flag: ctypes.c_int
+    ) -> None:
+        """Resolve equivalence-class collision pairs completely OUTSIDE store/coordinator locks."""
+        batch_id, pairs = item
+        if not pairs or cancel_flag.value != 0:
+            return
+        with self._lock:
+            if self._closed or self._archive_fh is None:
+                return
+            fd = os.dup(self._archive_fh.fileno())
+            already_pruned = set(self._tombstoned_rids)
+
+        forged_found: list[int] = []
+        dups_found: list[int] = []
+        solved_tuple: tuple[int, int, dict, int, dict] | None = None
+        aborted = False
+        try:
+            # Build connected components BEFORE filtering already_pruned so a pruned
+            # star-anchor record never severs transitive closure between genuine records!
+            adj: dict[int, list[int]] = {}
+            for rid_a, rid_b in pairs:
+                if rid_a == rid_b:
+                    continue
+                adj.setdefault(rid_a, []).append(rid_b)
+                adj.setdefault(rid_b, []).append(rid_a)
+
+            visited: set[int] = set()
+            for root in sorted(adj):
+                if cancel_flag.value != 0:
+                    aborted = True
+                    break
+                if root in visited:
+                    continue
+                comp_raw: list[int] = []
+                stack = [root]
+                visited.add(root)
+                while stack:
+                    cur = stack.pop()
+                    comp_raw.append(cur)
+                    for nxt in adj.get(cur, ()):
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                comp = sorted(r for r in comp_raw if r not in already_pruned)
+                if len(comp) < 2:
+                    continue
+
+                by_x: dict[int, list[tuple[int, dict]]] = {}
+                for rid in comp:
+                    dp = self._read_dp_by_rec_id_pread(fd, rid)
+                    by_x.setdefault(dp["x"], []).append((rid, dp))
+
+                for x_recs in by_x.values():
+                    if cancel_flag.value != 0:
+                        aborted = True
+                        break
+                    if len(x_recs) < 2:
+                        continue
+                    unique_walks: list[tuple[int, dict]] = []
+                    seen_ts: set[tuple[int, int]] = set()
+                    for rid, dp in x_recs:
+                        ts = (dp["t"], dp["steps"])
+                        if ts in seen_ts:
+                            dups_found.append(rid)
+                        else:
+                            seen_ts.add(ts)
+                            unique_walks.append((rid, dp))
+
+                    if len(unique_walks) < 2:
+                        continue
+
+                    valid_replays: list[tuple[int, dict, int, int]] = []
+                    for rid, dp in unique_walks:
+                        if cancel_flag.value != 0:
+                            aborted = True
+                            break
+                        ov = self.start_overrides.get(dp["t"]) if self.start_overrides else None
+                        rc, rep = audit_or_replay_dp_walk(
+                            dp["t"],
+                            dp["steps"],
+                            self.table,
+                            self.w,
+                            q_point=self.q_point,
+                            tag=self.tag,
+                            start_override=ov,
+                            require_first_dp=False,
+                            cancel_flag=cancel_flag,
+                        )
+                        if rc == -2:
+                            aborted = True
+                            break
+                        if rc != 0 or rep is None or (rep[0], rep[1]) != (dp["x"], dp["y"]):
+                            forged_found.append(rid)
+                            continue
+                        valid_replays.append((rid, dp, rep[2], rep[3]))
+                    if aborted:
+                        break
+
+                    if solved_tuple is None and self.solution is None and len(valid_replays) >= 2:
+                        rid1, dp1, a1, b1 = valid_replays[0]
+                        for rid2, dp2, a2, b2 in valid_replays[1:]:
+                            db = (b2 - b1) % ECCP131_N
+                            if db == 0:
+                                continue
+                            cand_sol = ((a1 - a2) * pow(db, -1, ECCP131_N)) % ECCP131_N
+                            if ECCP131_CURVE.mul(cand_sol, ECCP131_P_POINT) == self.q_point:
+                                solved_tuple = (cand_sol, rid1, dp1, rid2, dp2)
+                                break
+                if aborted:
+                    break
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        with self._lock:
+            if self._closed:
+                return
+            if dups_found:
+                new_dups = self._append_tombstones_unlocked(dups_found)
+                self.duplicate_records_pruned += len(new_dups)
+            if forged_found:
+                new_forged = self._append_tombstones_unlocked(forged_found)
+                self.forged_records_pruned += len(new_forged)
+            else:
+                new_forged = []
+            if solved_tuple is not None and self.solution is None:
+                self._record_solution_unlocked(*solved_tuple)
+            if not aborted and cancel_flag.value == 0:
+                if self._pending_collision_batches.pop(batch_id, None) is not None:
+                    self._save_index_meta_unlocked()
+
+        if new_forged and self._on_forged_record is not None:
+            for bad_rid in new_forged:
+                try:
+                    self._on_forged_record(bad_rid)
+                except Exception:
+                    pass
+
+    def flush_collisions(self) -> int | None:
+        """Wait (without holding store locks) for all queued background collision replays."""
+        self._collision_q.join()
+        return self.solution
+
+    def mark_records_for_pruning(self, rec_ids) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            added = self._append_tombstones_unlocked(rec_ids)
+            self.forged_records_pruned += len(added)
+
+    def _filter_pruned_entries_c11_unlocked(
+        self, entries_arr, total_n: int, sorted_pref: int
+    ) -> tuple[int, int, list[int]]:
+        if not self._pruned_rids or total_n <= 0:
+            return total_n, sorted_pref, []
+        sorted_pruned = sorted(self._pruned_rids)
+        n_p = len(sorted_pruned)
+        pruned_c = (ctypes.c_uint64 * n_p)(*sorted_pruned)
+        out_kept = ctypes.c_size_t(0)
+        out_sp = ctypes.c_size_t(0)
+        out_rem = (ctypes.c_uint64 * n_p)()
+        removed = int(self.lib.eccp131_filter_pruned_entries(
+            entries_arr,
+            total_n,
+            sorted_pref,
+            pruned_c,
+            n_p,
+            ctypes.byref(out_kept),
+            ctypes.byref(out_sp),
+            out_rem,
+            n_p,
+        ))
+        if removed < 0:
+            raise RuntimeError("eccp131_filter_pruned_entries failed")
+        rem_list = [int(out_rem[i]) for i in range(min(removed, n_p))]
+        return int(out_kept.value), int(out_sp.value), rem_list
+
+    def _compact_pruned_from_all_shards_unlocked(self) -> bool:
+        if not self._pruned_rids:
+            return False
+        entry_sz = RADIX_ENTRY_STRUCT.size
+        any_changed = False
+        for s_id in range(RADIX_SHARDS):
+            total_n = self.shard_counts[s_id]
+            if total_n <= 0:
+                continue
+            s_path = self._shard_path(s_id)
+            raw = bytearray(total_n * entry_sz)
+            with open(s_path, "rb") as sfh:
+                got = _read_into_exact(sfh, raw)
+            if got != total_n * entry_sz:
+                raise RuntimeError(f"Shard {s_path} byte size mismatch ({got} != {total_n * entry_sz})")
+            entries_arr = (RadixEntry131 * total_n).from_buffer(raw)
+            sorted_pref = self.shard_sorted_prefixes[s_id]
+            kept, new_sorted_pref, _ = self._filter_pruned_entries_c11_unlocked(
+                entries_arr, total_n, sorted_pref
+            )
+            removed_cnt = total_n - kept
+            if removed_cnt > 0:
+                _atomic_write_bytes(s_path, memoryview(raw)[:kept * entry_sz], mode=0o600)
+                self.shard_counts[s_id] = kept
+                self.shard_sorted_prefixes[s_id] = new_sorted_pref
+                self._compacted_tombstones += removed_cnt
+                any_changed = True
+        self._pruned_rids.clear()
+        return any_changed
+
+    def _scan_shard_unlocked(self, shard_id: int) -> list[tuple[int, int]]:
+        total_n = self.shard_counts[shard_id]
+        sorted_pref = self.shard_sorted_prefixes[shard_id]
+        if total_n <= 1 or sorted_pref >= total_n:
+            self.shard_sorted_prefixes[shard_id] = total_n
+            return []
+
+        s_path = self._shard_path(shard_id)
+        entry_sz = RADIX_ENTRY_STRUCT.size
+        raw = bytearray(total_n * entry_sz)
+        with open(s_path, "rb") as sfh:
+            got = _read_into_exact(sfh, raw)
+        if got != total_n * entry_sz:
+            raise RuntimeError(
+                f"Shard {s_path} byte size mismatch ({got} != {total_n * entry_sz})"
+            )
+        entries_arr = (RadixEntry131 * total_n).from_buffer(raw)
+
+        # Strip already-tombstoned records in C11 O(n log m) BEFORE sort-and-scan so known-forged
+        # entries cannot act as star anchors or emit redundant replay pairs!
+        removed_rids: list[int] = []
+        removed_cnt = 0
+        if self._pruned_rids:
+            kept, new_sorted_pref, removed_rids = self._filter_pruned_entries_c11_unlocked(
+                entries_arr, total_n, sorted_pref
+            )
+            removed_cnt = total_n - kept
+            total_n = kept
+            sorted_pref = new_sorted_pref
+
+        if total_n <= 1 or sorted_pref >= total_n:
+            if removed_cnt > 0:
+                _atomic_write_bytes(s_path, memoryview(raw)[:total_n * entry_sz], mode=0o600)
+                self.shard_counts[shard_id] = total_n
+                self.shard_sorted_prefixes[shard_id] = total_n
+                self._compacted_tombstones += removed_cnt
+                self._pruned_rids.difference_update(removed_rids)
+            else:
+                self.shard_sorted_prefixes[shard_id] = total_n
+            return []
+
+        out_uniq = ctypes.c_size_t(0)
+        out_min_new = ctypes.c_uint64(0)
+        max_pairs = max(64, (total_n - sorted_pref) * 2)
+        pairs_arr = (CollisionPair131 * max_pairs)()
+
+        found = int(self.lib.eccp131_sort_and_scan_shard(
+            entries_arr,
+            total_n,
+            sorted_pref,
+            ctypes.byref(out_uniq),
+            ctypes.byref(out_min_new),
+            pairs_arr,
+            max_pairs,
+        ))
+        if found < 0:
+            raise RuntimeError(f"eccp131_sort_and_scan_shard failed on shard {shard_id}")
+        uniq_n = int(out_uniq.value)
+        if found > max_pairs:
+            # Overflow pass uses eccp131_rescan_sorted_shard with the EXACT min_new_rec_id from pass 1!
+            pairs_arr = (CollisionPair131 * found)()
+            found2 = int(self.lib.eccp131_rescan_sorted_shard(
+                entries_arr,
+                uniq_n,
+                out_min_new.value,
+                pairs_arr,
+                found,
+            ))
+            if found2 < 0 or found2 > found:
+                raise RuntimeError(f"eccp131_rescan_sorted_shard failed on shard {shard_id}")
+            found = found2
+
+        _atomic_write_bytes(s_path, memoryview(raw)[:uniq_n * entry_sz], mode=0o600)
+        dedup_dropped = total_n - uniq_n
+        self.shard_counts[shard_id] = uniq_n
+        self.shard_sorted_prefixes[shard_id] = uniq_n
+        self._compacted_tombstones += removed_cnt + dedup_dropped
+        if removed_rids:
+            self._pruned_rids.difference_update(removed_rids)
+
+        if found > 0:
+            return [(int(pairs_arr[i].rec_id_a), int(pairs_arr[i].rec_id_b)) for i in range(found)]
+        return []
+
+    def scan_dirty_shards(self, force: bool = True, wait_collisions: bool = True) -> int | None:
+        """Compact, deduplicate, and collision-scan dirty radix shards on disk."""
+        queued_pairs: list[tuple[int, int]] = []
+        reg_batch = None
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("RadixDpStore is closed")
+            any_scanned = False
+            for s_id in range(RADIX_SHARDS):
+                delta = self.shard_counts[s_id] - self.shard_sorted_prefixes[s_id]
+                if delta <= 0:
+                    continue
+                thresh = max(self.shard_scan_delta_threshold, self.shard_sorted_prefixes[s_id] // 8)
+                if force or delta >= thresh:
+                    queued_pairs.extend(self._scan_shard_unlocked(s_id))
+                    any_scanned = True
+            if self._pruned_rids:
+                if self._compact_pruned_from_all_shards_unlocked():
+                    any_scanned = True
+            if queued_pairs:
+                reg_batch = self._register_collision_batch_unlocked(queued_pairs)
+            if any_scanned or reg_batch is not None:
+                self._save_index_meta_unlocked()
+
+        if reg_batch is not None:
+            self._collision_q.put(reg_batch)
+        if wait_collisions:
+            self.flush_collisions()
+            with self._lock:
+                if not self._closed and self._pruned_rids:
+                    if self._compact_pruned_from_all_shards_unlocked():
+                        self._save_index_meta_unlocked()
+        return self.solution
+
+    def ingest_dpbin_batch(
+        self,
+        raw_bytes: bytes,
+        enforce_seed_range: bool = False,
+        seed_lo: int = 0,
+        seed_hi: int = 0,
+        reject_in_batch_duplicates: bool = True,
+        wait_collisions: bool = True,
+    ) -> dict:
+        """Validate, durably archive, index, and collision-check a batch of 52-byte `.dpbin` records."""
+        shards_c, klo_c, khi_c, t_c, steps_c = self.verify_dpbin_bytes(
+            raw_bytes,
+            enforce_seed_range=enforce_seed_range,
+            seed_lo=seed_lo,
+            seed_hi=seed_hi,
+        )
+        return self.ingest_preverified_batch(
+            raw_bytes,
+            shards_c,
+            klo_c,
+            khi_c,
+            t_c,
+            steps_c,
+            reject_in_batch_duplicates=reject_in_batch_duplicates,
+            wait_collisions=wait_collisions,
+        )
+
+    def ingest_preverified_batch(
+        self,
+        raw_bytes: bytes,
+        shards_c,
+        klo_c,
+        khi_c,
+        t_c,
+        steps_c,
+        reject_in_batch_duplicates: bool = True,
+        wait_collisions: bool = False,
+    ) -> dict:
+        count = len(raw_bytes) // _DPBIN_REC_STRUCT.size
+        if reject_in_batch_duplicates and count > 1:
+            seen_t: set[int] = set()
+            fp_counts: dict[tuple[int, int], int] = {}
+            for i in range(count):
+                ti = int(t_c[i])
+                if ti in seen_t:
+                    raise BatchValidationError(
+                        f"Duplicate walk seed t={ti} at index {i} within submitted batch",
+                        code=-8,
+                        bad_index=i,
+                        cheated=True,
+                    )
+                seen_t.add(ti)
+                fp = (int(klo_c[i]), int(khi_c[i]))
+                c_fp = fp_counts.get(fp, 0) + 1
+                if c_fp > 2:
+                    raise BatchValidationError(
+                        f"Excess identical 80-bit fingerprint records at index {i}",
+                        code=-8,
+                        bad_index=i,
+                        cheated=True,
+                    )
+                fp_counts[fp] = c_fp
+
+        queued_pairs: list[tuple[int, int]] = []
+        reg_batch = None
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("RadixDpStore is closed")
+            fh = self._archive_fh
+            base_rec_id = self.total_records
+            if count > 0 and (base_rec_id + count - 1) > MAX_REC_ID48:
+                raise OverflowError("Archive exceeded 48-bit record ID capacity")
+            fh.seek(0, os.SEEK_END)
+            start_pos = fh.tell()
+            exp_pos = _DPBIN_HDR_STRUCT.size + base_rec_id * _DPBIN_REC_STRUCT.size
+            if start_pos != exp_pos:
+                raise RuntimeError(f"Archive EOF offset mismatch ({start_pos} != {exp_pos})")
+            try:
+                _write_all_unbuffered(fh, raw_bytes)
+                fh.flush()
+                if self.fsync_archive:
+                    os.fsync(fh.fileno())
+                touched = self._append_shard_entries_unlocked(shards_c, klo_c, khi_c, base_rec_id, 0, count)
+            except BaseException:
+                try:
+                    fh.truncate(start_pos)
+                    fh.seek(start_pos)
+                except OSError:
+                    pass
+                raise
+
+            self.total_records += count
+            hot_pairs = self._probe_insert_hot_cache_unlocked(klo_c, khi_c, base_rec_id, count)
+            if hot_pairs:
+                queued_pairs.extend(hot_pairs)
+
+            for s_id in touched:
+                s_total = self.shard_counts[s_id]
+                s_sorted = self.shard_sorted_prefixes[s_id]
+                s_delta = s_total - s_sorted
+                # Geometric LSM compaction threshold bounds total campaign I/O to O(N log N)
+                compaction_thresh = max(self.shard_scan_delta_threshold, s_sorted // 8)
+                if s_delta >= compaction_thresh or (
+                    s_total <= self.immediate_small_shard_max_entries and s_delta > 0 and s_total > 1
+                ):
+                    queued_pairs.extend(self._scan_shard_unlocked(s_id))
+
+            if queued_pairs:
+                reg_batch = self._register_collision_batch_unlocked(queued_pairs)
+            self._save_index_meta_unlocked()
+            total_now = self.total_records
+
+        if reg_batch is not None:
+            self._collision_q.put(reg_batch)
+        if wait_collisions:
+            self.flush_collisions()
+
+        return {
+            "accepted": count,
+            "base_rec_id": base_rec_id,
+            "total_dps": total_now,
+            "solved": self.solution is not None,
+            "solution": self.solution,
+        }
+
+    def close(self) -> None:
+        self._cancel_flag.value = 1
+        thr = self._collision_thread
+        if thr is not None:
+            self._collision_q.put(None)
+            if threading.current_thread() is not thr:
+                thr.join(timeout=5.0)
+            self._collision_thread = None
+        fin = getattr(self, "_finalizer", None)
+        if fin is not None and fin.alive:
+            fin.detach()
+
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._tombstones_fh is not None:
+                try:
+                    self._tombstones_fh.flush()
+                    if self.fsync_archive:
+                        os.fsync(self._tombstones_fh.fileno())
+                except OSError:
+                    pass
+                try:
+                    self._tombstones_fh.close()
+                except OSError:
+                    pass
+                self._tombstones_fh = None
+            if self._archive_fh is not None:
+                try:
+                    self._archive_fh.flush()
+                    os.fsync(self._archive_fh.fileno())
+                except OSError:
+                    pass
+                try:
+                    self._archive_fh.close()
+                except OSError:
+                    pass
+                self._archive_fh = None
+            if self._registered_dir:
+                with self._ACTIVE_DIRS_LOCK:
+                    self._ACTIVE_DIRS.discard(self._res_dir)
+                self._registered_dir = False
+            if self._lock_fh is not None:
+                try:
+                    self._lock_fh.close()
+                except OSError:
+                    pass
+                self._lock_fh = None
+
+
+def _async_audit_worker(
+    coord_ref: weakref.ReferenceType,
+    audit_q: queue.Queue,
+    cancel_flag: ctypes.c_int,
+) -> None:
+    """Single-core bounded background walk-replay auditor for long w>=28 untrusted DPs."""
+    while True:
+        item = audit_q.get()
+        if item is None:
+            audit_q.task_done()
+            return
+        coord = coord_ref()
+        try:
+            if coord is not None and cancel_flag.value == 0:
+                coord._run_async_audit_item(item, cancel_flag)
+        except Exception:
+            pass
+        finally:
+            if coord is not None:
+                coord._on_async_audit_done()
+            audit_q.task_done()
+
+
+class _UntrustedLeaseSeedTracker:
+    """Bounded per-lease seen-seed set/bitmap preventing untrusted cross-batch duplicate
+    DP replays from inflating confirmed_cursor or bloating archive.dpbin."""
+
+    __slots__ = ("seed_lo", "span", "_sparse", "_bitmap")
+
+    def __init__(self, seed_lo: int, seed_hi: int):
+        self.seed_lo = seed_lo
+        self.span = max(1, seed_hi - seed_lo)
+        self._sparse: set[int] | None = set()
+        self._bitmap: bytearray | None = None
+
+    def is_seen(self, seed_t: int) -> bool:
+        off = seed_t - self.seed_lo
+        if off < 0 or off >= self.span:
+            return False
+        bm = self._bitmap
+        if bm is not None:
+            return bool(bm[off >> 3] & (1 << (off & 7)))
+        return off in self._sparse
+
+    def mark_seen(self, seed_t: int) -> None:
+        off = seed_t - self.seed_lo
+        if off < 0 or off >= self.span:
+            return
+        bm = self._bitmap
+        if bm is not None:
+            bm[off >> 3] |= 1 << (off & 7)
+            return
+        sp = self._sparse
+        sp.add(off)
+        bm_bytes = (self.span + 7) >> 3
+        if len(sp) * 48 > bm_bytes:
+            new_bm = bytearray(bm_bytes)
+            for prev_off in sp:
+                new_bm[prev_off >> 3] |= 1 << (prev_off & 7)
+            self._bitmap = new_bm
+            self._sparse = None
+
+
+class CoordinatorState:
+    """Thread-safe campaign lease coordinator, two-tier spot-audit verifier, and RadixDpStore owner."""
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        w: int = DEFAULT_DP_WIDTH,
+        q_point: tuple[int, int] = ECCP131_Q_POINT,
+        tag: bytes = b"eccp131-v1",
+        auth_token: str | None = None,
+        admin_token: str | None = None,
+        allow_public_workers: bool = False,
+        base_seed: int = 1,
+        default_lease_seeds: int = 1 << 22,
+        max_lease_seeds: int = 1 << 26,
+        max_untrusted_lease_seeds: int = 1 << 22,
+        lease_ttl_sec: float = 1800.0,
+        max_batch_dps: int = 4096,
+        max_active_leases_per_public_worker: int = 16,
+        max_active_leases_per_public_ip: int = 64,
+        max_public_active_leases: int = 5000,
+        max_total_active_leases: int = 20000,
+        audit_samples_untrusted: int = 2,
+        audit_rate_untrusted: float = 0.02,
+        audit_samples_trusted: int = 0,
+        sync_audit_max_steps: int = 500_000,
+        async_audit_queue_max: int = 256,
+        max_strikes: int = 1,
+        hot_cache_slots: int = 1 << 20,
+        fsync_archive: bool = True,
+        start_overrides: dict | None = None,
+    ):
+        if type(base_seed) is not int or not (1 <= base_seed < UINT64_MAX):
+            raise ValueError("base_seed must be an int in [1, UINT64_MAX - 1]")
+        if type(default_lease_seeds) is not int or default_lease_seeds < 1:
+            raise ValueError("default_lease_seeds must be an int >= 1")
+        if type(max_lease_seeds) is not int or max_lease_seeds < default_lease_seeds:
+            raise ValueError("max_lease_seeds must be an int >= default_lease_seeds")
+        if type(max_untrusted_lease_seeds) is not int or max_untrusted_lease_seeds < 1:
+            raise ValueError("max_untrusted_lease_seeds must be an int >= 1")
+        if isinstance(lease_ttl_sec, bool) or not isinstance(lease_ttl_sec, (int, float)) or not math.isfinite(lease_ttl_sec) or lease_ttl_sec <= 0:
+            raise ValueError("lease_ttl_sec must be finite and > 0")
+        if type(max_batch_dps) is not int or not (1 <= max_batch_dps <= 65536):
+            raise ValueError("max_batch_dps must be in [1, 65536]")
+        if type(max_active_leases_per_public_worker) is not int or max_active_leases_per_public_worker < 1:
+            raise ValueError("max_active_leases_per_public_worker must be an int >= 1")
+        if type(max_active_leases_per_public_ip) is not int or max_active_leases_per_public_ip < 1:
+            raise ValueError("max_active_leases_per_public_ip must be an int >= 1")
+        if type(max_public_active_leases) is not int or max_public_active_leases < 0:
+            raise ValueError("max_public_active_leases must be an int >= 0")
+        if type(max_total_active_leases) is not int or max_total_active_leases < 1:
+            raise ValueError("max_total_active_leases must be an int >= 1")
+        if type(audit_samples_untrusted) is not int or audit_samples_untrusted < 0:
+            raise ValueError("audit_samples_untrusted must be an int >= 0")
+        if isinstance(audit_rate_untrusted, bool) or not isinstance(audit_rate_untrusted, (int, float)) or not (0.0 <= audit_rate_untrusted <= 1.0):
+            raise ValueError("audit_rate_untrusted must be in [0.0, 1.0]")
+        if type(audit_samples_trusted) is not int or audit_samples_trusted < 0:
+            raise ValueError("audit_samples_trusted must be an int >= 0")
+        if type(sync_audit_max_steps) is not int or sync_audit_max_steps < 0:
+            raise ValueError("sync_audit_max_steps must be an int >= 0")
+        if type(async_audit_queue_max) is not int or async_audit_queue_max < 1:
+            raise ValueError("async_audit_queue_max must be an int >= 1")
+        if type(max_strikes) is not int or max_strikes < 1:
+            raise ValueError("max_strikes must be an int >= 1")
+        if auth_token is not None and (not isinstance(auth_token, str) or not auth_token.strip()):
+            raise ValueError("auth_token must be a non-empty string when set")
+        if admin_token is not None and (not isinstance(admin_token, str) or not admin_token.strip()):
+            raise ValueError("admin_token must be a non-empty string when set")
+        if (auth_token is not None and admin_token is not None and
+                hmac.compare_digest(auth_token.encode("utf-8"), admin_token.encode("utf-8"))):
+            raise ValueError("admin_token must differ from worker auth_token")
+        if auth_token is None and not allow_public_workers:
+            raise ValueError("Either auth_token must be set or allow_public_workers=True must be enabled")
+
+        self.data_dir = Path(data_dir)
+        self.state_path = self.data_dir / "coordinator_state.json"
+        self.auth_token = auth_token
+        # Strict admin separation: HTTP GET /api/v1/status never reveals solution_hex to worker auth_token
+        self.admin_token = admin_token
+        self.allow_public_workers = bool(allow_public_workers)
+        self.default_lease_seeds = default_lease_seeds
+        self.max_lease_seeds = max_lease_seeds
+        self.max_untrusted_lease_seeds = min(max_lease_seeds, max_untrusted_lease_seeds)
+        self.lease_ttl_sec = float(lease_ttl_sec)
+        self.max_batch_dps = max_batch_dps
+        self.max_active_leases_per_public_worker = max_active_leases_per_public_worker
+        self.max_active_leases_per_public_ip = max_active_leases_per_public_ip
+        self.max_public_active_leases = max_public_active_leases
+        self.max_total_active_leases = max_total_active_leases
+        self.audit_samples_untrusted = audit_samples_untrusted
+        self.audit_rate_untrusted = float(audit_rate_untrusted)
+        self.audit_samples_trusted = audit_samples_trusted
+        self.sync_audit_max_steps = sync_audit_max_steps
+        self.async_audit_queue_max = async_audit_queue_max
+        self.max_strikes = max_strikes
+        self._sysrand = secrets.SystemRandom()
+
+        self._lock = threading.Lock()
+        self._closed = False
+        self._state_loaded = False
+        self._cancel_flag = ctypes.c_int(0)
+        self._pending_async_audits = 0
+        self._async_audit_q: queue.Queue = queue.Queue()
+        self._untrusted_rec_spans: deque[tuple[int, int, str, str]] = deque(maxlen=65536)
+        self._untrusted_lease_seeds: dict[str, _UntrustedLeaseSeedTracker] = {}
+        self._audit_thread: threading.Thread | None = None
+
+        self.store = RadixDpStore(
+            data_dir=self.data_dir,
+            w=w,
+            q_point=q_point,
+            tag=tag,
+            hot_cache_slots=hot_cache_slots,
+            fsync_archive=fsync_archive,
+            start_overrides=start_overrides,
+            on_forged_record=self._handle_forged_record_from_store,
+        )
+        try:
+            self.next_seed = base_seed
+            self.reclaimed_ranges: list[list[int]] = []
+            self.leases: dict[str, dict] = {}
+            self.workers: dict[str, dict] = {}
+            self.total_steps_reported = 0
+            self.total_batches_accepted = 0
+            self.total_audits_passed = 0
+            self.total_audits_failed = 0
+            self._load_or_init_state()
+
+            cf = self._cancel_flag
+            aq = self._async_audit_q
+            thr = threading.Thread(
+                target=_async_audit_worker,
+                args=(weakref.ref(self), aq, cf),
+                name="Coordinator-AsyncAuditWorker",
+                daemon=True,
+            )
+            thr.start()
+            self._audit_thread = thr
+
+            def _cleanup_audit(q_obj: queue.Queue, c_flag: ctypes.c_int, t_obj: threading.Thread):
+                c_flag.value = 1
+                q_obj.put_nowait(None)
+                t_obj.join(timeout=2.0)
+
+            self._finalizer = weakref.finalize(self, _cleanup_audit, aq, cf, thr)
+        except BaseException:
+            self.close()
+            raise
+
+    def _on_async_audit_done(self) -> None:
+        with self._lock:
+            if self._pending_async_audits > 0:
+                self._pending_async_audits -= 1
+
+    def flush_background_tasks(self) -> None:
+        """Wait for all queued async walk audits and background collision replays to complete."""
+        self._async_audit_q.join()
+        self.store.flush_collisions()
+        self._async_audit_q.join()
+
+    def close(self) -> None:
+        self._cancel_flag.value = 1
+        thr = self._audit_thread
+        if thr is not None:
+            self._async_audit_q.put_nowait(None)
+            if threading.current_thread() is not thr:
+                thr.join(timeout=5.0)
+            self._audit_thread = None
+        fin = getattr(self, "_finalizer", None)
+        if fin is not None and fin.alive:
+            fin.detach()
+
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                if self._state_loaded:
+                    self._persist_state_unlocked()
+        self.store.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _check_open_unlocked(self) -> None:
+        if self._closed:
+            raise RuntimeError("CoordinatorState is closed")
+
+    def _load_or_init_state(self) -> None:
+        if not self.state_path.exists():
+            self._persist_state_unlocked()
+            self._state_loaded = True
+            return
+        doc = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if (doc.get("w") != self.store.w or
+                doc.get("walk_config_magic") != WALK_CONFIG_MAGIC or
+                doc.get("cfg_digest_hex") != self.store.cfg_digest.hex()):
+            raise ValueError(f"Coordinator state config mismatch in {self.state_path}")
+        self.next_seed = max(self.next_seed, int(doc["next_seed"]))
+        self.reclaimed_ranges = [[int(a), int(b)] for a, b in doc.get("reclaimed_ranges", []) if int(a) < int(b)]
+        self.leases = dict(doc.get("leases", {}))
+        self.workers = dict(doc.get("workers", {}))
+        self.total_steps_reported = int(doc.get("total_steps_reported", 0))
+        self.total_batches_accepted = int(doc.get("total_batches_accepted", 0))
+        self.total_audits_passed = int(doc.get("total_audits_passed", 0))
+        self.total_audits_failed = int(doc.get("total_audits_failed", 0))
+        raw_spans = doc.get("untrusted_rec_spans", [])
+        if isinstance(raw_spans, list):
+            for sp in raw_spans[-65536:]:
+                if isinstance(sp, list) and len(sp) == 4:
+                    self._untrusted_rec_spans.append((int(sp[0]), int(sp[1]), str(sp[2]), str(sp[3])))
+        # Rebuild seen-seed trackers for active untrusted leases from persisted archive spans
+        active_untrusted = {
+            lid: _UntrustedLeaseSeedTracker(int(l_doc["seed_lo"]), int(l_doc["seed_hi"]))
+            for lid, l_doc in self.leases.items()
+            if l_doc.get("status") == "active" and not l_doc.get("trusted", False)
+        }
+        if active_untrusted and self.store._archive_fh is not None:
+            afd = self.store._archive_fh.fileno()
+            hdr_sz = _DPBIN_HDR_STRUCT.size
+            rec_sz = _DPBIN_REC_STRUCT.size
+            max_rid = self.store.total_records
+            for r_lo, r_hi, _span_wk, span_lid in self._untrusted_rec_spans:
+                tr = active_untrusted.get(span_lid)
+                if tr is None:
+                    continue
+                for rid in range(max(0, r_lo), min(r_hi, max_rid)):
+                    raw_t = _pread_exact(afd, 8, hdr_sz + rid * rec_sz)
+                    if len(raw_t) == 8:
+                        tr.mark_seen(struct.unpack("<Q", raw_t)[0])
+        self._untrusted_lease_seeds = active_untrusted
+        self._state_loaded = True
+
+    def _prune_tables_unlocked(self) -> None:
+        inactive_ids = [
+            (lid, info.get("updated_at", 0.0))
+            for lid, info in self.leases.items()
+            if info.get("status") != "active"
+        ]
+        for lid, _ in inactive_ids:
+            self._untrusted_lease_seeds.pop(lid, None)
+        if len(inactive_ids) > 1000:
+            inactive_ids.sort(key=lambda pair: pair[1])
+            for lid, _ in inactive_ids[:-1000]:
+                self.leases.pop(lid, None)
+
+        # Bound self.workers against public Sybil bloat (never evict trusted:* workers!)
+        if len(self.workers) > 4096:
+            active_wkeys = {
+                v.get("worker_key")
+                for v in self.leases.values()
+                if v.get("status") == "active"
+            }
+            ephemeral_pub = [
+                (wk, wv.get("last_seen", 0.0))
+                for wk, wv in self.workers.items()
+                if wk.startswith("public:")
+                and wk not in active_wkeys
+                and not wv.get("banned", False)
+                and int(wv.get("strikes", 0)) == 0
+                and int(wv.get("dps_accepted", 0)) == 0
+            ]
+            if len(ephemeral_pub) > 1024:
+                ephemeral_pub.sort(key=lambda pair: pair[1])
+                for wk, _ in ephemeral_pub[:-1024]:
+                    self.workers.pop(wk, None)
+            if len(self.workers) > 16384:
+                banned_pub = [
+                    (wk, wv.get("last_seen", 0.0))
+                    for wk, wv in self.workers.items()
+                    if wk.startswith("public:") and wk not in active_wkeys
+                ]
+                banned_pub.sort(key=lambda pair: pair[1])
+                excess = len(self.workers) - 16384
+                for wk, _ in banned_pub[:excess]:
+                    self.workers.pop(wk, None)
+
+    def _persist_state_unlocked(self) -> None:
+        self._prune_tables_unlocked()
+        persisted_spans = [list(x) for x in list(self._untrusted_rec_spans)[-4096:]]
+        _atomic_write_json(
+            self.state_path,
+            {
+                "version": 3,
+                "w": self.store.w,
+                "walk_config_magic": WALK_CONFIG_MAGIC,
+                "cfg_digest_hex": self.store.cfg_digest.hex(),
+                "next_seed": self.next_seed,
+                "reclaimed_ranges": self.reclaimed_ranges,
+                "leases": self.leases,
+                "workers": self.workers,
+                "untrusted_rec_spans": persisted_spans,
+                "total_steps_reported": self.total_steps_reported,
+                "total_batches_accepted": self.total_batches_accepted,
+                "total_audits_passed": self.total_audits_passed,
+                "total_audits_failed": self.total_audits_failed,
+            },
+            mode=0o600,
+            compact=True,
+        )
+
+    def check_bearer_auth(self, bearer_token: str | None) -> tuple[bool, bool]:
+        """Return ``(is_trusted_worker, is_admin)`` using constant-time digest comparison."""
+        if not bearer_token:
+            return False, False
+        tok_b = bearer_token.encode("utf-8")
+        is_worker = (
+            self.auth_token is not None
+            and hmac.compare_digest(tok_b, self.auth_token.encode("utf-8"))
+        )
+        is_admin = (
+            self.admin_token is not None
+            and hmac.compare_digest(tok_b, self.admin_token.encode("utf-8"))
+        )
+        return is_worker or is_admin, is_admin
+
+    def _add_reclaimed_range_unlocked(self, lo: int, hi: int) -> None:
+        if lo >= hi:
+            return
+        self.reclaimed_ranges.append([lo, hi])
+        if len(self.reclaimed_ranges) > 1:
+            self.reclaimed_ranges.sort(key=lambda r: (r[0], r[1]))
+            merged: list[list[int]] = []
+            for r_lo, r_hi in self.reclaimed_ranges:
+                if merged and r_lo <= merged[-1][1]:
+                    if r_hi > merged[-1][1]:
+                        merged[-1][1] = r_hi
+                else:
+                    merged.append([r_lo, r_hi])
+            self.reclaimed_ranges = merged
+
+    def _reap_expired_leases_unlocked(self, now: float) -> int:
+        reaped = 0
+        for lid, info in self.leases.items():
+            if info.get("status") == "active" and now > float(info["expires_at"]):
+                info["status"] = "expired"
+                info["updated_at"] = now
+                self._untrusted_lease_seeds.pop(lid, None)
+                cur = int(info["confirmed_cursor"])
+                hi = int(info["seed_hi"])
+                if cur < hi:
+                    self._add_reclaimed_range_unlocked(cur, hi)
+                reaped += 1
+        return reaped
+
+    def _allocate_seed_range_unlocked(self, count: int) -> tuple[int, int]:
+        while self.reclaimed_ranges:
+            lo, hi = self.reclaimed_ranges[0]
+            span = hi - lo
+            if span <= 0:
+                self.reclaimed_ranges.pop(0)
+                continue
+            if span <= count:
+                self.reclaimed_ranges.pop(0)
+                return lo, hi
+            self.reclaimed_ranges[0][0] = lo + count
+            return lo, lo + count
+
+        if self.next_seed >= UINT64_MAX:
+            raise OverflowError("64-bit campaign seed space exhausted")
+        lo = self.next_seed
+        hi = min(UINT64_MAX, lo + count)
+        self.next_seed = hi
+        return lo, hi
+
+    @staticmethod
+    def _validate_worker_id(worker_id: object) -> str:
+        if not isinstance(worker_id, str):
+            raise ValueError("worker_id must be a string")
+        wid = worker_id.strip()
+        if not (1 <= len(wid) <= 128) or not all(0x21 <= ord(c) <= 0x7E for c in wid):
+            raise ValueError("worker_id must be 1..128 printable non-space ASCII characters")
+        return wid
+
+    @staticmethod
+    def _worker_principal_key(wid: str, trusted: bool) -> str:
+        return f"trusted:{wid}" if trusted else f"public:{wid}"
+
+    @staticmethod
+    def _validate_steps_delta(steps_delta: object) -> int:
+        if type(steps_delta) is not int or not (0 <= steps_delta <= MAX_STEPS_DELTA):
+            raise ValueError(f"steps_delta must be an int in [0, {MAX_STEPS_DELTA}]")
+        return steps_delta
+
+    def _verify_lease_capability_unlocked(self, lease_id: str, lease_token: str) -> dict:
+        if not isinstance(lease_id, str) or not isinstance(lease_token, str) or not lease_token:
+            raise PermissionError("Missing lease_id or lease_token")
+        try:
+            lid = validate_lease_id(lease_id)
+        except ValueError as exc:
+            raise KeyError("Invalid lease_id format") from exc
+        info = self.leases.get(lid)
+        if info is None:
+            raise KeyError(f"Unknown lease_id {lid}")
+        got_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(got_hash, info["lease_token_sha256"]):
+            raise PermissionError("Invalid lease capability token")
+        return info
+
+    def _penalize_untrusted_cheater_unlocked(
+        self, wkey: str, lease_id: str | None, prune_rec_ids: list[int] | None = None
+    ) -> None:
+        if not wkey.startswith("public:"):
+            return
+        now = time.time()
+        self.total_audits_failed += 1
+        # Revoke ALL untrusted leases belonging to wkey (or lease_id) and reclaim their
+        # full [seed_lo, seed_hi) ranges (since all DPs from wkey are tombstoned below).
+        for lid_k, l_cur in self.leases.items():
+            if l_cur.get("trusted", False):
+                continue
+            if l_cur.get("worker_key") != wkey and (lease_id is None or lid_k != lease_id):
+                continue
+            s_lo = int(l_cur["seed_lo"])
+            s_hi = int(l_cur["seed_hi"])
+            prev_c = int(l_cur["confirmed_cursor"])
+            st_prev = l_cur.get("status")
+            if st_prev == "active":
+                if s_lo < s_hi:
+                    self._add_reclaimed_range_unlocked(s_lo, s_hi)
+            elif prev_c > s_lo:
+                self._add_reclaimed_range_unlocked(s_lo, prev_c)
+            l_cur["status"] = "revoked"
+            l_cur["confirmed_cursor"] = s_lo
+            l_cur["updated_at"] = now
+            self._untrusted_lease_seeds.pop(lid_k, None)
+
+        w_cur = self.workers.get(wkey)
+        if w_cur is not None:
+            w_cur["strikes"] = int(w_cur.get("strikes", 0)) + 1
+            if w_cur["strikes"] >= self.max_strikes:
+                w_cur["banned"] = True
+        # Also mark all records previously submitted under this untrusted principal for pruning
+        bad_rids: list[int] = list(prune_rec_ids or ())
+        for r_lo, r_hi, span_wk, span_lid in self._untrusted_rec_spans:
+            if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
+                bad_rids.extend(range(r_lo, r_hi))
+        self._persist_state_unlocked()
+        if bad_rids:
+            self.store.mark_records_for_pruning(bad_rids)
+
+    def _handle_forged_record_from_store(self, rec_id: int) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            for r_lo, r_hi, span_wk, span_lid in self._untrusted_rec_spans:
+                if r_lo <= rec_id < r_hi:
+                    self._penalize_untrusted_cheater_unlocked(span_wk, span_lid, [rec_id])
+                    return
+
+    def _run_async_audit_item(self, item: tuple, cancel_flag: ctypes.c_int) -> None:
+        wkey, lease_id, rec_id, dp_u = item
+        ov = self.store.start_overrides.get(dp_u["t"]) if self.store.start_overrides else None
+        rc, rep = audit_or_replay_dp_walk(
+            dp_u["t"],
+            dp_u["steps"],
+            self.store.table,
+            self.store.w,
+            q_point=self.store.q_point,
+            tag=self.store.tag,
+            start_override=ov,
+            require_first_dp=(ov is None and self.store.start_overrides is None),
+            cancel_flag=cancel_flag,
+        )
+        if rc == -2:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if rc != 0 or rep is None or (rep[0], rep[1]) != (dp_u["x"], dp_u["y"]):
+                self._penalize_untrusted_cheater_unlocked(wkey, lease_id, [rec_id])
+            else:
+                self.total_audits_passed += 1
+
+    def acquire_lease(
+        self,
+        worker_id: str,
+        requested_seeds: int | None = None,
+        bearer_token: str | None = None,
+        gpu_info: dict | None = None,
+        client_ip: str = "127.0.0.1",
+    ) -> dict:
+        wid = self._validate_worker_id(worker_id)
+        trusted, _ = self.check_bearer_auth(bearer_token)
+        if not trusted and not self.allow_public_workers:
+            raise PermissionError("Valid Authorization Bearer token required")
+
+        eff_max = self.max_lease_seeds if trusted else self.max_untrusted_lease_seeds
+        req_n = min(self.default_lease_seeds, eff_max) if requested_seeds is None else requested_seeds
+        if type(req_n) is not int or not (1 <= req_n <= eff_max):
+            raise ValueError(f"requested_seeds must be an int in [1, {eff_max}]")
+
+        wkey = self._worker_principal_key(wid, trusted)
+        now = time.time()
+        with self._lock:
+            self._check_open_unlocked()
+            self._reap_expired_leases_unlocked(now)
+            wrec = self.workers.get(wkey)
+            if not trusted and wrec is not None and wrec.get("banned", False):
+                raise PermissionError(f"Public worker {wid} is banned due to failed walk audit")
+            if self.store.solution is not None:
+                return {
+                    "solved": True,
+                    "lease": None,
+                    "campaign": self._campaign_descriptor(),
+                }
+
+            active_total = 0
+            active_public = 0
+            worker_active = 0
+            ip_active = 0
+            for v in self.leases.values():
+                if v.get("status") != "active":
+                    continue
+                active_total += 1
+                if not v.get("trusted", False):
+                    active_public += 1
+                    if v.get("worker_key") == wkey:
+                        worker_active += 1
+                    if v.get("client_ip") == client_ip:
+                        ip_active += 1
+
+            if active_total >= self.max_total_active_leases:
+                raise ServerBusyError("Coordinator active lease table is full; retry later")
+            if not trusted:
+                if active_public >= self.max_public_active_leases:
+                    raise ServerBusyError("Public contributor lease pool is at capacity; retry later")
+                if worker_active >= self.max_active_leases_per_public_worker:
+                    raise PermissionError(
+                        f"Public worker {wid} reached max active leases ({self.max_active_leases_per_public_worker})"
+                    )
+                if ip_active >= self.max_active_leases_per_public_ip:
+                    raise PermissionError(
+                        f"Client IP reached max active public leases ({self.max_active_leases_per_public_ip})"
+                    )
+
+            seed_lo, seed_hi = self._allocate_seed_range_unlocked(req_n)
+            lease_id = secrets.token_hex(16)
+            lease_token = secrets.token_hex(32)
+            token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
+            expires_at = now + self.lease_ttl_sec
+
+            if wrec is None:
+                wrec = {
+                    "worker_key": wkey,
+                    "worker_id": wid,
+                    "trusted": trusted,
+                    "strikes": 0,
+                    "banned": False,
+                    "dps_accepted": 0,
+                    "steps_reported": 0,
+                    "batches_accepted": 0,
+                    "last_seen": now,
+                }
+                self.workers[wkey] = wrec
+            else:
+                wrec["last_seen"] = now
+
+            safe_gpu = {}
+            if isinstance(gpu_info, dict):
+                for k in ("device_name", "device_id", "total_walks", "is_warpspec"):
+                    if k in gpu_info and isinstance(gpu_info[k], (str, int, bool)):
+                        safe_gpu[k] = str(gpu_info[k])[:128] if isinstance(gpu_info[k], str) else gpu_info[k]
+
+            lease_doc = {
+                "lease_id": lease_id,
+                "worker_key": wkey,
+                "worker_id": wid,
+                "client_ip": client_ip,
+                "trusted": trusted,
+                "status": "active",
+                "seed_lo": seed_lo,
+                "seed_hi": seed_hi,
+                "confirmed_cursor": seed_lo,
+                "created_at": now,
+                "updated_at": now,
+                "expires_at": expires_at,
+                "last_batch_seq": 0,
+                "last_batch_sha256": "",
+                "last_batch_accepted": 0,
+                "dps_accepted": 0,
+                "dps_submitted_raw": 0,
+                "steps_reported": 0,
+                "lease_token_sha256": token_hash,
+                "gpu_info": safe_gpu,
+            }
+            self.leases[lease_id] = lease_doc
+            if not trusted:
+                self._untrusted_lease_seeds[lease_id] = _UntrustedLeaseSeedTracker(seed_lo, seed_hi)
+            self._persist_state_unlocked()
+
+        return {
+            "solved": False,
+            "campaign": self._campaign_descriptor(),
+            "lease": {
+                "lease_id": lease_id,
+                "lease_token": lease_token,
+                "worker_id": wid,
+                "trusted": trusted,
+                "seed_lo": seed_lo,
+                "seed_hi": seed_hi,
+                "confirmed_cursor": seed_lo,
+                "expires_at": expires_at,
+                "lease_ttl_sec": self.lease_ttl_sec,
+                "max_batch_dps": self.max_batch_dps,
+            },
+        }
+
+    def _campaign_descriptor(self) -> dict:
+        return {
+            "w": self.store.w,
+            "max_steps": self.store.max_steps,
+            "default_lease_seeds": self.default_lease_seeds,
+            "max_lease_seeds": self.max_lease_seeds,
+            "max_untrusted_lease_seeds": self.max_untrusted_lease_seeds,
+            "walk_config_magic": WALK_CONFIG_MAGIC,
+            "cfg_digest_hex": self.store.cfg_digest.hex(),
+            "q_point_x_hex": hex(self.store.q_point[0]),
+            "q_point_y_hex": hex(self.store.q_point[1]),
+            "tag_hex": self.store.tag.hex(),
+        }
+
+    def heartbeat_lease(
+        self,
+        lease_id: str,
+        lease_token: str,
+        seed_cursor: int | None = None,
+        steps_delta: int = 0,
+    ) -> dict:
+        self._validate_steps_delta(steps_delta)
+        now = time.time()
+        with self._lock:
+            self._check_open_unlocked()
+            self._reap_expired_leases_unlocked(now)
+            info = self._verify_lease_capability_unlocked(lease_id, lease_token)
+            trusted = bool(info.get("trusted", False))
+            wkey = info.get("worker_key", self._worker_principal_key(info["worker_id"], trusted))
+            wrec = self.workers.get(wkey)
+            if not trusted and wrec is not None and wrec.get("banned", False):
+                raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            if info["status"] != "active":
+                raise ValueError(f"Lease {lease_id} is no longer active (status={info['status']})")
+            lo = int(info["seed_lo"])
+            hi = int(info["seed_hi"])
+            prev_cur = int(info["confirmed_cursor"])
+            if seed_cursor is not None:
+                if type(seed_cursor) is not int or not (lo <= seed_cursor <= hi):
+                    raise ValueError(f"seed_cursor must be an int in [{lo}, {hi}]")
+                # Untrusted public workers cannot inflate confirmed_cursor without verified DP work
+                if trusted:
+                    info["confirmed_cursor"] = max(prev_cur, seed_cursor)
+            if steps_delta > 0:
+                info["steps_reported"] = int(info["steps_reported"]) + steps_delta
+                self.total_steps_reported += steps_delta
+                if wrec is not None:
+                    wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
+                    wrec["last_seen"] = now
+            info["expires_at"] = now + self.lease_ttl_sec
+            info["updated_at"] = now
+            self._persist_state_unlocked()
+            return {
+                "ok": True,
+                "solved": self.store.solution is not None,
+                "lease_id": lease_id,
+                "confirmed_cursor": int(info["confirmed_cursor"]),
+                "last_batch_seq": int(info["last_batch_seq"]),
+                "seed_lo": lo,
+                "seed_hi": hi,
+                "expires_at": float(info["expires_at"]),
+            }
+
+    def release_lease(
+        self,
+        lease_id: str,
+        lease_token: str,
+        seed_cursor: int | None = None,
+    ) -> dict:
+        now = time.time()
+        with self._lock:
+            self._check_open_unlocked()
+            self._reap_expired_leases_unlocked(now)
+            info = self._verify_lease_capability_unlocked(lease_id, lease_token)
+            if info["status"] != "active":
+                return {"ok": True, "status": info["status"], "reclaimed_seeds": 0}
+            lo = int(info["seed_lo"])
+            prev_cur = int(info["confirmed_cursor"])
+            hi = int(info["seed_hi"])
+            trusted = bool(info.get("trusted", False))
+            if seed_cursor is not None:
+                if type(seed_cursor) is not int or not (lo <= seed_cursor <= hi):
+                    raise ValueError(f"seed_cursor must be an int in [{lo}, {hi}]")
+                cur = max(prev_cur, seed_cursor) if trusted else prev_cur
+            else:
+                cur = prev_cur
+            info["confirmed_cursor"] = cur
+            info["status"] = "released"
+            info["updated_at"] = now
+            self._untrusted_lease_seeds.pop(info["lease_id"], None)
+            reclaimed = hi - cur
+            if reclaimed > 0:
+                self._add_reclaimed_range_unlocked(cur, hi)
+            self._persist_state_unlocked()
+            return {"ok": True, "status": "released", "reclaimed_seeds": reclaimed}
+
+    def precheck_submit_headers(self, lease_id: str, lease_token: str, batch_seq: int) -> None:
+        """Fast pre-body authentication check so unauthenticated Slowloris uploads are
+        rejected immediately before reading 213 KB `.dpbin` bodies."""
+        if type(batch_seq) is not int or batch_seq < 1:
+            raise ValueError("batch_seq must be an int >= 1")
+        now = time.time()
+        with self._lock:
+            self._check_open_unlocked()
+            self._reap_expired_leases_unlocked(now)
+            info = self._verify_lease_capability_unlocked(lease_id, lease_token)
+            trusted = bool(info.get("trusted", False))
+            wkey = info.get("worker_key", self._worker_principal_key(info["worker_id"], trusted))
+            wrec = self.workers.get(wkey)
+            if not trusted and wrec is not None and wrec.get("banned", False):
+                raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            if info["status"] != "active":
+                raise ValueError(f"Lease {lease_id} is not active (status={info['status']})")
+            last_seq = int(info["last_batch_seq"])
+            if batch_seq not in (last_seq, last_seq + 1):
+                raise ValueError(f"Out-of-order batch_seq={batch_seq} (expected {last_seq + 1})")
+
+    def submit_dpbin(
+        self,
+        lease_id: str,
+        lease_token: str,
+        batch_seq: int,
+        raw_dpbin: bytes,
+        seed_cursor: int | None = None,
+        steps_delta: int = 0,
+    ) -> dict:
+        if type(batch_seq) is not int or batch_seq < 1:
+            raise ValueError("batch_seq must be an int >= 1")
+        self._validate_steps_delta(steps_delta)
+        rec_sz = _DPBIN_REC_STRUCT.size
+        if not isinstance(raw_dpbin, (bytes, bytearray)) or len(raw_dpbin) == 0 or (len(raw_dpbin) % rec_sz) != 0:
+            raise BatchValidationError(f"Payload length must be a positive multiple of {rec_sz} bytes")
+        raw_b = bytes(raw_dpbin)
+        count = len(raw_b) // rec_sz
+        if count > self.max_batch_dps:
+            raise BatchValidationError(f"Batch count {count} exceeds max_batch_dps={self.max_batch_dps}")
+
+        payload_sha = hashlib.sha256(raw_b).hexdigest()
+        now = time.time()
+
+        # Phase 1: verify lease capability, trust domain, expiry, & idempotent retry state
+        with self._lock:
+            self._check_open_unlocked()
+            self._reap_expired_leases_unlocked(now)
+            info = self._verify_lease_capability_unlocked(lease_id, lease_token)
+            trusted = bool(info.get("trusted", False))
+            wkey = info.get("worker_key", self._worker_principal_key(info["worker_id"], trusted))
+            wrec = self.workers.get(wkey)
+            if not trusted and wrec is not None and wrec.get("banned", False):
+                raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            if info["status"] != "active":
+                raise ValueError(f"Lease {lease_id} is not active (status={info['status']})")
+
+            last_seq = int(info["last_batch_seq"])
+            if batch_seq == last_seq and hmac.compare_digest(payload_sha, info["last_batch_sha256"]):
+                return {
+                    "ok": True,
+                    "duplicate_retry": True,
+                    "accepted": int(info["last_batch_accepted"]),
+                    "total_dps": self.store.total_records,
+                    "solved": self.store.solution is not None,
+                    "expires_at": float(info["expires_at"]),
+                }
+            if batch_seq != last_seq + 1:
+                raise ValueError(f"Out-of-order batch_seq={batch_seq} (expected {last_seq + 1})")
+
+            seed_lo = int(info["seed_lo"])
+            seed_hi = int(info["seed_hi"])
+            max_lease_dps = 2 * (seed_hi - seed_lo)
+            prev_raw = int(info.get("dps_submitted_raw", info["dps_accepted"]))
+            if prev_raw + count > max_lease_dps:
+                if not trusted:
+                    self._penalize_untrusted_cheater_unlocked(wkey, lease_id)
+                raise BatchValidationError(
+                    f"Lease {lease_id} exceeded maximum DP submission quota ({max_lease_dps})",
+                    code=-10,
+                    bad_index=0,
+                    cheated=True,
+                )
+            if seed_cursor is not None:
+                if type(seed_cursor) is not int or not (seed_lo <= seed_cursor <= seed_hi):
+                    raise ValueError(f"seed_cursor must be an int in [{seed_lo}, {seed_hi}]")
+
+        # Phase 2: C11 cryptographic batch verification + Two-Tier (Sync Fast + Bounded Async) Spot-Audit
+        deferred_async_samples: list[tuple[int, dict]] = []
+        sync_audits_done = 0
+        try:
+            shards_c, klo_c, khi_c, t_c, steps_c = self.store.verify_dpbin_bytes(
+                raw_b,
+                enforce_seed_range=True,
+                seed_lo=seed_lo,
+                seed_hi=seed_hi,
+            )
+            seen_t: set[int] = set()
+            fp_counts: dict[tuple[int, int], int] = {}
+            for i in range(count):
+                ti = int(t_c[i])
+                if ti in seen_t:
+                    raise BatchValidationError(
+                        f"Duplicate walk seed t={ti} at index {i} within submitted batch",
+                        code=-8,
+                        bad_index=i,
+                        cheated=True,
+                    )
+                seen_t.add(ti)
+                fp = (int(klo_c[i]), int(khi_c[i]))
+                c_fp = fp_counts.get(fp, 0) + 1
+                if c_fp > 2:
+                    raise BatchValidationError(
+                        f"Excess identical 80-bit fingerprint records at index {i}",
+                        code=-8,
+                        bad_index=i,
+                        cheated=True,
+                    )
+                fp_counts[fp] = c_fp
+
+            if trusted:
+                audit_candidates = list(range(count))
+                n_audit = min(len(audit_candidates), self.audit_samples_trusted)
+            else:
+                # Filter out already-seen seeds on this untrusted lease BEFORE sampling so
+                # replaying valid decoy DPs across batches cannot dilute spot-audit probability!
+                with self._lock:
+                    tracker_p2 = self._untrusted_lease_seeds.get(lease_id)
+                    if tracker_p2 is None:
+                        audit_candidates = list(range(count))
+                    else:
+                        audit_candidates = [
+                            i for i in range(count) if not tracker_p2.is_seen(int(t_c[i]))
+                        ]
+                n_cand = len(audit_candidates)
+                n_audit = min(
+                    n_cand,
+                    max(self.audit_samples_untrusted, int(math.ceil(n_cand * self.audit_rate_untrusted))),
+                )
+            if n_audit > 0:
+                sample_indices = self._sysrand.sample(audit_candidates, n_audit)
+                overrides = self.store.start_overrides
+                for s_idx in sample_indices:
+                    ok_u, dp_u = unpack_dpbin_record(raw_b[s_idx * rec_sz:(s_idx + 1) * rec_sz])
+                    if not ok_u or dp_u is None:
+                        raise BatchValidationError(f"Record {s_idx} failed unpack during audit", code=-2, bad_index=s_idx)
+                    if not trusted and dp_u["steps"] > self.sync_audit_max_steps:
+                        # Defer long w>=28 walk replay to bounded background auditor so honest
+                        # public batches return in <10 ms while still auditing uniformly!
+                        if self._pending_async_audits + len(deferred_async_samples) >= self.async_audit_queue_max:
+                            raise ServerBusyError("Untrusted background walk-audit queue is full; retry later")
+                        deferred_async_samples.append((s_idx, dp_u))
+                        continue
+                    ov = overrides.get(dp_u["t"]) if overrides is not None else None
+                    rc_a, rep = audit_or_replay_dp_walk(
+                        dp_u["t"],
+                        dp_u["steps"],
+                        self.store.table,
+                        self.store.w,
+                        q_point=self.store.q_point,
+                        tag=self.store.tag,
+                        start_override=ov,
+                        require_first_dp=(ov is None and overrides is None),
+                        cancel_flag=self._cancel_flag,
+                    )
+                    if rc_a == -2:
+                        raise ServerBusyError("Coordinator shutting down")
+                    if rc_a != 0 or rep is None or (rep[0], rep[1]) != (dp_u["x"], dp_u["y"]):
+                        raise BatchValidationError(
+                            f"Spot-audit walk replay mismatch at record {s_idx} (t={dp_u['t']}, steps={dp_u['steps']})",
+                            code=-9,
+                            bad_index=s_idx,
+                            cheated=True,
+                        )
+                    sync_audits_done += 1
+        except BatchValidationError as exc:
+            if exc.cheated and not trusted:
+                with self._lock:
+                    if not self._closed:
+                        self._penalize_untrusted_cheater_unlocked(wkey, lease_id)
+            raise
+
+        # Phase 3: Re-check lease state, reserve exact async audit permits BEFORE ingesting
+        # into RadixDpStore (preventing post-ingest 503 double-ingest), and commit!
+        with self._lock:
+            self._check_open_unlocked()
+            now2 = time.time()
+            self._reap_expired_leases_unlocked(now2)
+            info = self._verify_lease_capability_unlocked(lease_id, lease_token)
+            wrec = self.workers.get(wkey)
+            if not trusted and wrec is not None and wrec.get("banned", False):
+                raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            if info["status"] != "active":
+                raise ValueError(f"Lease {lease_id} expired or closed during batch verification")
+            last_seq = int(info["last_batch_seq"])
+            if batch_seq == last_seq and hmac.compare_digest(payload_sha, info["last_batch_sha256"]):
+                return {
+                    "ok": True,
+                    "duplicate_retry": True,
+                    "accepted": int(info["last_batch_accepted"]),
+                    "total_dps": self.store.total_records,
+                    "solved": self.store.solution is not None,
+                    "expires_at": float(info["expires_at"]),
+                }
+            if batch_seq != last_seq + 1:
+                raise ValueError(f"Concurrent out-of-order batch_seq={batch_seq} (expected {last_seq + 1})")
+            s_lo_p3 = int(info["seed_lo"])
+            s_hi_p3 = int(info["seed_hi"])
+            max_lease_dps = 2 * (s_hi_p3 - s_lo_p3)
+            new_raw_submitted = int(info.get("dps_submitted_raw", info["dps_accepted"])) + count
+            if new_raw_submitted > max_lease_dps:
+                if not trusted:
+                    self._penalize_untrusted_cheater_unlocked(wkey, lease_id)
+                raise BatchValidationError(
+                    f"Lease {lease_id} exceeded maximum DP submission quota ({max_lease_dps})",
+                    code=-10,
+                    bad_index=0,
+                    cheated=True,
+                )
+
+            # Filter cross-batch duplicate seeds t on untrusted leases so replaying valid DPs
+            # across batch_seq=1,2,3... cannot inflate confirmed_cursor or bloat archive.dpbin!
+            raw_to_ingest = raw_b
+            shards_ing, klo_ing, khi_ing, t_ing, steps_ing = shards_c, klo_c, khi_c, t_c, steps_c
+            eff_deferred = deferred_async_samples
+            accepted_n = count
+            tracker = None
+            if not trusted:
+                tracker = self._untrusted_lease_seeds.get(info["lease_id"])
+                if tracker is None:
+                    tracker = _UntrustedLeaseSeedTracker(s_lo_p3, s_hi_p3)
+                    self._untrusted_lease_seeds[info["lease_id"]] = tracker
+                novel_indices = [i for i in range(count) if not tracker.is_seen(int(t_c[i]))]
+                accepted_n = len(novel_indices)
+                if accepted_n == 0:
+                    info["dps_submitted_raw"] = new_raw_submitted
+                    info["last_batch_seq"] = batch_seq
+                    info["last_batch_sha256"] = payload_sha
+                    info["last_batch_accepted"] = 0
+                    info["steps_reported"] = int(info["steps_reported"]) + steps_delta
+                    info["expires_at"] = now2 + self.lease_ttl_sec
+                    info["updated_at"] = now2
+                    self.total_batches_accepted += 1
+                    self.total_steps_reported += steps_delta
+                    if sync_audits_done > 0:
+                        self.total_audits_passed += sync_audits_done
+                    if wrec is not None:
+                        wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
+                        wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
+                        wrec["last_seen"] = now2
+                    self._persist_state_unlocked()
+                    return {
+                        "ok": True,
+                        "duplicate_retry": False,
+                        "accepted": 0,
+                        "total_dps": self.store.total_records,
+                        "solved": self.store.solution is not None,
+                        "confirmed_cursor": int(info["confirmed_cursor"]),
+                        "expires_at": float(info["expires_at"]),
+                    }
+                if accepted_n < count:
+                    raw_to_ingest = b"".join(raw_b[i * rec_sz:(i + 1) * rec_sz] for i in novel_indices)
+                    shards_ing = (ctypes.c_uint8 * accepted_n)(*(int(shards_c[i]) for i in novel_indices))
+                    klo_ing = (ctypes.c_uint64 * accepted_n)(*(int(klo_c[i]) for i in novel_indices))
+                    khi_ing = (ctypes.c_uint16 * accepted_n)(*(int(khi_c[i]) for i in novel_indices))
+                    t_ing = (ctypes.c_uint64 * accepted_n)(*(int(t_c[i]) for i in novel_indices))
+                    steps_ing = (ctypes.c_uint64 * accepted_n)(*(int(steps_c[i]) for i in novel_indices))
+                    idx_map = {orig_i: new_i for new_i, orig_i in enumerate(novel_indices)}
+                    eff_deferred = [(idx_map[s_i], dp_u) for s_i, dp_u in deferred_async_samples if s_i in idx_map]
+
+            n_def = len(eff_deferred)
+            if n_def > 0:
+                if self._pending_async_audits + n_def > self.async_audit_queue_max:
+                    raise ServerBusyError("Untrusted background walk-audit queue is full; retry later")
+                self._pending_async_audits += n_def
+
+            try:
+                res = self.store.ingest_preverified_batch(
+                    raw_to_ingest,
+                    shards_ing,
+                    klo_ing,
+                    khi_ing,
+                    t_ing,
+                    steps_ing,
+                    reject_in_batch_duplicates=False,
+                    wait_collisions=False,
+                )
+            except BaseException:
+                if n_def > 0:
+                    self._pending_async_audits -= n_def
+                raise
+
+            base_rec_id = int(res["base_rec_id"])
+            if not trusted:
+                if tracker is not None:
+                    for i in range(accepted_n):
+                        tracker.mark_seen(int(t_ing[i]))
+                self._untrusted_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id))
+                for s_idx, dp_u in eff_deferred:
+                    self._async_audit_q.put_nowait((wkey, lease_id, base_rec_id + s_idx, dp_u))
+
+            new_dps_accepted = int(info["dps_accepted"]) + accepted_n
+            max_t_plus_1 = max(int(t_ing[i]) + 1 for i in range(accepted_n))
+            prev_cur_p3 = int(info["confirmed_cursor"])
+            if trusted:
+                new_cur = max(prev_cur_p3, max_t_plus_1)
+                if seed_cursor is not None and seed_cursor > new_cur:
+                    new_cur = seed_cursor
+            else:
+                # Bound untrusted cursor advancement by UNIQUE verified DP volume!
+                bounded_t = min(max_t_plus_1, s_lo_p3 + 2 * new_dps_accepted)
+                new_cur = max(prev_cur_p3, bounded_t)
+            info["confirmed_cursor"] = min(s_hi_p3, new_cur)
+            info["last_batch_seq"] = batch_seq
+            info["last_batch_sha256"] = payload_sha
+            info["last_batch_accepted"] = accepted_n
+            info["dps_accepted"] = new_dps_accepted
+            info["dps_submitted_raw"] = new_raw_submitted
+            info["steps_reported"] = int(info["steps_reported"]) + steps_delta
+            info["expires_at"] = now2 + self.lease_ttl_sec
+            info["updated_at"] = now2
+
+            self.total_batches_accepted += 1
+            self.total_steps_reported += steps_delta
+            if sync_audits_done > 0:
+                self.total_audits_passed += sync_audits_done
+            if wrec is not None:
+                wrec["dps_accepted"] = int(wrec.get("dps_accepted", 0)) + accepted_n
+                wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
+                wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
+                wrec["last_seen"] = now2
+            self._persist_state_unlocked()
+
+            return {
+                "ok": True,
+                "duplicate_retry": False,
+                "accepted": accepted_n,
+                "total_dps": res["total_dps"],
+                "solved": res["solved"],
+                "confirmed_cursor": int(info["confirmed_cursor"]),
+                "expires_at": float(info["expires_at"]),
+            }
+
+    def get_status(self, bearer_token: str | None = None) -> dict:
+        _, is_admin = self.check_bearer_auth(bearer_token)
+        now = time.time()
+        with self._lock:
+            self._reap_expired_leases_unlocked(now)
+            active_leases = sum(1 for v in self.leases.values() if v.get("status") == "active")
+            banned_workers = sum(1 for w in self.workers.values() if w.get("banned", False))
+            reclaimed_seeds = sum(hi - lo for lo, hi in self.reclaimed_ranges)
+            status = {
+                "campaign": self._campaign_descriptor(),
+                "solved": self.store.solution is not None,
+                "total_dps": self.store.total_records,
+                "total_batches_accepted": self.total_batches_accepted,
+                "total_steps_reported": self.total_steps_reported,
+                "active_leases": active_leases,
+                "registered_workers": len(self.workers),
+                "banned_workers": banned_workers,
+                "next_seed": self.next_seed,
+                "reclaimed_seeds": reclaimed_seeds,
+                "audits_passed": self.total_audits_passed,
+                "audits_failed": self.total_audits_failed,
+                "pending_async_audits": self._pending_async_audits,
+                "public_workers_enabled": self.allow_public_workers,
+            }
+            if is_admin and self.store.solution is not None:
+                status["solution_hex"] = hex(self.store.solution)
+                status["solution_record"] = self.store.solution_record
+            return status
+
+
+class CoordinatorHTTPServer(ThreadingHTTPServer):
+    # Non-daemon tracked threads ensure server_close() joins all in-flight handlers before store.close()
+    daemon_threads = False
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        coord: CoordinatorState,
+        max_concurrent_requests: int = 64,
+        socket_timeout_sec: float = 15.0,
+        trust_proxy_headers: bool = False,
+    ):
+        if type(max_concurrent_requests) is not int or max_concurrent_requests < 1:
+            raise ValueError("max_concurrent_requests must be an int >= 1")
+        if isinstance(socket_timeout_sec, bool) or not isinstance(socket_timeout_sec, (int, float)) or not math.isfinite(socket_timeout_sec) or socket_timeout_sec <= 0:
+            raise ValueError("socket_timeout_sec must be finite and > 0")
+        if ":" in str(server_address[0]):
+            self.address_family = socket.AF_INET6
+        self.coord = coord
+        self.req_sem = threading.BoundedSemaphore(max_concurrent_requests)
+        # Reserve half of concurrent handler threads for Bearer-authenticated fleet/admin requests
+        pub_cap = max(1, max_concurrent_requests // 2)
+        self.public_req_sem = threading.BoundedSemaphore(pub_cap)
+        self.socket_timeout_sec = float(socket_timeout_sec)
+        self.trust_proxy_headers = bool(trust_proxy_headers)
+        super().__init__(server_address, _CoordinatorRequestHandler)
+
+    def process_request(self, request, client_address) -> None:
+        # Acquire concurrency permit BEFORE spawning an OS thread to block Slowloris thread/FD exhaustion
+        if not self.req_sem.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                body = b'{"error":"Server busy"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+                    b"Connection: close\r\n\r\n" + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.req_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.req_sem.release()
+
+
+class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+    def setup(self) -> None:
+        self._req_deadline = time.monotonic() + self.server.socket_timeout_sec
+        self.request.settimeout(self.server.socket_timeout_sec)
+        super().setup()
+
+    def _extract_bearer(self) -> str | None:
+        hdr = self.headers.get("Authorization", "")
+        if hdr.startswith("Bearer "):
+            return hdr[7:].strip()
+        return None
+
+    def _extract_client_ip(self) -> str:
+        raw_peer = str(self.client_address[0]) if self.client_address else "unknown"
+        cand = raw_peer
+        if self.server.trust_proxy_headers and raw_peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            # Inspect ALL header lines (get_all) so multi-line X-Forwarded-For / X-Real-IP
+            # headers appended by HAProxy/Go/Varnish cannot be spoofed by client-prepended lines!
+            xff_all = self.headers.get_all("X-Forwarded-For") or []
+            if xff_all:
+                parts = [p.strip() for hdr in xff_all for p in hdr.split(",") if p.strip()]
+                if parts:
+                    cand = parts[-1]
+            else:
+                xri_all = [h.strip() for h in (self.headers.get_all("X-Real-IP") or []) if h.strip()]
+                if xri_all:
+                    cand = xri_all[-1]
+        try:
+            ip_obj = ipaddress.ip_address(cand)
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                ip_obj = ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and not ip_obj.is_loopback:
+                return str(ipaddress.IPv6Network((ip_obj, 64), strict=False))
+            return str(ip_obj)
+        except ValueError:
+            return raw_peer
+
+    def _acquire_public_slot_if_untrusted(self) -> tuple[bool, bool]:
+        trusted, _ = self.server.coord.check_bearer_auth(self._extract_bearer())
+        if trusted:
+            return True, False
+        if not self.server.public_req_sem.acquire(blocking=False):
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Public request pool busy; retry later"})
+            return False, False
+        return True, True
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
+
+    def _read_bounded_body(self, max_bytes: int) -> bytes | None:
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Transfer-Encoding not supported; set Content-Length"})
+            return None
+        cl_all = self.headers.get_all("Content-Length") or []
+        if not cl_all:
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Missing Content-Length"})
+            return None
+        if len(cl_all) > 1 or "," in cl_all[0]:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Multiple Content-Length headers not permitted"})
+            return None
+        cl_s = cl_all[0].strip()
+        if not (cl_s and cl_s.isascii() and cl_s.isdigit()):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+            return None
+        cl = int(cl_s)
+        if cl > max_bytes:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"Payload exceeds {max_bytes} B limit"})
+            return None
+
+        # Enforce total wall-clock request deadline across all body chunks (prevents 1B/14s Slowloris)
+        chunks: list[bytes] = []
+        rem = cl
+        while rem > 0:
+            time_left = self._req_deadline - time.monotonic()
+            if time_left <= 0:
+                self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "Request body read timed out"})
+                return None
+            self.request.settimeout(time_left)
+            read_fn = getattr(self.rfile, "read1", self.rfile.read)
+            try:
+                part = read_fn(min(rem, 65536))
+            except (socket.timeout, TimeoutError):
+                self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "Request body read timed out"})
+                return None
+            if not part:
+                break
+            chunks.append(part)
+            rem -= len(part)
+        data = b"".join(chunks)
+        if len(data) != cl:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Truncated request body"})
+            return None
+        return data
+
+    def _read_json_body(self, max_bytes: int = 65536) -> dict | None:
+        raw = self._read_bounded_body(max_bytes)
+        if raw is None:
+            return None
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid UTF-8 JSON body"})
+            return None
+        if not isinstance(obj, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object"})
+            return None
+        return obj
+
+    def do_GET(self) -> None:
+        allowed, held_pub = self._acquire_public_slot_if_untrusted()
+        if not allowed:
+            return
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/api/v1/status":
+                st = self.server.coord.get_status(bearer_token=self._extract_bearer())
+                self._send_json(HTTPStatus.OK, st)
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+        except ServerBusyError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+        except Exception:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal server error"})
+        finally:
+            if held_pub:
+                self.server.public_req_sem.release()
+
+    def do_POST(self) -> None:
+        allowed, held_pub = self._acquire_public_slot_if_untrusted()
+        if not allowed:
+            return
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            coord: CoordinatorState = self.server.coord
+            bearer = self._extract_bearer()
+            client_ip = self._extract_client_ip()
+
+            if parsed.path == "/api/v1/lease":
+                doc = self._read_json_body(max_bytes=16384)
+                if doc is None:
+                    return
+                res = coord.acquire_lease(
+                    worker_id=doc.get("worker_id", ""),
+                    requested_seeds=doc.get("requested_seeds"),
+                    bearer_token=bearer,
+                    gpu_info=doc.get("gpu_info"),
+                    client_ip=client_ip,
+                )
+                self._send_json(HTTPStatus.OK, res)
+            elif parsed.path == "/api/v1/heartbeat":
+                doc = self._read_json_body(max_bytes=16384)
+                if doc is None:
+                    return
+                res = coord.heartbeat_lease(
+                    lease_id=doc.get("lease_id", ""),
+                    lease_token=doc.get("lease_token", ""),
+                    seed_cursor=doc.get("seed_cursor"),
+                    steps_delta=doc.get("steps_delta", 0),
+                )
+                self._send_json(HTTPStatus.OK, res)
+            elif parsed.path == "/api/v1/release":
+                doc = self._read_json_body(max_bytes=16384)
+                if doc is None:
+                    return
+                res = coord.release_lease(
+                    lease_id=doc.get("lease_id", ""),
+                    lease_token=doc.get("lease_token", ""),
+                    seed_cursor=doc.get("seed_cursor"),
+                )
+                self._send_json(HTTPStatus.OK, res)
+            elif parsed.path == "/api/v1/submit_dpbin":
+                lease_id = self.headers.get("X-Lease-Id", "").strip()
+                lease_token = self.headers.get("X-Lease-Token", "").strip()
+                try:
+                    batch_seq = int(self.headers.get("X-Batch-Seq", "").strip())
+                    cur_hdr = self.headers.get("X-Seed-Cursor")
+                    seed_cursor = int(cur_hdr.strip()) if cur_hdr is not None and cur_hdr.strip() else None
+                    steps_hdr = self.headers.get("X-Steps-Delta", "0").strip()
+                    steps_delta = int(steps_hdr) if steps_hdr else 0
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid integer in X-Batch-Seq/Cursor/Steps headers"})
+                    return
+                # Authenticate lease capability BEFORE reading up to 213 KB of body bytes
+                coord.precheck_submit_headers(lease_id, lease_token, batch_seq)
+                max_dp_bytes = coord.max_batch_dps * _DPBIN_REC_STRUCT.size
+                raw_dpbin = self._read_bounded_body(max_bytes=max_dp_bytes)
+                if raw_dpbin is None:
+                    return
+                res = coord.submit_dpbin(
+                    lease_id=lease_id,
+                    lease_token=lease_token,
+                    batch_seq=batch_seq,
+                    raw_dpbin=raw_dpbin,
+                    seed_cursor=seed_cursor,
+                    steps_delta=steps_delta,
+                )
+                self._send_json(HTTPStatus.OK, res)
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+        except KeyError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except BatchValidationError as exc:
+            self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc), "code": exc.code, "bad_index": exc.bad_index})
+        except ServerBusyError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except Exception:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Internal server error"})
+        finally:
+            if held_pub:
+                self.server.public_req_sem.release()
+
+
+class CoordinatorHTTPError(RuntimeError):
+    """HTTP error response returned by CoordinatorHTTPServer."""
+
+    def __init__(self, status_code: int, method: str, path: str, body: str):
+        super().__init__(f"HTTP {status_code} on {method} {path}: {body}")
+        self.status_code = status_code
+        self.method = method
+        self.path = path
+        self.body = body
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all 3xx HTTP redirects on coordinator RPC endpoints so Authorization
+    Bearer tokens and X-Lease-Token capabilities are never forwarded or downgraded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing HTTP redirect ({code}) on coordinator RPC endpoint",
+            headers,
+            fp,
+        )
+
+
+class CoordinatorClient:
+    """Zero-dependency HTTP/1.1 client for talking to a remote or local CoordinatorHTTPServer."""
+
+    def __init__(
+        self,
+        base_url: str,
+        auth_token: str | None = None,
+        timeout_sec: float = 15.0,
+        transport=None,
+        allow_insecure_http: bool = False,
+    ):
+        parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
+        if (parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname or
+                parsed.query or parsed.fragment or parsed.username or parsed.password):
+            raise ValueError(f"Invalid coordinator URL: {base_url!r}")
+        host_lower = (parsed.hostname or "").lower()
+        is_loopback = host_lower in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme == "http" and not is_loopback and not allow_insecure_http:
+            raise ValueError(
+                f"Refusing plaintext http:// coordinator connection to non-loopback host "
+                f"{parsed.hostname!r} (exposes Bearer auth_token or lease capability tokens); "
+                f"use https:// (TLS reverse proxy) or pass allow_insecure_http=True"
+            )
+        self.base_url = base_url.rstrip("/")
+        self.auth_token = auth_token
+        self.timeout_sec = float(timeout_sec)
+        self.transport = transport
+        self.allow_insecure_http = bool(allow_insecure_http)
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        hdrs: dict[str, str] = {}
+        if self.auth_token:
+            hdrs["Authorization"] = f"Bearer {self.auth_token}"
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    def _request_json(self, method: str, path: str, body: bytes | None = None,
+                      headers: dict[str, str] | None = None) -> dict:
+        full_headers = self._headers(headers)
+        if self.transport is not None:
+            status_code, raw_resp = self.transport(method, path, body, full_headers, self.timeout_sec)
+            text_resp = raw_resp.decode("utf-8", errors="replace")
+            if status_code >= 300:
+                raise CoordinatorHTTPError(status_code, method, path, text_resp)
+            return json.loads(text_resp)
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=body,
+            headers=full_headers,
+            method=method,
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            raise CoordinatorHTTPError(int(exc.code), method, path, err_body) from exc
+
+    def status(self) -> dict:
+        return self._request_json("GET", "/api/v1/status")
+
+    def acquire_lease(self, worker_id: str, requested_seeds: int | None = None,
+                      gpu_info: dict | None = None) -> dict:
+        payload: dict = {"worker_id": worker_id}
+        if requested_seeds is not None:
+            payload["requested_seeds"] = requested_seeds
+        if gpu_info is not None:
+            payload["gpu_info"] = gpu_info
+        return self._request_json(
+            "POST",
+            "/api/v1/lease",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def heartbeat(self, lease_id: str, lease_token: str,
+                  seed_cursor: int | None = None, steps_delta: int = 0) -> dict:
+        payload: dict = {
+            "lease_id": lease_id,
+            "lease_token": lease_token,
+            "steps_delta": steps_delta,
+        }
+        if seed_cursor is not None:
+            payload["seed_cursor"] = seed_cursor
+        return self._request_json(
+            "POST",
+            "/api/v1/heartbeat",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def release(self, lease_id: str, lease_token: str, seed_cursor: int | None = None) -> dict:
+        payload: dict = {"lease_id": lease_id, "lease_token": lease_token}
+        if seed_cursor is not None:
+            payload["seed_cursor"] = seed_cursor
+        return self._request_json(
+            "POST",
+            "/api/v1/release",
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def submit_dpbin(self, lease_id: str, lease_token: str, batch_seq: int,
+                     raw_dpbin: bytes, seed_cursor: int | None = None,
+                     steps_delta: int = 0) -> dict:
+        hdrs = {
+            "Content-Type": "application/octet-stream",
+            "X-Lease-Id": lease_id,
+            "X-Lease-Token": lease_token,
+            "X-Batch-Seq": str(batch_seq),
+            "X-Steps-Delta": str(steps_delta),
+        }
+        if seed_cursor is not None:
+            hdrs["X-Seed-Cursor"] = str(seed_cursor)
+        return self._request_json("POST", "/api/v1/submit_dpbin", body=raw_dpbin, headers=hdrs)
+
+
+class StoreAndForwardSpooler:
+    """Crash-safe local `.dpbin` segment spooler with immutable segment filenames,
+    max_batch_dps chunking, path-traversal validation, orphan cleanup, and lossless
+    in-place JSON sequence resynchronization against Coordinator."""
+
+    def __init__(self, spool_dir: str | Path, client: CoordinatorClient):
+        self.spool_dir = Path(spool_dir)
+        self.spool_dir.mkdir(parents=True, exist_ok=True)
+        self._res_spool_dir = self.spool_dir.resolve(strict=False)
+        self.client = client
+        self._lock = threading.Lock()
+        self._seq_by_lease: dict[str, int] = {}
+        self._file_id_by_lease: dict[str, int] = {}
+        self.uploaded_dps = 0
+        self.campaign_solved = False
+        self._discover_existing_sequences()
+
+    def _discover_existing_sequences(self) -> None:
+        paired_bins: set[Path] = set()
+        for meta_p in sorted(self.spool_dir.glob("spool_*.json")):
+            bin_p = meta_p.with_suffix(".dpbin")
+            # Record bin_p BEFORE reading meta_p so a transient EIO or corrupt metadata
+            # file never misclassifies its paired .dpbin as an unreferenced orphan.
+            paired_bins.add(bin_p)
+            parts = meta_p.stem.rsplit("_", 1)
+            if len(parts) == 2 and parts[0].startswith("spool_") and parts[1].isascii() and parts[1].isdigit():
+                raw_lid = parts[0][len("spool_"):]
+                try:
+                    lid_hint = validate_lease_id(raw_lid)
+                    fid_hint = int(parts[1])
+                    if fid_hint > self._file_id_by_lease.get(lid_hint, 0):
+                        self._file_id_by_lease[lid_hint] = fid_hint
+                except ValueError:
+                    pass
+            try:
+                doc = json.loads(meta_p.read_text(encoding="utf-8"))
+                lid = validate_lease_id(doc["lease_id"])
+                seq = int(doc["batch_seq"])
+                tail_str = meta_p.stem.rsplit("_", 1)[-1]
+                fid = int(tail_str) if (tail_str.isascii() and tail_str.isdigit()) else seq
+                if seq > self._seq_by_lease.get(lid, 0):
+                    self._seq_by_lease[lid] = seq
+                if fid > self._file_id_by_lease.get(lid, 0):
+                    self._file_id_by_lease[lid] = fid
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                self._quarantine_rejected_segment_unlocked(meta_p, bin_p, f"Corrupt spool metadata: {exc}")
+            except OSError:
+                # Preserve both meta_p and bin_p untouched across transient filesystem errors
+                continue
+        # Remove ONLY genuine orphan spool_*.dpbin files that have no paired .json metadata
+        for bin_p in self.spool_dir.glob("spool_*.dpbin"):
+            if bin_p not in paired_bins and not bin_p.with_suffix(".json").exists():
+                bin_p.unlink(missing_ok=True)
+
+    def set_lease_initial_seq(self, lease_id: str, last_seq: int) -> None:
+        lid = validate_lease_id(lease_id)
+        with self._lock:
+            if last_seq > self._seq_by_lease.get(lid, 0):
+                self._seq_by_lease[lid] = last_seq
+            if last_seq > self._file_id_by_lease.get(lid, 0):
+                self._file_id_by_lease[lid] = last_seq
+
+    def enqueue_dps(
+        self,
+        lease_id: str,
+        lease_token: str,
+        dps: list[dict],
+        seed_cursor: int,
+        steps_delta: int = 0,
+        max_batch_dps: int = 4096,
+    ) -> Path | None:
+        if not dps:
+            return None
+        lid = validate_lease_id(lease_id)
+        chunk_sz = max(1, int(max_batch_dps))
+        last_meta: Path | None = None
+        with self._lock:
+            for off in range(0, len(dps), chunk_sz):
+                sub_dps = dps[off:off + chunk_sz]
+                raw = b"".join(pack_dpbin_record(dp) for dp in sub_dps)
+                seq = self._seq_by_lease.get(lid, 0) + 1
+                self._seq_by_lease[lid] = seq
+                fid = self._file_id_by_lease.get(lid, 0) + 1
+                self._file_id_by_lease[lid] = fid
+                stem = f"spool_{lid}_{fid:012d}"
+                bin_path = self.spool_dir / f"{stem}.dpbin"
+                meta_path = self.spool_dir / f"{stem}.json"
+                if bin_path.resolve(strict=False).parent != self._res_spool_dir:
+                    raise ValueError("Resolved spool path escaped spool_dir")
+                _atomic_write_bytes(bin_path, raw, mode=0o600)
+                _atomic_write_json(
+                    meta_path,
+                    {
+                        "lease_id": lid,
+                        "lease_token": lease_token,
+                        "batch_seq": seq,
+                        "seed_cursor": seed_cursor,
+                        "steps_delta": steps_delta if off == 0 else 0,
+                        "count": len(sub_dps),
+                    },
+                    mode=0o600,
+                    compact=True,
+                )
+                last_meta = meta_path
+        return last_meta
+
+    def _quarantine_rejected_segment_unlocked(self, meta_path: Path, bin_path: Path, reason: str) -> bool:
+        qdir = self.spool_dir / "quarantine"
+        try:
+            qdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # Disk full / read-only FS: never destroy the original spool files
+            return False
+        dst_meta = qdir / meta_path.name
+        dst_bin = qdir / bin_path.name
+        wrote_enriched_meta = False
+        moved_raw_meta = False
+        try:
+            doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                doc = {"raw_metadata": doc}
+            doc["quarantined_reason"] = reason[:512]
+            doc["quarantined_at_unix"] = time.time()
+            _atomic_write_json(dst_meta, doc, mode=0o600, compact=True)
+            wrote_enriched_meta = True
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            # Zero-allocation fallback (e.g. ENOSPC or corrupt JSON): atomic rename within spool_dir
+            try:
+                if meta_path.exists():
+                    os.replace(meta_path, dst_meta)
+                    moved_raw_meta = True
+            except OSError:
+                return False
+        try:
+            if bin_path.exists():
+                os.replace(bin_path, dst_bin)
+        except OSError:
+            if wrote_enriched_meta:
+                dst_meta.unlink(missing_ok=True)
+            elif moved_raw_meta:
+                try:
+                    os.replace(dst_meta, meta_path)
+                except OSError:
+                    pass
+            return not meta_path.exists()
+        if wrote_enriched_meta:
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+        q_metas = sorted(qdir.glob("spool_*.json"))
+        for old_m in q_metas[:-16]:
+            try:
+                old_m.with_suffix(".dpbin").unlink(missing_ok=True)
+                old_m.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return not meta_path.exists()
+
+    def _lease_spool_metas_unlocked(self, lid: str) -> list[Path]:
+        prefix = f"spool_{lid}"
+        out: list[Path] = []
+        for mp in sorted(self.spool_dir.glob(f"{prefix}_*.json")):
+            parts = mp.stem.rsplit("_", 1)
+            if len(parts) == 2 and parts[0] == prefix and parts[1].isascii() and parts[1].isdigit():
+                out.append(mp)
+        return out
+
+    def _renumber_lease_segments_in_place_unlocked(self, lid: str, base_seq: int) -> bool:
+        """Atomically update ``batch_seq`` inside each remaining ``spool_{lid}_{fid}.json``
+        in-place without ever moving or renaming ``.dpbin`` files (zero crash data-loss window)."""
+        remaining = self._lease_spool_metas_unlocked(lid)
+        next_seq = base_seq
+        changed = False
+        for mp in remaining:
+            bp = mp.with_suffix(".dpbin")
+            if not bp.exists():
+                try:
+                    mp.unlink(missing_ok=True)
+                    changed = True
+                except OSError:
+                    pass
+                continue
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            next_seq += 1
+            if int(doc.get("batch_seq", 0)) != next_seq:
+                doc["batch_seq"] = next_seq
+                _atomic_write_json(mp, doc, mode=0o600, compact=True)
+                changed = True
+        self._seq_by_lease[lid] = next_seq
+        return changed
+
+    def _quarantine_all_for_dead_lease_unlocked(self, lid: str, reason: str) -> bool:
+        changed = False
+        for mp in self._lease_spool_metas_unlocked(lid):
+            if self._quarantine_rejected_segment_unlocked(mp, mp.with_suffix(".dpbin"), reason):
+                changed = True
+        return changed
+
+    def _resync_lease_spool_sequences_unlocked(self, lease_id: str, lease_token: str) -> bool:
+        """After quarantining a corrupt/invalid segment, resync remaining segments for
+        ``lease_id`` against the coordinator's ``last_batch_seq`` in-place."""
+        lid = validate_lease_id(lease_id)
+        try:
+            hb = self.client.heartbeat(lid, lease_token, steps_delta=0)
+            base_seq = int(hb.get("last_batch_seq", 0))
+        except CoordinatorHTTPError as exc:
+            if exc.status_code in (403, 404, 409):
+                return self._quarantine_all_for_dead_lease_unlocked(lid, str(exc))
+            return False
+        except Exception:
+            # Leave remaining segments untouched on transient network outage; flush_pending's
+            # 409 gap recovery will renumber them losslessly once connectivity returns!
+            return False
+        return self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
+
+    def flush_pending(self, max_retries: int = 3, base_backoff_sec: float = 0.25) -> int:
+        """Upload all spooled batches in strict FIFO order per lease, deleting local spool
+        files only after durable coordinator `200 OK` acknowledgement, renumbering sequence
+        gaps losslessly without quarantining valid segments, and quarantining dead/corrupt segments."""
+        sent_batches = 0
+        with self._lock:
+            while True:
+                metas = sorted(self.spool_dir.glob("spool_*.json"))
+                if not metas:
+                    break
+                progressed = False
+                for meta_path in metas:
+                    if not meta_path.exists():
+                        continue
+                    bin_path = meta_path.with_suffix(".dpbin")
+                    if not bin_path.exists():
+                        meta_path.unlink(missing_ok=True)
+                        progressed = True
+                        continue
+                    try:
+                        doc = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if not isinstance(doc, dict):
+                            raise TypeError("Spool metadata root must be a JSON object")
+                        lid = validate_lease_id(doc["lease_id"])
+                        lease_token_val = doc["lease_token"]
+                        if not isinstance(lease_token_val, str) or not lease_token_val:
+                            raise ValueError("Invalid lease_token")
+                        raw_bseq = doc["batch_seq"]
+                        if isinstance(raw_bseq, bool) or not isinstance(raw_bseq, int) or raw_bseq < 1:
+                            raise ValueError("Invalid batch_seq")
+                        batch_seq_val = int(raw_bseq)
+                        raw_cursor = doc.get("seed_cursor")
+                        if raw_cursor is None:
+                            seed_cursor_val = None
+                        else:
+                            if isinstance(raw_cursor, bool) or not isinstance(raw_cursor, int):
+                                raise ValueError("Invalid seed_cursor")
+                            seed_cursor_val = int(raw_cursor)
+                        raw_sdelta = doc.get("steps_delta", 0)
+                        if isinstance(raw_sdelta, bool) or not isinstance(raw_sdelta, int) or raw_sdelta < 0:
+                            raise ValueError("Invalid steps_delta")
+                        steps_delta_val = int(raw_sdelta)
+                        raw_cnt = doc["count"]
+                        if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt < 1:
+                            raise ValueError("Invalid count")
+                        count_val = int(raw_cnt)
+                    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                        if self._quarantine_rejected_segment_unlocked(meta_path, bin_path, f"Corrupt spool metadata: {exc}"):
+                            progressed = True
+                        continue
+                    raw = bin_path.read_bytes()
+                    attempt = 0
+                    resynced = False
+                    while True:
+                        try:
+                            res = self.client.submit_dpbin(
+                                lease_id=lid,
+                                lease_token=lease_token_val,
+                                batch_seq=batch_seq_val,
+                                raw_dpbin=raw,
+                                seed_cursor=seed_cursor_val,
+                                steps_delta=steps_delta_val,
+                            )
+                            if res.get("solved"):
+                                self.campaign_solved = True
+                            self.uploaded_dps += count_val
+                            bin_path.unlink(missing_ok=True)
+                            meta_path.unlink(missing_ok=True)
+                            sent_batches += 1
+                            progressed = True
+                            break
+                        except CoordinatorHTTPError as exc:
+                            if exc.status_code in (403, 404, 413, 422):
+                                q_ok = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
+                                r_ok = self._resync_lease_spool_sequences_unlocked(lid, lease_token_val)
+                                if q_ok or r_ok:
+                                    progressed = True
+                                resynced = q_ok or r_ok
+                                break
+                            if exc.status_code == 409:
+                                # Distinguish dead lease vs sequence gap (keep valid data!) vs stale segment!
+                                try:
+                                    hb = self.client.heartbeat(lid, lease_token_val, steps_delta=0)
+                                    base_seq = int(hb.get("last_batch_seq", 0))
+                                except CoordinatorHTTPError as hb_exc:
+                                    if hb_exc.status_code in (403, 404, 409):
+                                        q_dead = self._quarantine_all_for_dead_lease_unlocked(lid, str(hb_exc))
+                                        if q_dead:
+                                            progressed = True
+                                        resynced = q_dead
+                                        break
+                                    attempt += 1
+                                    if attempt > max_retries:
+                                        raise
+                                    time.sleep(base_backoff_sec * (2 ** (attempt - 1)))
+                                    continue
+                                except Exception:
+                                    attempt += 1
+                                    if attempt > max_retries:
+                                        raise
+                                    time.sleep(base_backoff_sec * (2 ** (attempt - 1)))
+                                    continue
+
+                                cur_seq = batch_seq_val
+                                q_stale = False
+                                if cur_seq <= base_seq or cur_seq == base_seq + 1:
+                                    # Genuinely stale (<= base_seq) or field conflict at expected seq
+                                    q_stale = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
+                                # For cur_seq > base_seq + 1 (sequence gap), keep meta_path & bin_path intact!
+                                r_gap = self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
+                                if q_stale or r_gap:
+                                    progressed = True
+                                resynced = q_stale or r_gap
+                                break
+
+                            attempt += 1
+                            if attempt > max_retries:
+                                raise
+                            time.sleep(base_backoff_sec * (2 ** (attempt - 1)))
+                        except Exception:
+                            attempt += 1
+                            if attempt > max_retries:
+                                raise
+                            time.sleep(base_backoff_sec * (2 ** (attempt - 1)))
+                    if resynced:
+                        break
+                if not progressed:
+                    break
+        return sent_batches
+
+
+class LeaseSeedAllocator:
+    """Deterministic monotonic 64-bit seed supplier backed by a single coordinator lease."""
+
+    def __init__(self, lease: dict):
+        self.lease_id = validate_lease_id(lease["lease_id"])
+        self.lease_token = str(lease["lease_token"])
+        self.seed_lo = int(lease["seed_lo"])
+        self.seed_hi = int(lease["seed_hi"])
+        self.cursor = int(lease.get("confirmed_cursor", self.seed_lo))
+        self.max_batch_dps = max(1, int(lease.get("max_batch_dps", 4096)))
+        self.exhausted_steps_anchor: int | None = (
+            int(lease["exhausted_steps_anchor"])
+            if lease.get("exhausted_steps_anchor") is not None
+            else None
+        )
+        if not (self.seed_lo <= self.cursor <= self.seed_hi):
+            raise ValueError("Invalid lease cursor bounds")
+
+    @property
+    def remaining(self) -> int:
+        return self.seed_hi - self.cursor
+
+    def contains_seed(self, t: int) -> bool:
+        return self.seed_lo <= t < self.seed_hi
+
+    def __call__(self) -> int:
+        if self.cursor >= self.seed_hi:
+            raise StopIteration("Lease seed range exhausted")
+        t = self.cursor
+        self.cursor += 1
+        return t
+
+    def to_dict(self, last_batch_seq: int = 0) -> dict:
+        return {
+            "lease_id": self.lease_id,
+            "lease_token": self.lease_token,
+            "seed_lo": self.seed_lo,
+            "seed_hi": self.seed_hi,
+            "cursor": self.cursor,
+            "max_batch_dps": self.max_batch_dps,
+            "last_batch_seq": last_batch_seq,
+            "exhausted_steps_anchor": self.exhausted_steps_anchor,
+        }
+
+
+class MultiLeaseSeedAllocator:
+    """Seamless rolling multi-lease seed supplier so `EccP131CudaSolver` never resets or
+    kills in-flight merged walks when rotating from an exhausted lease to a fresh lease."""
+
+    def __init__(self, initial_leases: list[LeaseSeedAllocator], acquire_next_fn):
+        if not initial_leases:
+            raise ValueError("initial_leases must be non-empty")
+        self.leases: list[LeaseSeedAllocator] = list(initial_leases)
+        self._acquire_next_fn = acquire_next_fn
+        self.per_slot_steps_executed = 0
+
+    @property
+    def current(self) -> LeaseSeedAllocator:
+        return self.leases[-1]
+
+    def __call__(self) -> int:
+        while True:
+            cur = self.leases[-1]
+            if cur.remaining > 0:
+                return cur()
+            if cur.exhausted_steps_anchor is None:
+                cur.exhausted_steps_anchor = self.per_slot_steps_executed
+            nxt = self._acquire_next_fn()
+            if nxt is None:
+                raise StopIteration("Campaign solved or no further lease available")
+            self.leases.append(nxt)
+
+    def find_lease_for_seed(self, t: int) -> LeaseSeedAllocator | None:
+        for lease in reversed(self.leases):
+            if lease.contains_seed(t):
+                return lease
+        return None
+
+
+class CpuSimulatedWalkEngine:
+    """Deterministic C11-backed incremental walk engine matching `EccP131CudaSolver`
+    semantics for CPU-only nodes and end-to-end multi-worker cluster tests on macOS/CI."""
+
+    def __init__(
+        self,
+        w: int,
+        num_threads: int | None = 8,
+        batch_per_thread: int = 4,
+        max_len: int | None = None,
+        q_point: tuple[int, int] = ECCP131_Q_POINT,
+        tag: bytes = b"eccp131-v1",
+        rng_t=None,
+        init_walks: bool = True,
+        device_id: int | None = None,
+        start_overrides: dict | None = None,
+        table=None,
+        track_collisions: bool = False,
+    ):
+        self.w = w
+        self.num_threads = 8 if num_threads is None else num_threads
+        self.batch_per_thread = batch_per_thread
+        self.total_walks = self.num_threads * batch_per_thread
+        self.max_len = min(UINT64_MAX, 20 * (1 << w)) if max_len is None else max_len
+        self.q_point = q_point
+        self.tag = bytes(tag)
+        self.track_collisions = track_collisions
+        self.table = (
+            tuple(build_eccp131_table(q_point=self.q_point, tag=self.tag))
+            if table is None
+            else tuple(tuple(r) for r in table)
+        )
+        self._c_lib = solver_mod.load_eccp131_cpu_replay_lib()
+        self._c_table = solver_mod._marshal_cpu_replay_table(self.table) if self._c_lib is not None else None
+        self.rng_t = rng_t
+        self.device_id = 0 if device_id is None else device_id
+        self.device_name = "CPU-C11-Sim"
+        self.is_warpspec = False
+        self.steps_done = 0
+        self.abandoned = 0
+        self.cycle_escapes = 0
+        self._start_overrides = start_overrides or {}
+        self._pending_dps: list[dict] = []
+        self._slots: list[dict] = [
+            {"t": 0, "steps": 0, "active": 0, "xm": 0, "ym": 0, "j": 0, "snap_x": 0}
+            for _ in range(self.total_walks)
+        ]
+        if init_walks:
+            for idx in range(self.total_walks):
+                self._init_slot(idx, int(self.rng_t()))
+
+    def _init_slot(self, idx: int, seed_t: int) -> None:
+        ov = self._start_overrides.get(seed_t)
+        if ov is not None:
+            _, _, pt = solver_mod._validate_start_override(ov)
+        else:
+            _, _, pt = solver_mod.derive_start(seed_t, q_point=self.q_point, tag=self.tag)
+        xm = _to_mont(pt[0])
+        ym = _to_mont(pt[1])
+        j = (xm >> self.w) & solver_mod.TABLE_MASK
+        snap_x = solver_mod._snap_tag(xm, j)
+        self._slots[idx] = {
+            "t": seed_t,
+            "steps": 0,
+            "active": 1,
+            "xm": xm,
+            "ym": ym,
+            "j": j,
+            "snap_x": snap_x,
+        }
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self) -> None:
+        return
+
+    def has_active_seed_in_range(self, seed_lo: int, seed_hi: int) -> bool:
+        return any(s["active"] == 1 and seed_lo <= s["t"] < seed_hi for s in self._slots)
+
+    def replace_active_seeds_in_ranges(self, ranges: list[tuple[int, int]]) -> int:
+        norm_ranges = [(int(lo), int(hi)) for lo, hi in ranges if int(lo) < int(hi)]
+        if not norm_ranges:
+            return 0
+        target_indices = [
+            idx
+            for idx, slot in enumerate(self._slots)
+            if slot["active"] == 1 and any(lo <= slot["t"] < hi for lo, hi in norm_ranges)
+        ]
+        replaced = 0
+        for pos, idx in enumerate(target_indices):
+            try:
+                t_new = int(self.rng_t())
+            except StopIteration:
+                for rem_idx in target_indices[pos:]:
+                    self._slots[rem_idx]["active"] = 0
+                raise
+            self._init_slot(idx, t_new)
+            replaced += 1
+        return replaced
+
+    def replace_active_seeds_in_range(self, seed_lo: int, seed_hi: int) -> int:
+        return self.replace_active_seeds_in_ranges([(seed_lo, seed_hi)])
+
+    def pop_pending_dps(self) -> list[dict]:
+        out = list(self._pending_dps)
+        self._pending_dps.clear()
+        return out
+
+    def save_slot_checkpoint(self, path: str | Path) -> None:
+        serial_slots = [
+            {
+                "t": s["t"],
+                "steps": s["steps"],
+                "active": s["active"],
+                "xm_hex": hex(s["xm"]),
+                "ym_hex": hex(s["ym"]),
+                "j": s["j"],
+                "snap_x": s["snap_x"],
+            }
+            for s in self._slots
+        ]
+        _atomic_write_json(
+            Path(path),
+            {
+                "magic": "ECCP131_CPU_SIM_SLOTS_V2",
+                "w": self.w,
+                "total_walks": self.total_walks,
+                "max_len": self.max_len,
+                "steps_done": self.steps_done,
+                "abandoned": self.abandoned,
+                "slots": serial_slots,
+            },
+            mode=0o600,
+            compact=True,
+        )
+
+    def load_slot_checkpoint(self, path: str | Path) -> None:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        if (doc.get("magic") != "ECCP131_CPU_SIM_SLOTS_V2" or
+                doc.get("w") != self.w or
+                doc.get("total_walks") != self.total_walks):
+            raise ValueError("Incompatible CPU-sim slot checkpoint")
+        self.steps_done = int(doc["steps_done"])
+        self.abandoned = int(doc["abandoned"])
+        loaded: list[dict] = []
+        for s in doc["slots"]:
+            loaded.append({
+                "t": int(s["t"]),
+                "steps": int(s["steps"]),
+                "active": int(s["active"]),
+                "xm": int(s["xm_hex"], 16),
+                "ym": int(s["ym_hex"], 16),
+                "j": int(s["j"]),
+                "snap_x": int(s["snap_x"]),
+            })
+        self._slots = loaded
+        self._pending_dps.clear()
+
+    def step(self, num_steps: int = 64, auto_replace: bool = True) -> list[dict]:
+        found: list[dict] = []
+        use_fast_c = self._c_lib is not None and hasattr(self._c_lib, "eccp131_cpu_step_slot")
+        io_xm = (ctypes.c_uint32 * 5)()
+        io_ym = (ctypes.c_uint32 * 5)()
+        io_steps = ctypes.c_uint64(0)
+        io_snap = ctypes.c_uint64(0)
+        io_j = ctypes.c_uint32(0)
+        out_taken = ctypes.c_uint64(0)
+        out_xn = (ctypes.c_uint32 * 5)()
+        out_yn = (ctypes.c_uint32 * 5)()
+
+        try:
+            for idx, slot in enumerate(self._slots):
+                if slot["active"] == 0:
+                    if auto_replace:
+                        self._init_slot(idx, int(self.rng_t()))
+                        slot = self._slots[idx]
+                    else:
+                        continue
+
+                if use_fast_c:
+                    xm_u = solver_mod.U160.from_int_28(slot["xm"])
+                    ym_u = solver_mod.U160.from_int_28(slot["ym"])
+                    for k in range(5):
+                        io_xm[k] = xm_u.v[k]
+                        io_ym[k] = ym_u.v[k]
+                    io_steps.value = slot["steps"]
+                    io_snap.value = slot["snap_x"]
+                    io_j.value = slot["j"]
+                    rc = int(self._c_lib.eccp131_cpu_step_slot(
+                        self._c_table,
+                        self.w,
+                        self.max_len,
+                        num_steps,
+                        io_xm,
+                        io_ym,
+                        ctypes.byref(io_steps),
+                        ctypes.byref(io_snap),
+                        ctypes.byref(io_j),
+                        ctypes.byref(out_taken),
+                        out_xn,
+                        out_yn,
+                    ))
+                    if rc < 0:
+                        raise RuntimeError(f"eccp131_cpu_step_slot returned error {rc}")
+                    self.steps_done += int(out_taken.value)
+                    slot["xm"] = sum(int(io_xm[k]) << (28 * k) for k in range(5))
+                    slot["ym"] = sum(int(io_ym[k]) << (28 * k) for k in range(5))
+                    slot["steps"] = int(io_steps.value)
+                    slot["snap_x"] = int(io_snap.value)
+                    slot["j"] = int(io_j.value)
+                    if rc == 1:
+                        xn = sum(int(out_xn[k]) << (32 * k) for k in range(5))
+                        yn = sum(int(out_yn[k]) << (32 * k) for k in range(5))
+                        found.append({"t": slot["t"], "steps": slot["steps"], "x": xn, "y": yn})
+                        slot["active"] = 0
+                    elif rc == 2:
+                        slot["active"] = 0
+                        self.abandoned += 1
+                else:
+                    dp_mask = (1 << self.w) - 1
+                    t = slot["t"]
+                    ov = self._start_overrides.get(t)
+                    for _ in range(num_steps):
+                        nxt_step = slot["steps"] + 1
+                        rep = solver_mod.replay_walk(
+                            t, nxt_step, self.table, self.w,
+                            q_point=self.q_point, tag=self.tag, start_override=ov,
+                        )
+                        if rep is None:
+                            slot["active"] = 0
+                            self.abandoned += 1
+                            break
+                        self.steps_done += 1
+                        slot["steps"] = nxt_step
+                        slot["xm"] = _to_mont(rep[0])
+                        slot["ym"] = _to_mont(rep[1])
+                        slot["j"] = rep[4]
+                        slot["snap_x"] = rep[5]
+                        if (slot["xm"] & dp_mask) == 0:
+                            found.append({"t": t, "steps": nxt_step, "x": rep[0], "y": rep[1]})
+                            slot["active"] = 0
+                            break
+                        if nxt_step >= self.max_len:
+                            slot["active"] = 0
+                            self.abandoned += 1
+                            break
+
+                if slot["active"] == 0 and auto_replace:
+                    self._init_slot(idx, int(self.rng_t()))
+        except BaseException:
+            if found:
+                self._pending_dps.extend(found)
+            raise
+        return found
+
+
+def _resolve_nvidia_smi_target(device_id: int) -> str:
+    """Map CUDA ordinal ``device_id`` through ``CUDA_VISIBLE_DEVICES`` (indices or UUIDs)
+    so ``nvidia-smi -i`` queries the matching physical GPU in containerized environments."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip():
+        entries = [p.strip() for p in cvd.split(",") if p.strip()]
+        if 0 <= device_id < len(entries):
+            return entries[device_id]
+    return str(device_id)
+
+
+def check_spot_gpu_health(
+    device_id: int,
+    w: int = DEFAULT_DP_WIDTH,
+    q_point: tuple[int, int] = ECCP131_Q_POINT,
+    tag: bytes = b"eccp131-v1",
+    min_power_limit_watts: float | None = None,
+) -> dict:
+    """Validate optional board power limit (`nvidia-smi` with 10s timeout & CUDA_VISIBLE_DEVICES
+    remapping) and run a full 1-CTA WarpSpec (480x12 = 5,760 walks x 64 steps) GPU vs C11
+    bit-exact self-test on `device_id` before leasing work."""
+    pwr_limit = None
+    if min_power_limit_watts is not None:
+        smi_target = _resolve_nvidia_smi_target(device_id)
+        smi_env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                smi_target,
+                "--query-gpu=power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=10.0,
+            env=smi_env,
+        ).strip()
+        pwr_limit = float(out.splitlines()[0].strip())
+        if not math.isfinite(pwr_limit) or pwr_limit < min_power_limit_watts:
+            raise RuntimeError(
+                f"GPU {device_id} ({smi_target}) power limit {pwr_limit} W is below required {min_power_limit_watts} W"
+            )
+
+    table = build_eccp131_table(q_point=q_point, tag=tag)
+    n_thr, b_thr = 480, 12  # Full 1-CTA 15+1 WarpSpec configuration (5,760 walks)
+    seeds = iter(range(10_000, 10_000 + n_thr * b_thr + 64))
+    with solver_mod.EccP131CudaSolver(
+        w=w,
+        num_threads=n_thr,
+        batch_per_thread=b_thr,
+        q_point=q_point,
+        tag=tag,
+        rng_t=seeds.__next__,
+        init_walks=True,
+        device_id=device_id,
+        track_collisions=False,
+    ) as s:
+        s.step(64, auto_replace=False)
+        sample_slots = (0, 1, 31, 32, 224, 479, 480 * 5 + 17, 480 * 6, 480 * 6 + 320, 480 * 11 + 479)
+        for idx in sample_slots:
+            st = s.get_walk_state(idx)
+            if st["steps"] < 1:
+                raise RuntimeError(f"GPU {device_id} self-test made zero progress on slot {idx}")
+            ref = replay_walk_fast(10_000 + idx, st["steps"], table, w, q_point=q_point, tag=tag)
+            if ref is None or (st["x"], st["y"], st["branch_j"]) != (ref[0], ref[1], ref[4]):
+                raise RuntimeError(f"GPU {device_id} failed bit-exact boot self-test on slot {idx}")
+        return {
+            "device_id": s.device_id,
+            "device_name": s.device_name,
+            "is_warpspec": s.is_warpspec,
+            "power_limit_watts": pwr_limit,
+        }
+
+
+class DistributedLeaseWorker:
+    """Single-GPU (or CPU-sim) lease worker with store-and-forward `.dpbin` spooling,
+    SHA-256-linked live slot checkpoints, and checkpoint-first `SIGTERM` preemption shutdown."""
+
+    def __init__(
+        self,
+        coordinator_url: str,
+        work_dir: str | Path,
+        worker_id: str | None = None,
+        auth_token: str | None = None,
+        device_id: int = 0,
+        batch_per_thread: int = 12,
+        num_threads: int | None = None,
+        steps_per_call: int = SNAP_MASK + 1,
+        lease_seeds: int | None = None,
+        checkpoint_interval_sec: float = 300.0,
+        heartbeat_interval_sec: float = 60.0,
+        spool_flush_dps: int = 64,
+        spool_flush_interval_sec: float = 2.0,
+        min_power_limit_watts: float | None = None,
+        engine_factory=None,
+        transport=None,
+        allow_insecure_http: bool = False,
+    ):
+        if type(device_id) is not int or device_id < 0:
+            raise ValueError("device_id must be an int >= 0")
+        if type(batch_per_thread) is not int or batch_per_thread < 1:
+            raise ValueError("batch_per_thread must be an int >= 1")
+        if num_threads is not None and (type(num_threads) is not int or num_threads < 1):
+            raise ValueError("num_threads must be None or an int >= 1")
+        if type(steps_per_call) is not int or steps_per_call < 1:
+            raise ValueError("steps_per_call must be an int >= 1")
+        if lease_seeds is not None and (type(lease_seeds) is not int or lease_seeds < 1):
+            raise ValueError("lease_seeds must be None or an int >= 1")
+        if isinstance(checkpoint_interval_sec, bool) or not isinstance(checkpoint_interval_sec, (int, float)) or not math.isfinite(checkpoint_interval_sec) or checkpoint_interval_sec < 0:
+            raise ValueError("checkpoint_interval_sec must be finite and >= 0")
+        if isinstance(heartbeat_interval_sec, bool) or not isinstance(heartbeat_interval_sec, (int, float)) or not math.isfinite(heartbeat_interval_sec) or heartbeat_interval_sec <= 0:
+            raise ValueError("heartbeat_interval_sec must be finite and > 0")
+        if type(spool_flush_dps) is not int or spool_flush_dps < 1:
+            raise ValueError("spool_flush_dps must be an int >= 1")
+        if isinstance(spool_flush_interval_sec, bool) or not isinstance(spool_flush_interval_sec, (int, float)) or not math.isfinite(spool_flush_interval_sec) or spool_flush_interval_sec < 0:
+            raise ValueError("spool_flush_interval_sec must be finite and >= 0")
+        if min_power_limit_watts is not None and (
+            isinstance(min_power_limit_watts, bool)
+            or not isinstance(min_power_limit_watts, (int, float))
+            or not math.isfinite(min_power_limit_watts)
+            or min_power_limit_watts <= 0
+        ):
+            raise ValueError("min_power_limit_watts must be None or finite and > 0")
+
+        self.client = CoordinatorClient(
+            coordinator_url,
+            auth_token=auth_token,
+            transport=transport,
+            allow_insecure_http=allow_insecure_http,
+        )
+        self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        host_short = _sanitize_hostname_prefix(socket.gethostname(), max_len=32)
+        raw_wid = (worker_id.strip() if worker_id else f"{host_short}-gpu{device_id}")[:128]
+        self.worker_id = CoordinatorState._validate_worker_id(raw_wid)
+        self.device_id = device_id
+        self.batch_per_thread = batch_per_thread
+        self.num_threads = num_threads
+        self.steps_per_call = steps_per_call
+        self.lease_seeds = lease_seeds
+        self.checkpoint_interval_sec = float(checkpoint_interval_sec)
+        self.heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self.spool_flush_dps = spool_flush_dps
+        self.spool_flush_interval_sec = float(spool_flush_interval_sec)
+        self.min_power_limit_watts = min_power_limit_watts
+        self.engine_factory = engine_factory
+
+        self.spooler = StoreAndForwardSpooler(self.work_dir / f"spool_gpu{device_id}", self.client)
+        self.slot_ckpt_path = self.work_dir / f"slots_gpu{device_id}.ckpt"
+        self.lease_meta_path = self.work_dir / f"lease_gpu{device_id}.json"
+        self._stop_event = threading.Event()
+        self._next_net_retry_t = 0.0
+        self._net_fail_count = 0
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def _record_net_failure(self) -> None:
+        self._net_fail_count += 1
+        delay = min(30.0, 0.5 * (2 ** min(self._net_fail_count - 1, 6)))
+        self._next_net_retry_t = time.monotonic() + delay
+
+    def _try_upload_spool_nonblocking(self) -> bool:
+        if time.monotonic() < self._next_net_retry_t:
+            return False
+        try:
+            self.spooler.flush_pending(max_retries=0)
+            self._net_fail_count = 0
+            self._next_net_retry_t = 0.0
+            return True
+        except CoordinatorHTTPError as exc:
+            if exc.status_code == 403:
+                raise
+            self._record_net_failure()
+            return False
+        except Exception:
+            self._record_net_failure()
+            return False
+
+    def _acquire_one_lease(
+        self, campaign: dict | None = None, retry_transient: bool = False
+    ) -> tuple[LeaseSeedAllocator | None, dict | None]:
+        est_walks = (self.num_threads or 81600) * self.batch_per_thread
+        if self.lease_seeds is not None:
+            req_seeds = self.lease_seeds
+        else:
+            req_seeds = max(est_walks * 8, 4096)
+            if campaign is not None:
+                if type(campaign.get("max_lease_seeds")) is int and campaign["max_lease_seeds"] >= 1:
+                    req_seeds = min(req_seeds, int(campaign["max_lease_seeds"]))
+                if (not self.client.auth_token and
+                        type(campaign.get("max_untrusted_lease_seeds")) is int and
+                        campaign["max_untrusted_lease_seeds"] >= 1):
+                    req_seeds = min(req_seeds, int(campaign["max_untrusted_lease_seeds"]))
+
+        max_attempts = 6 if retry_transient else 1
+        acq = None
+        for attempt in range(max_attempts):
+            if retry_transient and self._stop_event.is_set():
+                raise StopIteration("Worker stop requested during lease rotation")
+            try:
+                acq = self.client.acquire_lease(
+                    worker_id=self.worker_id,
+                    requested_seeds=req_seeds,
+                    gpu_info={"device_id": self.device_id},
+                )
+                break
+            except CoordinatorHTTPError as exc:
+                is_transient = exc.status_code in (408, 429) or exc.status_code >= 500
+                if not retry_transient or not is_transient or attempt + 1 >= max_attempts:
+                    raise
+                delay = min(8.0, 0.25 * (2 ** attempt))
+                if self._stop_event.wait(delay):
+                    raise StopIteration("Worker stop requested during lease rotation") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if not retry_transient or attempt + 1 >= max_attempts:
+                    raise
+                delay = min(8.0, 0.25 * (2 ** attempt))
+                if self._stop_event.wait(delay):
+                    raise StopIteration("Worker stop requested during lease rotation") from exc
+
+        if acq is None or acq.get("solved") or acq.get("lease") is None:
+            self.spooler.campaign_solved = True
+            return None, (acq.get("campaign") if isinstance(acq, dict) else campaign)
+        return LeaseSeedAllocator(acq["lease"]), acq["campaign"]
+
+    def _release_saved_leases_best_effort(self, entries) -> None:
+        for entry in entries:
+            try:
+                self.client.release(
+                    lease_id=entry["lease_id"],
+                    lease_token=entry["lease_token"],
+                    seed_cursor=int(entry["cursor"]),
+                )
+            except Exception:
+                pass
+
+    def _try_resume_saved_leases(self, campaign: dict) -> tuple[MultiLeaseSeedAllocator | None, bool]:
+        if not (self.lease_meta_path.exists() and self.slot_ckpt_path.exists()):
+            return None, False
+        try:
+            doc = json.loads(self.lease_meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            self._clear_worker_checkpoint()
+            return None, False
+
+        raw_leases = doc.get("leases")
+        if (doc.get("cfg_digest_hex") != campaign["cfg_digest_hex"] or
+                not isinstance(raw_leases, list) or not raw_leases):
+            self._release_saved_leases_best_effort(raw_leases if isinstance(raw_leases, list) else ())
+            self._clear_worker_checkpoint()
+            return None, False
+
+        # Verify cryptographic SHA-256 link between lease_gpu{id}.json and slots_gpu{id}.ckpt
+        # to detect a torn crash between the two checkpoint writes!
+        exp_ckpt_sha = doc.get("slot_ckpt_sha256")
+        if not isinstance(exp_ckpt_sha, str) or not hmac.compare_digest(
+            _sha256_file(self.slot_ckpt_path), exp_ckpt_sha
+        ):
+            self._release_saved_leases_best_effort(raw_leases)
+            self._clear_worker_checkpoint()
+            return None, False
+
+        restored: list[LeaseSeedAllocator] = []
+        for entry in raw_leases:
+            hb = None
+            for attempt in range(3):
+                try:
+                    hb = self.client.heartbeat(
+                        lease_id=entry["lease_id"],
+                        lease_token=entry["lease_token"],
+                        seed_cursor=int(entry["cursor"]),
+                        steps_delta=0,
+                    )
+                    break
+                except CoordinatorHTTPError as exc:
+                    if exc.status_code in (403, 404, 409):
+                        # Terminal lease expiry/revocation: discard stale slot checkpoint cleanly
+                        self._release_saved_leases_best_effort(raw_leases)
+                        self._clear_worker_checkpoint()
+                        return None, False
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.25 * (2 ** attempt))
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.25 * (2 ** attempt))
+
+            if hb is None or hb.get("solved"):
+                if hb is not None and hb.get("solved"):
+                    self.spooler.campaign_solved = True
+                return None, False
+            alloc = LeaseSeedAllocator(
+                {
+                    "lease_id": entry["lease_id"],
+                    "lease_token": entry["lease_token"],
+                    "seed_lo": int(entry["seed_lo"]),
+                    "seed_hi": int(entry["seed_hi"]),
+                    "confirmed_cursor": max(int(entry["cursor"]), int(hb["confirmed_cursor"])),
+                    "max_batch_dps": int(entry.get("max_batch_dps", 4096)),
+                    "exhausted_steps_anchor": entry.get("exhausted_steps_anchor"),
+                }
+            )
+            seq_init = max(int(entry.get("last_batch_seq", 0)), int(hb.get("last_batch_seq", 0)))
+            self.spooler.set_lease_initial_seq(alloc.lease_id, seq_init)
+            restored.append(alloc)
+
+        multi = MultiLeaseSeedAllocator(
+            restored,
+            lambda: self._acquire_one_lease(campaign=campaign, retry_transient=True)[0],
+        )
+        multi.per_slot_steps_executed = int(doc.get("per_slot_steps_executed", 0))
+        return multi, True
+
+    def _save_worker_checkpoint(self, solver, multi: MultiLeaseSeedAllocator, cfg_digest_hex: str) -> None:
+        solver.save_slot_checkpoint(self.slot_ckpt_path)
+        ckpt_sha = _sha256_file(self.slot_ckpt_path)
+        leases_payload = [
+            l_obj.to_dict(last_batch_seq=self.spooler._seq_by_lease.get(l_obj.lease_id, 0))
+            for l_obj in multi.leases
+        ]
+        _atomic_write_json(
+            self.lease_meta_path,
+            {
+                "version": 3,
+                "cfg_digest_hex": cfg_digest_hex,
+                "slot_ckpt_sha256": ckpt_sha,
+                "per_slot_steps_executed": multi.per_slot_steps_executed,
+                "leases": leases_payload,
+                "saved_at_unix": time.time(),
+            },
+            mode=0o600,
+            compact=True,
+        )
+
+    def _clear_worker_checkpoint(self) -> None:
+        self.lease_meta_path.unlink(missing_ok=True)
+        self.slot_ckpt_path.unlink(missing_ok=True)
+
+    def _retire_drained_leases(self, engine, multi: MultiLeaseSeedAllocator, max_steps: int) -> None:
+        """Release any exhausted older leases once zero GPU/CPU slots still carry their seeds."""
+        if len(multi.leases) <= 1 or time.monotonic() < self._next_net_retry_t:
+            return
+        if not self._try_upload_spool_nonblocking():
+            return
+        kept: list[LeaseSeedAllocator] = []
+        for idx, l_obj in enumerate(multi.leases):
+            is_last = idx == len(multi.leases) - 1
+            if is_last or l_obj.remaining > 0:
+                kept.append(l_obj)
+                continue
+            drained = False
+            if hasattr(engine, "has_active_seed_in_range"):
+                drained = not engine.has_active_seed_in_range(l_obj.seed_lo, l_obj.seed_hi)
+            elif l_obj.exhausted_steps_anchor is not None:
+                drained = (multi.per_slot_steps_executed - l_obj.exhausted_steps_anchor) >= max_steps
+            if drained:
+                try:
+                    self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
+                except Exception:
+                    pass
+            else:
+                kept.append(l_obj)
+        multi.leases = kept
+
+    def _build_engine(self, campaign: dict, rng_t, init_walks: bool):
+        w = int(campaign["w"])
+        max_steps = int(campaign["max_steps"])
+        q_point = (int(campaign["q_point_x_hex"], 16), int(campaign["q_point_y_hex"], 16))
+        tag = bytes.fromhex(campaign["tag_hex"])
+        if self.engine_factory is not None:
+            return self.engine_factory(
+                w=w,
+                num_threads=self.num_threads,
+                batch_per_thread=self.batch_per_thread,
+                max_len=max_steps,
+                q_point=q_point,
+                tag=tag,
+                rng_t=rng_t,
+                init_walks=init_walks,
+                device_id=self.device_id,
+            )
+        return solver_mod.EccP131CudaSolver(
+            w=w,
+            num_threads=self.num_threads,
+            batch_per_thread=self.batch_per_thread,
+            max_len=max_steps,
+            q_point=q_point,
+            tag=tag,
+            rng_t=rng_t,
+            init_walks=init_walks,
+            device_id=self.device_id,
+            track_collisions=False,
+        )
+
+    def _spool_harvested_dps(
+        self,
+        dps: list[dict],
+        multi: MultiLeaseSeedAllocator,
+        unreported_steps: int,
+        try_upload: bool = True,
+    ) -> int:
+        if not dps:
+            return unreported_steps
+        by_lease: dict[str, tuple[LeaseSeedAllocator, list[dict]]] = {}
+        for dp in dps:
+            owner = multi.find_lease_for_seed(dp["t"])
+            if owner is None:
+                # Never misattribute a DP to an unrelated lease (prevents false code=-3 strike!)
+                continue
+            pair = by_lease.get(owner.lease_id)
+            if pair is None:
+                by_lease[owner.lease_id] = (owner, [dp])
+            else:
+                pair[1].append(dp)
+        if not by_lease:
+            return unreported_steps
+        sent_steps = min(unreported_steps, MAX_STEPS_DELTA)
+        rem_steps = unreported_steps - sent_steps
+        first_group = True
+        for owner, grp_dps in by_lease.values():
+            self.spooler.enqueue_dps(
+                lease_id=owner.lease_id,
+                lease_token=owner.lease_token,
+                dps=grp_dps,
+                seed_cursor=owner.cursor,
+                steps_delta=sent_steps if first_group else 0,
+                max_batch_dps=owner.max_batch_dps,
+            )
+            first_group = False
+        if try_upload:
+            self._try_upload_spool_nonblocking()
+        return rem_steps
+
+    def run(self, max_batches: int | None = None, release_on_stop: bool = False) -> dict:
+        """Run the continuous lease-walk-spool loop until solved, stopped (`SIGTERM`), or `max_batches`."""
+        st0 = None
+        for attempt in range(4):
+            try:
+                st0 = self.client.status()
+                break
+            except Exception:
+                if attempt == 3 or self._stop_event.is_set():
+                    raise
+                time.sleep(0.5 * (2 ** attempt))
+        if st0 is None or st0.get("solved"):
+            return {"solved": True, "batches_ran": 0, "uploaded_dps": 0}
+        campaign = st0["campaign"]
+        q_point = (int(campaign["q_point_x_hex"], 16), int(campaign["q_point_y_hex"], 16))
+        tag = bytes.fromhex(campaign["tag_hex"])
+
+        if self.engine_factory is None:
+            check_spot_gpu_health(
+                device_id=self.device_id,
+                w=int(campaign["w"]),
+                q_point=q_point,
+                tag=tag,
+                min_power_limit_watts=self.min_power_limit_watts,
+            )
+
+        try:
+            self.spooler.flush_pending()
+        except Exception:
+            pass
+        if self.spooler.campaign_solved:
+            return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+
+        batches_ran = 0
+        multi, resumed = self._try_resume_saved_leases(campaign)
+        if self.spooler.campaign_solved:
+            return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+        if multi is None:
+            self._clear_worker_checkpoint()
+            first_lease, camp_new = self._acquire_one_lease(campaign=campaign)
+            if first_lease is None or self.spooler.campaign_solved:
+                return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+            if camp_new is not None:
+                campaign = camp_new
+            multi = MultiLeaseSeedAllocator(
+                [first_lease],
+                lambda: self._acquire_one_lease(campaign=campaign, retry_transient=True)[0],
+            )
+            resumed = False
+
+        max_steps = int(campaign["max_steps"])
+        if resumed:
+            try:
+                engine_ctx = self._build_engine(campaign, rng_t=multi, init_walks=False)
+                engine_ctx.load_slot_checkpoint(self.slot_ckpt_path)
+            except (ValueError, OSError):
+                # Incompatible slot grid (e.g. changed --batch-per-thread): release & start clean
+                try:
+                    engine_ctx.close()
+                except Exception:
+                    pass
+                for l_obj in multi.leases:
+                    try:
+                        self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
+                    except Exception:
+                        pass
+                self._clear_worker_checkpoint()
+                first_lease, _ = self._acquire_one_lease(campaign=campaign)
+                if first_lease is None or self.spooler.campaign_solved:
+                    return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+                multi = MultiLeaseSeedAllocator(
+                    [first_lease],
+                    lambda: self._acquire_one_lease(campaign=campaign, retry_transient=True)[0],
+                )
+                engine_ctx = self._build_engine(campaign, rng_t=multi, init_walks=True)
+        else:
+            engine_ctx = self._build_engine(campaign, rng_t=multi, init_walks=True)
+
+        with engine_ctx as engine:
+            last_ckpt_t = time.monotonic()
+            last_hb_t = time.monotonic()
+            last_spool_t = time.monotonic()
+            unreported_steps = 0
+            staged_dps: list[dict] = []
+
+            def _flush_staged_dps(try_upload: bool = True) -> None:
+                nonlocal unreported_steps, last_spool_t
+                if staged_dps:
+                    batch_out = list(staged_dps)
+                    staged_dps.clear()
+                    unreported_steps = self._spool_harvested_dps(
+                        batch_out, multi, unreported_steps, try_upload=try_upload
+                    )
+                    last_spool_t = time.monotonic()
+
+            try:
+                while not self._stop_event.is_set() and not self.spooler.campaign_solved:
+                    if max_batches is not None and batches_ran >= max_batches:
+                        break
+
+                    prev_steps = engine.steps_done
+                    stopped_by_exhaustion = False
+                    try:
+                        dps = engine.step(self.steps_per_call, auto_replace=True)
+                    except StopIteration:
+                        dps = engine.pop_pending_dps() if hasattr(engine, "pop_pending_dps") else []
+                        stopped_by_exhaustion = True
+                    except BaseException:
+                        err_dps = engine.pop_pending_dps() if hasattr(engine, "pop_pending_dps") else []
+                        if err_dps:
+                            staged_dps.extend(err_dps)
+                        unreported_steps += max(0, engine.steps_done - prev_steps)
+                        _flush_staged_dps(try_upload=False)
+                        raise
+
+                    multi.per_slot_steps_executed += self.steps_per_call
+                    step_delta = max(0, engine.steps_done - prev_steps)
+                    unreported_steps += step_delta
+                    batches_ran += 1
+
+                    if dps:
+                        staged_dps.extend(dps)
+                    now_m = time.monotonic()
+                    if staged_dps and (
+                        stopped_by_exhaustion
+                        or len(staged_dps) >= self.spool_flush_dps
+                        or (now_m - last_spool_t) >= self.spool_flush_interval_sec
+                        or len(multi.leases) > 1
+                    ):
+                        _flush_staged_dps(try_upload=True)
+                    if stopped_by_exhaustion:
+                        break
+
+                    self._retire_drained_leases(engine, multi, max_steps)
+
+                    now_m = time.monotonic()
+                    if (now_m - last_hb_t) >= self.heartbeat_interval_sec and now_m >= self._next_net_retry_t:
+                        _flush_staged_dps(try_upload=False)
+                        self._try_upload_spool_nonblocking()
+                        alive_leases: list[LeaseSeedAllocator] = []
+                        expired_leases: list[LeaseSeedAllocator] = []
+                        hb_aborted = False
+                        cur_list = list(multi.leases)
+                        for idx_l, l_obj in enumerate(cur_list):
+                            s_rep = min(unreported_steps, MAX_STEPS_DELTA) if idx_l == len(cur_list) - 1 else 0
+                            try:
+                                hb = self.client.heartbeat(
+                                    l_obj.lease_id,
+                                    l_obj.lease_token,
+                                    seed_cursor=l_obj.cursor,
+                                    steps_delta=s_rep,
+                                )
+                                if s_rep:
+                                    unreported_steps -= s_rep
+                                self._net_fail_count = 0
+                                self._next_net_retry_t = 0.0
+                                alive_leases.append(l_obj)
+                                if hb.get("solved"):
+                                    self.spooler.campaign_solved = True
+                            except CoordinatorHTTPError as exc:
+                                if exc.status_code == 403:
+                                    raise
+                                if exc.status_code in (404, 409):
+                                    # Lease expired/revoked on coordinator: drop it and evict its in-flight slots!
+                                    expired_leases.append(l_obj)
+                                    continue
+                                self._record_net_failure()
+                                alive_leases.extend(cur_list[idx_l:])
+                                hb_aborted = True
+                                break
+                            except Exception:
+                                self._record_net_failure()
+                                alive_leases.extend(cur_list[idx_l:])
+                                hb_aborted = True
+                                break
+                        if not hb_aborted:
+                            if not alive_leases and not self.spooler.campaign_solved and not self._stop_event.is_set():
+                                repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
+                                if repl_l is None:
+                                    self.spooler.campaign_solved = True
+                                else:
+                                    alive_leases.append(repl_l)
+                            multi.leases = alive_leases
+                            if expired_leases and not self.spooler.campaign_solved and not self._stop_event.is_set():
+                                exp_ranges = [(exp_l.seed_lo, exp_l.seed_hi) for exp_l in expired_leases]
+                                if hasattr(engine, "replace_active_seeds_in_ranges"):
+                                    try:
+                                        engine.replace_active_seeds_in_ranges(exp_ranges)
+                                    except StopIteration:
+                                        pass
+                                elif hasattr(engine, "replace_active_seeds_in_range"):
+                                    for exp_lo, exp_hi in exp_ranges:
+                                        try:
+                                            engine.replace_active_seeds_in_range(exp_lo, exp_hi)
+                                        except StopIteration:
+                                            break
+                        last_hb_t = time.monotonic()
+
+                    now_m = time.monotonic()
+                    if (now_m - last_ckpt_t) >= self.checkpoint_interval_sec and not self.spooler.campaign_solved:
+                        _flush_staged_dps(try_upload=False)
+                        self._save_worker_checkpoint(engine, multi, campaign["cfg_digest_hex"])
+                        last_ckpt_t = now_m
+            finally:
+                # Preemption & mid-run error durability order:
+                # 1. Spool any staged in-RAM DPs and save volatile GPU walk slots to local disk FIRST!
+                # 2. Best-effort flush spooled .dpbin segments and heartbeat/release leases.
+                try:
+                    _flush_staged_dps(try_upload=False)
+                except Exception:
+                    if sys.exc_info()[0] is None:
+                        raise
+
+                engine_alive = getattr(engine, "ctx", True) is not None
+                if engine_alive and not self.spooler.campaign_solved and not release_on_stop:
+                    try:
+                        self._save_worker_checkpoint(engine, multi, campaign["cfg_digest_hex"])
+                    except Exception:
+                        if sys.exc_info()[0] is None:
+                            raise
+
+                try:
+                    self.spooler.flush_pending(max_retries=1)
+                except CoordinatorHTTPError as exc:
+                    if exc.status_code == 403 and sys.exc_info()[0] is None:
+                        raise
+                except Exception:
+                    pass
+
+                if not self.spooler.campaign_solved:
+                    if release_on_stop:
+                        for l_obj in multi.leases:
+                            try:
+                                self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
+                            except Exception:
+                                pass
+                        self._clear_worker_checkpoint()
+                    else:
+                        for idx_l, l_obj in enumerate(multi.leases):
+                            s_rep = min(unreported_steps, MAX_STEPS_DELTA) if idx_l == len(multi.leases) - 1 else 0
+                            try:
+                                self.client.heartbeat(
+                                    l_obj.lease_id,
+                                    l_obj.lease_token,
+                                    seed_cursor=l_obj.cursor,
+                                    steps_delta=s_rep,
+                                )
+                                if s_rep:
+                                    unreported_steps -= s_rep
+                            except Exception:
+                                pass
+
+        return {
+            "solved": self.spooler.campaign_solved,
+            "stopped": self._stop_event.is_set(),
+            "batches_ran": batches_ran,
+            "uploaded_dps": self.spooler.uploaded_dps,
+        }
+
+
+def parse_gpu_targets(gpus_spec: str) -> list[int]:
+    spec = gpus_spec.strip().lower()
+    if spec == "all":
+        n = eccp131_cuda_device_count()
+        if n <= 0:
+            raise RuntimeError("No CUDA devices detected (`--gpus all`)")
+        return list(range(n))
+    ids: list[int] = []
+    for part in spec.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        gid = int(p)
+        if gid < 0:
+            raise ValueError(f"Negative GPU index {gid}")
+        if gid not in ids:
+            ids.append(gid)
+    if not ids:
+        raise ValueError(f"No GPU indices parsed from {gpus_spec!r}")
+    return ids
+
+
+def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
+    gpu_ids = parse_gpu_targets(args.gpus)
+    auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
+
+    if len(gpu_ids) == 1:
+        worker = DistributedLeaseWorker(
+            coordinator_url=args.coordinator,
+            work_dir=args.work_dir,
+            worker_id=args.worker_id,
+            auth_token=auth_token,
+            device_id=gpu_ids[0],
+            batch_per_thread=args.batch_per_thread,
+            num_threads=args.num_threads,
+            steps_per_call=args.steps_per_call,
+            lease_seeds=args.lease_seeds,
+            checkpoint_interval_sec=args.checkpoint_interval_sec,
+            heartbeat_interval_sec=args.heartbeat_interval_sec,
+            min_power_limit_watts=args.min_power_limit_watts,
+            allow_insecure_http=args.allow_insecure_http,
+        )
+
+        def _handle_sig(_signum, _frame):
+            worker.request_stop()
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+        res = worker.run(release_on_stop=args.release_on_stop)
+        print(json.dumps(res), flush=True)
+        return 0 if (res.get("solved") or res.get("stopped")) else 2
+
+    # Multi-GPU host: spawn 1 isolated child worker process per GPU and forward SIGTERM/SIGINT
+    procs: dict[int, subprocess.Popen] = {}
+    stopping = False
+    forced_kill = False
+    child_env = dict(os.environ)
+    # Strip any operator admin secret before spawning worker child processes
+    child_env.pop("ECCP131_ADMIN_TOKEN", None)
+    if auth_token:
+        child_env["ECCP131_AUTH_TOKEN"] = auth_token
+
+    def _spawn_for_gpu(gid: int) -> subprocess.Popen:
+        prefix = (
+            args.worker_id.strip()[:112]
+            if args.worker_id
+            else _sanitize_hostname_prefix(socket.gethostname(), max_len=28)
+        ) or "node"
+        wid = f"{prefix}-gpu{gid}"
+        cmd = [
+            sys.executable,
+            "-O",
+            "-u",
+            str(Path(__file__).resolve()),
+            "worker",
+            "--coordinator",
+            args.coordinator,
+            "--work-dir",
+            str(Path(args.work_dir) / f"gpu_{gid}"),
+            "--gpus",
+            str(gid),
+            "--worker-id",
+            wid,
+            "--batch-per-thread",
+            str(args.batch_per_thread),
+            "--steps-per-call",
+            str(args.steps_per_call),
+            "--checkpoint-interval-sec",
+            str(args.checkpoint_interval_sec),
+            "--heartbeat-interval-sec",
+            str(args.heartbeat_interval_sec),
+        ]
+        if args.num_threads is not None:
+            cmd.extend(["--num-threads", str(args.num_threads)])
+        if args.lease_seeds is not None:
+            cmd.extend(["--lease-seeds", str(args.lease_seeds)])
+        if args.min_power_limit_watts is not None:
+            cmd.extend(["--min-power-limit-watts", str(args.min_power_limit_watts)])
+        if args.release_on_stop:
+            cmd.append("--release-on-stop")
+        if args.allow_insecure_http:
+            cmd.append("--allow-insecure-http")
+        return subprocess.Popen(cmd, env=child_env)
+
+    def _forward_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+        for p in list(procs.values()):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+
+    client = CoordinatorClient(
+        args.coordinator,
+        auth_token=auth_token,
+        allow_insecure_http=args.allow_insecure_http,
+    )
+    signal.signal(signal.SIGTERM, _forward_stop)
+    signal.signal(signal.SIGINT, _forward_stop)
+
+    try:
+        for gid in gpu_ids:
+            if stopping:
+                break
+            procs[gid] = _spawn_for_gpu(gid)
+
+        while not stopping:
+            time.sleep(2.0)
+            solved_now = False
+            try:
+                solved_now = bool(client.status().get("solved"))
+            except Exception:
+                pass
+            if solved_now:
+                _forward_stop(signal.SIGTERM, None)
+                break
+            for gid, proc in list(procs.items()):
+                rc = proc.poll()
+                if rc is not None and not stopping:
+                    if rc == 0:
+                        try:
+                            if client.status().get("solved"):
+                                _forward_stop(signal.SIGTERM, None)
+                                break
+                        except Exception:
+                            pass
+                    time.sleep(2.0)
+                    if not stopping:
+                        procs[gid] = _spawn_for_gpu(gid)
+    finally:
+        # Ensure all live child GPU processes receive graceful SIGTERM before waiting the 15s budget
+        for proc in procs.values():
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+        # Wait across all child GPU processes concurrently against a shared 15s preemption budget
+        deadline = time.monotonic() + 15.0
+        for proc in procs.values():
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                pass
+        for proc in procs.values():
+            if proc.poll() is None:
+                forced_kill = True
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    return 1 if forced_kill else 0
+
+
+def _run_coordinator_cli(args: argparse.Namespace) -> int:
+    auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
+    admin_token = args.admin_token or os.environ.get("ECCP131_ADMIN_TOKEN")
+    is_loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and auth_token is None and not args.public_workers:
+        raise ValueError(
+            f"Refusing to bind unauthenticated coordinator to non-loopback host {args.host!r} "
+            "without --auth-token (or ECCP131_AUTH_TOKEN) or explicit --public-workers"
+        )
+    allow_public = bool(args.public_workers) or (is_loopback and auth_token is None)
+
+    with CoordinatorState(
+        data_dir=args.data_dir,
+        w=args.w,
+        auth_token=auth_token,
+        admin_token=admin_token,
+        allow_public_workers=allow_public,
+        base_seed=args.base_seed,
+        default_lease_seeds=args.lease_seeds,
+        max_lease_seeds=max(args.lease_seeds, args.max_lease_seeds),
+        lease_ttl_sec=args.lease_ttl_sec,
+        max_batch_dps=args.max_batch_dps,
+        audit_samples_untrusted=args.audit_samples_untrusted,
+        audit_rate_untrusted=args.audit_rate_untrusted,
+        audit_samples_trusted=args.audit_samples_trusted,
+        sync_audit_max_steps=args.sync_audit_max_steps,
+        hot_cache_slots=args.hot_cache_slots,
+    ) as coord:
+        srv = CoordinatorHTTPServer(
+            (args.host, args.port),
+            coord,
+            trust_proxy_headers=bool(args.trust_proxy_headers),
+        )
+        stop_once = threading.Event()
+
+        def _shutdown_sig(_signum, _frame):
+            if not stop_once.is_set():
+                stop_once.set()
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _shutdown_sig)
+        signal.signal(signal.SIGINT, _shutdown_sig)
+
+        host_b, port_b = srv.server_address[:2]
+        host_fmt = f"[{host_b}]" if ":" in str(host_b) else str(host_b)
+        print(
+            f"ECCp-131 Coordinator listening on http://{host_fmt}:{port_b} | "
+            f"w={args.w} | public_workers={allow_public} | total_dps={coord.store.total_records}",
+            flush=True,
+        )
+        try:
+            srv.serve_forever(poll_interval=0.25)
+        finally:
+            srv.server_close()
+            coord.flush_background_tasks()
+            coord.store.scan_dirty_shards(force=True, wait_collisions=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Distributed coordinator & multi-GPU worker daemon for Certicom ECCp-131")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ap_c = sub.add_parser("coordinator", help="Run the central DP collision & seed-lease coordinator")
+    ap_c.add_argument("--data-dir", required=True, help="Persistent directory for archive.dpbin, 256 radix shards, and lease state")
+    ap_c.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    ap_c.add_argument("--port", type=int, default=13100, help="TCP port (default: 13100)")
+    ap_c.add_argument("--w", type=int, default=DEFAULT_DP_WIDTH, help=f"Distinguished-point width (default: {DEFAULT_DP_WIDTH})")
+    ap_c.add_argument("--auth-token", default=None, help="Bearer token for trusted private fleet workers (or set ECCP131_AUTH_TOKEN)")
+    ap_c.add_argument("--admin-token", default=None, help="Explicit Bearer token required to reveal solution_hex over HTTP GET /api/v1/status (or set ECCP131_ADMIN_TOKEN)")
+    ap_c.add_argument("--public-workers", action="store_true", help="Allow unauthenticated public contributors with C11 spot-replay auditing")
+    ap_c.add_argument("--trust-proxy-headers", action="store_true", help="Trust X-Forwarded-For / X-Real-IP from loopback reverse proxies (127.0.0.1 / ::1)")
+    ap_c.add_argument("--base-seed", type=int, default=1, help="Initial 64-bit walk seed offset (default: 1)")
+    ap_c.add_argument("--lease-seeds", type=int, default=1 << 22, help="Default seeds allocated per lease (default: 4,194,304)")
+    ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")
+    ap_c.add_argument("--lease-ttl-sec", type=float, default=1800.0, help="Lease expiration TTL in seconds without heartbeat (default: 1800)")
+    ap_c.add_argument("--max-batch-dps", type=int, default=4096, help="Maximum DPs per HTTP submission batch (default: 4096)")
+    ap_c.add_argument("--audit-samples-untrusted", type=int, default=2, help="Minimum C11 walk-replay spot audits per untrusted batch (default: 2)")
+    ap_c.add_argument("--audit-rate-untrusted", type=float, default=0.02, help="Fractional C11 spot-audit rate on untrusted batches (default: 0.02)")
+    ap_c.add_argument("--audit-samples-trusted", type=int, default=0, help="C11 spot audits per trusted private-fleet batch (default: 0)")
+    ap_c.add_argument("--sync-audit-max-steps", type=int, default=500_000, help="Max walk steps audited synchronously on HTTP thread before deferring to background audit worker (default: 500000)")
+    ap_c.add_argument("--hot-cache-slots", type=int, default=1 << 20, help="Power-of-two entries in 16 B/entry hot RAM collision cache (default: 1,048,576 = 16 MiB)")
+
+    ap_w = sub.add_parser("worker", help="Run single- or multi-GPU distributed lease worker")
+    ap_w.add_argument("--coordinator", required=True, help="Coordinator base URL (e.g. https://coord.example.com or http://127.0.0.1:13100)")
+    ap_w.add_argument("--work-dir", required=True, help="Local directory for .dpbin spool and live GPU slot checkpoints")
+    ap_w.add_argument("--gpus", default="all", help="Comma-separated CUDA device IDs or 'all' (default: all)")
+    ap_w.add_argument("--worker-id", default=None, help="Worker identifier prefix (default: <hostname>-gpu<id>)")
+    ap_w.add_argument("--auth-token", default=None, help="Bearer token for private fleet authentication (or set ECCP131_AUTH_TOKEN)")
+    ap_w.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
+    ap_w.add_argument("--num-threads", type=int, default=None, help="Override GPU walker thread count")
+    ap_w.add_argument("--steps-per-call", type=int, default=SNAP_MASK + 1, help=f"Steps per GPU launch batch (default: {SNAP_MASK + 1})")
+    ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")
+    ap_w.add_argument("--checkpoint-interval-sec", type=float, default=300.0, help="Rolling GPU slot checkpoint interval in seconds (default: 300)")
+    ap_w.add_argument("--heartbeat-interval-sec", type=float, default=60.0, help="Coordinator lease heartbeat interval in seconds (default: 60)")
+    ap_w.add_argument("--min-power-limit-watts", type=float, default=None, help="Require GPU power limit >= watts at boot (e.g. 580 for 600W RTX 5090)")
+    ap_w.add_argument("--release-on-stop", action="store_true", help="Release unused lease seeds to coordinator on stop instead of saving for local resume")
+    ap_w.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// coordinator URLs on trusted private WireGuard/VPC links")
+
+    ap_s = sub.add_parser("status", help="Query coordinator campaign status")
+    ap_s.add_argument("--coordinator", required=True, help="Coordinator base URL")
+    ap_s.add_argument("--auth-token", default=None, help="Optional admin Bearer token (prefer ECCP131_ADMIN_TOKEN env var to keep secrets out of process argv)")
+    ap_s.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// coordinator URLs on trusted private links")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "coordinator":
+        return _run_coordinator_cli(args)
+    if args.cmd == "worker":
+        return run_multi_gpu_supervisor(args)
+    if args.cmd == "status":
+        tok = args.auth_token or os.environ.get("ECCP131_ADMIN_TOKEN") or os.environ.get("ECCP131_AUTH_TOKEN")
+        st = CoordinatorClient(
+            args.coordinator, auth_token=tok, allow_insecure_http=args.allow_insecure_http
+        ).status()
+        print(json.dumps(st, indent=2, sort_keys=True))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
