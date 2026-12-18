@@ -9,6 +9,8 @@ __pycache__/
 .env.*
 !.env.example
 *.jsonl
+*.dpbin
+*.ckpt
 *.log
 .venv/
 build/

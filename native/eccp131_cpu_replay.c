@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define ECCP131_CPU_REPLAY_ABI_VERSION 4u
+#define ECCP131_CPU_REPLAY_ABI_VERSION 5u
 
 static const uint32_t MASK28      = 0x0fffffffu;
 static const uint32_t MASK30      = 0x3fffffffu;
@@ -493,6 +493,8 @@ static inline uint64_t snap_tag28(u140m x, uint32_t j) {
 }
 
 static inline uint32_t branch_index28(u140m x_m, uint32_t w) {
+    if (w == 28u) return x_m.v[1] & TABLE_MASK;
+    if (w == 32u) return (x_m.v[1] >> 4) & TABLE_MASK;
     uint64_t lo = u140_lo64(x_m);
     uint64_t hi = (uint64_t)(x_m.v[2] >> 8) | ((uint64_t)x_m.v[3] << 20) | ((uint64_t)x_m.v[4] << 48);
     uint64_t shifted = (lo >> w) | (hi << (64u - w));

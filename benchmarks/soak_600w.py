@@ -4,7 +4,8 @@
 Runs 5 minutes of thermal pre-warm followed by 5 minutes of timed steady-state
 production walking (default: 81,600 x B=12 = 979,200 distinct derive_start walks
 on RTX 5090) with live on-GPU Shamir DP refills, on-GPU canonical cycle escapes,
-and AsyncDpSink JSONL checkpointing, while streaming continuous in-flight
+and AsyncDpSink binary .dpbin (or JSONL) checkpointing plus live GPU walk-slot
+checkpoint round-trip verification, while streaming continuous in-flight
 nvidia-smi telemetry (-l 2) from a background reader thread so GPU dispatch is
 never stalled.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -93,25 +95,30 @@ class SmiMonitor:
 
 
 def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
-             batch_per_thread: int = 12) -> None:
-    if prewarm_sec <= 0.0 or measure_sec <= 0.0:
-        raise ValueError("prewarm_sec and measure_sec must be > 0")
+             batch_per_thread: int = 12, w: int = m.DEFAULT_DP_WIDTH,
+             dp_format: str = "binary") -> None:
+    if not math.isfinite(prewarm_sec) or not math.isfinite(measure_sec) or prewarm_sec <= 0.0 or measure_sec <= 0.0:
+        raise ValueError("prewarm_sec and measure_sec must be finite and > 0")
+    if dp_format not in ("binary", "jsonl"):
+        raise ValueError("dp_format must be 'binary' or 'jsonl'")
     table = m.build_eccp131_table()
-    w = 32
     k_steps = m.SNAP_MASK + 1
+    ext = "dpbin" if dp_format == "binary" else "jsonl"
 
     with tempfile.TemporaryDirectory(prefix="eccp131_soak_") as tmpdir:
-        ckpt_path = os.path.join(tmpdir, "production_soak_dps.jsonl")
+        ckpt_path = os.path.join(tmpdir, f"production_soak_dps.{ext}")
+        slot_ckpt_path = os.path.join(tmpdir, "production_soak_slots.ckpt")
         p0, temp0, clk0, pst0 = sample_smi_once()
         t_init0 = time.perf_counter()
-        with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path, track_collisions=False) as sink:
+        with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path,
+                           track_collisions=False, checkpoint_format=dp_format) as sink:
             with m.EccP131CudaSolver(w=w, batch_per_thread=batch_per_thread,
                                      init_walks=True, dp_sink=sink) as s:
                 init_dt = time.perf_counter() - t_init0
                 print("=== ECCp-131 10-Minute Sustained 600 W Production Soak ===", flush=True)
                 print(
                     f"Device: {s.device_name} | Mode: {'WarpSpec 15+1 M=3' if s.is_warpspec else 'General'} | "
-                    f"Grid: {s.num_threads}t x B={s.batch_per_thread} = {s.total_walks:,} distinct walks | "
+                    f"w={w} ({dp_format}) | Grid: {s.num_threads}t x B={s.batch_per_thread} = {s.total_walks:,} distinct walks | "
                     f"Init: {init_dt:.2f}s | Pre-run: {p0:.1f}W, {temp0}C, {clk0}MHz ({pst0})",
                     flush=True,
                 )
@@ -170,7 +177,7 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                             print(
                                 f"[{phase_name} min {m_idx}/{n_mins}] "
                                 f"{rate_b:6.3f} B raw/s ({equiv_b:6.3f} B equiv/s) | "
-                                f"active={act_pct:.3f}% | DPs={m_dps:4d} (exp {m_steps / (1 << 32):.1f}) | "
+                                f"active={act_pct:.3f}% | DPs={m_dps:5d} (exp {m_steps / (1 << w):.1f}) | "
                                 f"escapes={m_esc:,} | {avg_pw:6.2f} W | {avg_tp:4.1f} C | {avg_ck:6.1f} MHz",
                                 flush=True,
                             )
@@ -191,7 +198,7 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                             "max_rate_b": max(min_rates),
                             "act_pct": tot_act,
                             "dps": phase_dps,
-                            "exp_dps": tot_steps / float(1 << 32),
+                            "exp_dps": tot_steps / float(1 << w),
                             "escapes": tot_esc,
                             "avg_pwr": sum(all_pwrs) / len(all_pwrs),
                             "min_pwr": min(all_pwrs),
@@ -213,24 +220,50 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                     )
                     meas = run_phase("MEASURE", measure_sec)
                     sink.flush()
+                    t_ck0 = time.perf_counter()
+                    s.save_slot_checkpoint(slot_ckpt_path)
+                    save_ms = (time.perf_counter() - t_ck0) * 1000.0
+                    st_probe = s.get_walk_state(0)
+                    # Mutate slot 0 before reload so load_slot_checkpoint genuinely verifies
+                    # both pending-patch clearing and H2D device buffer restoration.
+                    s.set_slot_raw(0, m.ECCP131_P_POINT[0], m.ECCP131_P_POINT[1],
+                                   seed_t=st_probe["t"] ^ 1, steps=0, active=0)
+                    t_ld0 = time.perf_counter()
+                    s.load_slot_checkpoint(slot_ckpt_path)
+                    load_ms = (time.perf_counter() - t_ld0) * 1000.0
+                    if s.get_walk_state(0) != st_probe:
+                        raise RuntimeError("Slot checkpoint round-trip mismatch")
+                    slot_ckpt_mb = os.path.getsize(slot_ckpt_path) / (1024.0 * 1024.0)
                 finally:
                     mon.close()
 
-        valid_lines = 0
-        with open(ckpt_path, "rb") as fh:
-            for line in fh:
-                rec = json.loads(line.decode("utf-8"))
-                if not {"t", "steps", "x", "y"}.issubset(rec):
-                    raise RuntimeError("Corrupt JSONL record in soak checkpoint")
-                valid_lines += 1
-        if valid_lines != sink.processed:
-            raise RuntimeError(f"JSONL mismatch: {valid_lines} vs {sink.processed}")
+        dp_file_bytes = os.path.getsize(ckpt_path)
+        if dp_format == "binary":
+            hdr_sz = m._DPBIN_HDR_STRUCT.size
+            rec_sz = m._DPBIN_REC_STRUCT.size
+            if dp_file_bytes < hdr_sz or (dp_file_bytes - hdr_sz) % rec_sz != 0:
+                raise RuntimeError(f"Invalid binary DP checkpoint byte size: {dp_file_bytes}")
+            valid_recs = (dp_file_bytes - hdr_sz) // rec_sz
+            # Reopen via AsyncDpSink to stream-verify every CRC & curve point on disk
+            with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path,
+                               track_collisions=False, checkpoint_format="binary"):
+                pass
+        else:
+            valid_recs = 0
+            with open(ckpt_path, "rb") as fh:
+                for line in fh:
+                    rec = json.loads(line.decode("utf-8"))
+                    if not {"t", "steps", "x", "y"}.issubset(rec):
+                        raise RuntimeError("Corrupt JSONL record in soak checkpoint")
+                    valid_recs += 1
+        if valid_recs != sink.processed:
+            raise RuntimeError(f"DP record count mismatch: {valid_recs} vs {sink.processed}")
 
         var_pct = 50.0 * (meas["max_rate_b"] - meas["min_rate_b"]) / meas["rate_b"]
         print("\n=== STEADY-STATE 5-MINUTE PRODUCTION SUMMARY ===", flush=True)
         print(
             f"Sustained raw rate  : {meas['rate_b']:.3f} B steps/s "
-            f"(per-min range {meas['min_rate_b']:.3f}..{meas['max_rate_b']:.3f} B/s, +/-{var_pct:.2f}%)",
+            f"(per-min range {meas['min_rate_b']:.3f}..{meas['max_rate_b']:.3f} B/s, +/-{var_pct:.2f}% half-range)",
             flush=True,
         )
         print(
@@ -246,8 +279,12 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
             flush=True,
         )
         print(
-            f"Measured DPs (w=32) : {meas['dps']} (expected {meas['exp_dps']:.1f}) | "
-            f"Total JSONL records verified on disk: {valid_lines} (prewarm+measure)",
+            f"Measured DPs (w={w:2d}) : {meas['dps']} (expected {meas['exp_dps']:.1f}) | "
+            f"Total {dp_format} records verified on disk: {valid_recs} ({dp_file_bytes / (1024.0 * 1024.0):.2f} MiB)",
+            flush=True,
+        )
+        print(
+            f"Live slot ckpt      : {slot_ckpt_mb:.2f} MiB | save={save_ms:.1f} ms | validated load={load_ms:.1f} ms",
             flush=True,
         )
         print(
@@ -263,5 +300,8 @@ if __name__ == "__main__":
     ap.add_argument("--prewarm-seconds", type=float, default=300.0, help="Thermal pre-warm duration (default: 300s)")
     ap.add_argument("--seconds", type=float, default=300.0, help="Steady-state timed measurement duration (default: 300s)")
     ap.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
+    ap.add_argument("--w", type=int, default=m.DEFAULT_DP_WIDTH, help=f"Distinguished-point width (default: {m.DEFAULT_DP_WIDTH})")
+    ap.add_argument("--dp-format", choices=("binary", "jsonl"), default="binary", help="DP sink checkpoint format (default: binary)")
     args = ap.parse_args()
-    run_soak(prewarm_sec=args.prewarm_seconds, measure_sec=args.seconds, batch_per_thread=args.batch_per_thread)
+    run_soak(prewarm_sec=args.prewarm_seconds, measure_sec=args.seconds,
+             batch_per_thread=args.batch_per_thread, w=args.w, dp_format=args.dp_format)

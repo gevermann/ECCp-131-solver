@@ -13,9 +13,10 @@ Architecture highlights:
   - Double-buffered warp-specialized producer-consumer kernel (15 walker warps + 1
     inverter warp per CTA, Ping-Pong fused single-pass, 3-warp symmetric
     barrier.sync pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee,
-    mont_sqr_sub2_p3_28 + L1::no_allocate / L2::evict_last streaming loads)
-    delivering 29.99 B raw / 42.41 B equiv plain steps/s sustained (10-min soak @
-    600 W, CUDA 13.3; 30.44 B in 30 s bench) on NVIDIA RTX 5090
+    mont_sqr_sub2_p3_28 + mont_mul_sub_p_28 + L1::no_allocate / L2::evict_last
+    streaming loads + compile-time w=28/w=32 specialization) delivering 30.37 B raw /
+    42.95 B equiv plain steps/s sustained (10-min soak @ 600 W, CUDA 13.3; 30.48 B
+    w=28 / 30.53 B w=32 in 30 s bench) on NVIDIA RTX 5090
   - Per-context 256-entry SMEM walk table (10 KiB) + 5 vectorized uint4 SMEM prefix
     slots/bank with register high-limb packing (97.5 KiB SMEM <= 99 KiB, 0 global
     prefix traffic at B = 12); DP-only emission
@@ -31,6 +32,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 import functools
 import hashlib
+import hmac
 import itertools
 import json
 import math
@@ -43,6 +45,7 @@ import tempfile
 import threading
 import time
 import warnings
+import zlib
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -134,6 +137,7 @@ ECCP131_CURVE = ShortWeierstrassCurve(
 
 ECCP131_R_BITS = 140
 ECCP131_R_INV = pow(1 << ECCP131_R_BITS, -1, ECCP131_P)
+DEFAULT_DP_WIDTH = 28
 TABLE_LEN = 256
 TABLE_MASK = 255
 SNAP_MASK = 4095
@@ -477,10 +481,10 @@ def load_eccp131_cpu_replay_lib():
             lib.eccp131_cpu_replay_walk_config.restype = ctypes.c_uint64
             abi = lib.eccp131_cpu_replay_abi_version()
             wcfg = lib.eccp131_cpu_replay_walk_config()
-            if abi != 4 or wcfg != WALK_CONFIG_MAGIC:
+            if abi != 5 or wcfg != WALK_CONFIG_MAGIC:
                 warnings.warn(
                     f"{path.name} ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}; "
-                    f"expected abi=4, walk_config={WALK_CONFIG_MAGIC:#x}); "
+                    f"expected abi=5, walk_config={WALK_CONFIG_MAGIC:#x}); "
                     "falling back to pure-Python replay (rebuild with `make`)",
                     RuntimeWarning,
                     stacklevel=2,
@@ -621,26 +625,65 @@ def _write_all_unbuffered(fh, data: bytes) -> None:
         written += n
 
 
+def _solver_config_digest(w: int, q_point: tuple[int, int], tag: bytes, table: tuple) -> bytes:
+    """Deterministic 32-byte SHA-256 digest binding walk parameters, target Q, tag, and walk table."""
+    tag_b = bytes(tag)
+    h = hashlib.sha256()
+    h.update(struct.pack("<QI", WALK_CONFIG_MAGIC, w))
+    h.update(q_point[0].to_bytes(20, "little"))
+    h.update(q_point[1].to_bytes(20, "little"))
+    h.update(struct.pack("<I", len(tag_b)))
+    h.update(tag_b)
+    for rx, ry, cj, dj in table:
+        h.update(rx.to_bytes(20, "little"))
+        h.update(ry.to_bytes(20, "little"))
+        h.update(cj.to_bytes(20, "little"))
+        h.update(dj.to_bytes(20, "little"))
+    return h.digest()
+
+
+_DPBIN_MAGIC = b"ECCP131DP\x01"
+_DPBIN_HDR_STRUCT = struct.Struct("<10sHQ8sI")   # 32-byte header
+_DPBIN_REC_STRUCT = struct.Struct("<QQQQQQI")    # 52-byte lossless CRC-checked DP record
+_DPBIN_CRC_INPUT = struct.Struct("<QQQQQQB")
+
+_SLOT_CKPT_MAGIC = b"ECCP131SLOTS\x01\x00\x00\x00"
+_SLOT_CKPT_HDR_STRUCT = struct.Struct("<16sQIIIIQQQQ32s")  # 104-byte header
+
+
 class AsyncDpSink:
     """Background CPU worker thread for non-blocking DP persistence, callbacks,
     and collision replay so the GPU dispatch loop never stalls on host I/O."""
 
-    def __init__(self, table, w: int, q_point: tuple[int, int] = ECCP131_Q_POINT,
+    def __init__(self, table, w: int = DEFAULT_DP_WIDTH, q_point: tuple[int, int] = ECCP131_Q_POINT,
                  tag: bytes = b"eccp131-v1", checkpoint_path: str | Path | None = None,
                  on_dp=None, start_overrides: dict | None = None,
-                 track_collisions: bool = True, max_queue_batches: int = 64):
+                 track_collisions: bool = True, max_queue_batches: int = 64,
+                 checkpoint_format: str = "auto"):
         if type(w) is not int or not (1 <= w <= 63):
             raise ValueError("w must be an int in [1, 63]")
         if type(max_queue_batches) is not int or max_queue_batches < 0:
             raise ValueError("max_queue_batches must be an int >= 0")
         if on_dp is not None and not callable(on_dp):
             raise TypeError("on_dp must be callable")
+        if checkpoint_format not in ("auto", "jsonl", "binary"):
+            raise ValueError("checkpoint_format must be 'auto', 'jsonl', or 'binary'")
+        if not isinstance(tag, (bytes, bytearray)):
+            raise TypeError("tag must be bytes")
         _validate_q_point(q_point)
         self.table = _normalize_replay_table(table)
         self.w = w
         self.q_point = q_point
-        self.tag = tag
+        self.tag = bytes(tag)
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
+        if checkpoint_format == "auto":
+            if self.checkpoint_path is not None and self.checkpoint_path.suffix.lower() in (".dpbin", ".bin"):
+                self.checkpoint_format = "binary"
+            else:
+                self.checkpoint_format = "jsonl"
+        else:
+            self.checkpoint_format = checkpoint_format
+        self._cfg_digest = _solver_config_digest(self.w, self.q_point, self.tag, self.table)
         self.on_dp = on_dp
         self.start_overrides = start_overrides
         self.track_collisions = bool(track_collisions)
@@ -664,7 +707,14 @@ class AsyncDpSink:
             try:
                 if fcntl is not None:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._recover_and_load_checkpoint(fh)
+                if checkpoint_format == "auto" and self.checkpoint_format == "jsonl":
+                    fh.seek(0)
+                    if fh.read(len(_DPBIN_MAGIC)) == _DPBIN_MAGIC:
+                        self.checkpoint_format = "binary"
+                if self.checkpoint_format == "binary":
+                    self._recover_and_load_binary_checkpoint(fh)
+                else:
+                    self._recover_and_load_checkpoint(fh)
             except BaseException:
                 fh.close()
                 raise
@@ -677,6 +727,138 @@ class AsyncDpSink:
                 self._fh.close()
                 self._fh = None
             raise
+
+    def _make_dpbin_header(self) -> bytes:
+        body = struct.pack("<10sHQ8s", _DPBIN_MAGIC, self.w, WALK_CONFIG_MAGIC, self._cfg_digest[:8])
+        crc = zlib.crc32(body) & UINT32_MAX
+        return _DPBIN_HDR_STRUCT.pack(_DPBIN_MAGIC, self.w, WALK_CONFIG_MAGIC, self._cfg_digest[:8], crc)
+
+    def _pack_dpbin_record(self, rec: object) -> bytes:
+        dp = self._validate_checkpoint_dp(rec)
+        t = dp["t"]
+        steps = dp["steps"]
+        x = dp["x"]
+        y = dp["y"]
+        x_lo = x & UINT64_MAX
+        x_mid = (x >> 64) & UINT64_MAX
+        y_lo = y & UINT64_MAX
+        y_mid = (y >> 64) & UINT64_MAX
+        hi6 = ((x >> 128) & 0x7) | (((y >> 128) & 0x7) << 3)
+        crc26 = (zlib.crc32(_DPBIN_CRC_INPUT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6)) & UINT32_MAX) >> 6
+        return _DPBIN_REC_STRUCT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6 | (crc26 << 6))
+
+    @staticmethod
+    def _unpack_dpbin_record(raw52: bytes) -> tuple[bool, dict | None]:
+        t, steps, x_lo, x_mid, y_lo, y_mid, meta = _DPBIN_REC_STRUCT.unpack(raw52)
+        hi6 = meta & 0x3F
+        crc_stored = meta >> 6
+        crc_calc = (zlib.crc32(_DPBIN_CRC_INPUT.pack(t, steps, x_lo, x_mid, y_lo, y_mid, hi6)) & UINT32_MAX) >> 6
+        if crc_calc != crc_stored:
+            return False, None
+        x = x_lo | (x_mid << 64) | ((hi6 & 0x7) << 128)
+        y = y_lo | (y_mid << 64) | (((hi6 >> 3) & 0x7) << 128)
+        return True, {"t": t, "steps": steps, "x": x, "y": y}
+
+    def _recover_and_load_binary_checkpoint(self, fh) -> None:
+        """Stream-validate a binary .dpbin checkpoint in bounded chunks, truncate
+        any torn trailing crash record, reject foreign/incompatible headers without
+        modifying existing bytes, and reload DPs when track_collisions=True."""
+        exp_hdr = self._make_dpbin_header()
+        hdr_sz = _DPBIN_HDR_STRUCT.size
+        rec_sz = _DPBIN_REC_STRUCT.size
+
+        fh.seek(0, os.SEEK_END)
+        file_sz = fh.tell()
+        if file_sz == 0:
+            _write_all_unbuffered(fh, exp_hdr)
+            fh.flush()
+            return
+
+        fh.seek(0)
+        hdr_raw = fh.read(hdr_sz)
+        if len(hdr_raw) < hdr_sz:
+            if len(hdr_raw) >= len(_DPBIN_MAGIC) and hdr_raw == exp_hdr[:len(hdr_raw)]:
+                fh.truncate(0)
+                fh.seek(0)
+                _write_all_unbuffered(fh, exp_hdr)
+                fh.flush()
+                return
+            raise ValueError(f"Invalid or foreign binary DP header in {self.checkpoint_path}")
+
+        if hdr_raw != exp_hdr:
+            magic, fw, fcfg, fhash, fcrc = _DPBIN_HDR_STRUCT.unpack(hdr_raw)
+            body_crc = zlib.crc32(hdr_raw[:hdr_sz - 4]) & UINT32_MAX
+            if magic != _DPBIN_MAGIC or fcrc != body_crc:
+                raise ValueError(f"Invalid or corrupt binary DP header in {self.checkpoint_path}")
+            raise ValueError(
+                f"Binary DP checkpoint config mismatch in {self.checkpoint_path} "
+                f"(file w={fw}, walk_cfg={fcfg:#x}; solver w={self.w}, walk_cfg={WALK_CONFIG_MAGIC:#x})"
+            )
+
+        valid_end = hdr_sz
+        rec_no = 0
+        collisions: list[tuple[dict, dict]] = []
+        buf = bytearray()
+        chunk_bytes = rec_sz * 1024
+
+        def _record_valid_dp(rec: dict) -> None:
+            if not self.track_collisions:
+                return
+            prev = self.dp_table.get(rec["x"])
+            if prev is not None and prev["t"] != rec["t"]:
+                collisions.append((prev, rec))
+            else:
+                self.dp_table[rec["x"]] = rec
+
+        while True:
+            chunk = fh.read(chunk_bytes)
+            if chunk:
+                buf.extend(chunk)
+            # Keep at most the final full record in buf until EOF is confirmed so a
+            # torn 52-byte trailing sector write can be distinguished from mid-file corruption.
+            limit = len(buf) - rec_sz if chunk else len(buf)
+            off = 0
+            while off + rec_sz <= limit:
+                raw_rec = bytes(buf[off:off + rec_sz])
+                off += rec_sz
+                rec_no += 1
+                is_last_at_eof = (not chunk) and (valid_end + rec_sz == file_sz) and (off == len(buf))
+                crc_ok, rec_obj = self._unpack_dpbin_record(raw_rec)
+                if not crc_ok:
+                    if is_last_at_eof:
+                        fh.truncate(valid_end)
+                        buf.clear()
+                        off = 0
+                        break
+                    raise ValueError(
+                        f"Corrupt binary DP record (CRC mismatch) at record {rec_no} of {self.checkpoint_path}"
+                    )
+                try:
+                    rec = self._validate_checkpoint_dp(rec_obj)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid binary DP record at record {rec_no} of {self.checkpoint_path}: {exc}"
+                    ) from exc
+                valid_end += rec_sz
+                _record_valid_dp(rec)
+            if off:
+                del buf[:off]
+            if not chunk:
+                if buf:
+                    # Partial trailing crash record (1..51 bytes): truncate cleanly to valid_end
+                    buf.clear()
+                    fh.truncate(valid_end)
+                break
+
+        fh.seek(0, os.SEEK_END)
+        for prev, dp in collisions:
+            sol = solve_collision(
+                prev, dp, self.table, self.w,
+                q_point=self.q_point, tag=self.tag,
+                start_overrides=self.start_overrides,
+            )
+            if sol is not None:
+                self.solution = sol
 
     def _validate_checkpoint_dp(self, rec: object) -> dict:
         if not isinstance(rec, dict) or not {"t", "steps", "x", "y"}.issubset(rec):
@@ -761,7 +943,11 @@ class AsyncDpSink:
                     else:
                         try:
                             rec_obj = json.loads(raw_line.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            if valid_end == 0 and not raw_line.lstrip().startswith(b"{"):
+                                raise ValueError(
+                                    f"Corrupt or foreign JSONL checkpoint in {self.checkpoint_path}"
+                                ) from exc
                             fh.truncate(valid_end)
                         else:
                             try:
@@ -824,11 +1010,15 @@ class AsyncDpSink:
                     continue
                 batch_exc: BaseException | None = None
                 try:
-                    pending_lines: list[tuple[int, str]] = []
+                    pending_records: list[tuple[int, bytes]] = []
                     fail_idx: int | None = None
+                    is_bin = (self.checkpoint_format == "binary")
                     for idx, dp in enumerate(batch):
                         try:
-                            line = (json.dumps(dp) + "\n") if fh is not None else None
+                            if fh is not None:
+                                rec_bytes = self._pack_dpbin_record(dp) if is_bin else (json.dumps(dp) + "\n").encode("utf-8")
+                            else:
+                                rec_bytes = None
                             if self.on_dp is not None:
                                 self.on_dp(dict(dp))
                             if self.track_collisions:
@@ -843,14 +1033,14 @@ class AsyncDpSink:
                                         self.solution = sol
                                 else:
                                     self.dp_table[dp["x"]] = dp
-                            if line is not None:
-                                pending_lines.append((idx, line))
+                            if rec_bytes is not None:
+                                pending_records.append((idx, rec_bytes))
                             self.processed += 1
                         except BaseException as exc:
                             fail_idx = idx
                             batch_exc = exc
                             break
-                    if fh is not None and pending_lines:
+                    if fh is not None and pending_records:
                         start_pos: int | None = None
                         try:
                             fh.seek(0, os.SEEK_END)
@@ -858,19 +1048,19 @@ class AsyncDpSink:
                         except OSError:
                             start_pos = None
                         try:
-                            payload = "".join(line for _, line in pending_lines).encode("utf-8")
+                            payload = b"".join(rec_b for _, rec_b in pending_records)
                             _write_all_unbuffered(fh, payload)
                             fh.flush()
                         except BaseException as exc:
-                            # Roll back any partial write so JSONL stays well-formed on retry.
+                            # Roll back any partial write so checkpoint stays well-formed on retry.
                             if start_pos is not None:
                                 try:
                                     fh.truncate(start_pos)
                                     fh.seek(start_pos)
                                 except OSError:
                                     pass
-                            self.processed -= len(pending_lines)
-                            self.unprocessed_dps.extend(batch[i] for i, _ in pending_lines)
+                            self.processed -= len(pending_records)
+                            self.unprocessed_dps.extend(batch[i] for i, _ in pending_records)
                             if batch_exc is None:
                                 batch_exc = exc
                     if fail_idx is not None:
@@ -953,10 +1143,10 @@ def load_eccp131_cuda_lib():
             abi = lib.eccp131_cuda_abi_version()
             wcfg = lib.eccp131_cuda_walk_config()
             psz = lib.eccp131_cuda_params_size()
-            if abi != 8 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
+            if abi != 9 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
                 raise RuntimeError(
                     f"libeccp131_cuda.so ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
-                    f"params_size={psz}; expected abi=8, walk_config={WALK_CONFIG_MAGIC:#x}, "
+                    f"params_size={psz}; expected abi=9, walk_config={WALK_CONFIG_MAGIC:#x}, "
                     f"params_size={ctypes.sizeof(EccP131Params)})"
                 )
             lib.eccp131_cuda_has_device.argtypes = []
@@ -967,6 +1157,20 @@ def load_eccp131_cuda_lib():
             lib.eccp131_cuda_is_warpspec.restype = ctypes.c_int
             lib.eccp131_cuda_cycle_escapes.argtypes = [ctypes.c_void_p]
             lib.eccp131_cuda_cycle_escapes.restype = ctypes.c_uint64
+            lib.eccp131_cuda_set_cycle_escapes.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            lib.eccp131_cuda_set_cycle_escapes.restype = ctypes.c_int
+            lib.eccp131_cuda_export_slots.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.eccp131_cuda_export_slots.restype = ctypes.c_int
+            lib.eccp131_cuda_import_slots.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.eccp131_cuda_import_slots.restype = ctypes.c_int
             lib.eccp131_cuda_create.argtypes = [
                 ctypes.POINTER(EccP131Params),
                 ctypes.POINTER(TableEntry131),
@@ -1027,7 +1231,7 @@ def eccp131_cuda_has_device() -> bool:
 class EccP131CudaSolver:
     """High-throughput standalone CUDA solver for Certicom ECCp-131."""
 
-    def __init__(self, w: int = 32, num_threads: int | None = None, batch_per_thread: int = 12,
+    def __init__(self, w: int = DEFAULT_DP_WIDTH, num_threads: int | None = None, batch_per_thread: int = 12,
                  max_len: int | None = None, max_events: int | None = None,
                  q_point: tuple[int, int] = ECCP131_Q_POINT, tag: bytes = b"eccp131-v1",
                  rng_t=None, init_walks: bool = True, dp_sink: AsyncDpSink | None = None):
@@ -1057,6 +1261,9 @@ class EccP131CudaSolver:
             rng_t = lambda: (base_seed + next(ctr)) & UINT64_MAX
         if rng_t is not None and not callable(rng_t):
             raise TypeError("rng_t must be callable")
+        if not isinstance(tag, (bytes, bytearray)):
+            raise TypeError("tag must be bytes")
+        tag = bytes(tag)
         _validate_q_point(q_point)
         table = build_eccp131_table(q_point=q_point, tag=tag)
         if dp_sink is not None:
@@ -1385,14 +1592,196 @@ class EccP131CudaSolver:
             if sink.solution is not None:
                 self.solution = sink.solution
 
-    def step(self, num_steps: int = 256, auto_replace: bool = True,
+    def _get_step_lock(self) -> threading.Lock:
+        step_lock = getattr(self, "_step_lock", None)
+        if step_lock is None:
+            with self._lock:
+                step_lock = getattr(self, "_step_lock", None)
+                if step_lock is None:
+                    step_lock = threading.Lock()
+                    self._step_lock = step_lock
+        return step_lock
+
+    def save_slot_checkpoint(self, path: str | Path) -> None:
+        """Atomically persist all live GPU walk slots (x, y, branch_j, active, t, steps, snap_x),
+        counters, and pending refill queue to a SHA-256-authenticated binary file so spot-instance
+        preemptions resume with zero lost in-flight walk progress."""
+        dst = Path(path)
+        with self._get_step_lock():
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                sink_ref = self.dp_sink
+                if sink_ref is None and self._unprocessed_dps:
+                    self._drain_unprocessed_dps_unlocked()
+            if sink_ref is not None:
+                self._submit_sink_unlocked_lock()
+                sink_ref.flush()
+
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                n = self.total_walks
+                slot_buf = bytearray(64 * n)
+                c_buf = ctypes.c_char * (64 * n)
+                raw = c_buf.from_buffer(slot_buf)
+                base_addr = ctypes.addressof(raw)
+                rc = self.lib.eccp131_cuda_export_slots(
+                    self.ctx,
+                    ctypes.c_void_p(base_addr),
+                    ctypes.c_void_p(base_addr + 16 * n),
+                    ctypes.c_void_p(base_addr + 32 * n),
+                    ctypes.c_void_p(base_addr + 40 * n),
+                    ctypes.c_void_p(base_addr + 48 * n),
+                    ctypes.c_void_p(base_addr + 56 * n),
+                )
+                if rc != 0:
+                    raise RuntimeError("eccp131_cuda_export_slots failed")
+                self.cycle_escapes = int(self.lib.eccp131_cuda_cycle_escapes(self.ctx))
+                steps_done = self.steps_done
+                abandoned = self.abandoned
+                cycle_escapes = self.cycle_escapes
+                refills = list(self._pending_refills)
+                cfg_digest = _solver_config_digest(self.w, self.q_point, self.tag, tuple(self.table))
+
+            refills_bytes = struct.pack(f"<{len(refills)}I", *refills) if refills else b""
+            hdr = _SLOT_CKPT_HDR_STRUCT.pack(
+                _SLOT_CKPT_MAGIC,
+                WALK_CONFIG_MAGIC,
+                self.w,
+                self.num_threads,
+                self.batch_per_thread,
+                len(refills),
+                self.max_len,
+                steps_done,
+                abandoned,
+                cycle_escapes,
+                cfg_digest,
+            )
+            h = hashlib.sha256()
+            h.update(hdr)
+            h.update(slot_buf)
+            h.update(refills_bytes)
+            digest = h.digest()
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+            try:
+                with os.fdopen(fd, "wb", buffering=0) as tfh:
+                    _write_all_unbuffered(tfh, hdr)
+                    _write_all_unbuffered(tfh, slot_buf)
+                    if refills_bytes:
+                        _write_all_unbuffered(tfh, refills_bytes)
+                    _write_all_unbuffered(tfh, digest)
+                    os.fsync(tfh.fileno())
+                os.replace(tmp_name, dst)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+    def load_slot_checkpoint(self, path: str | Path) -> None:
+        """Validate and atomically restore all GPU walk slots, counters, and pending refills
+        from a binary slot checkpoint created by save_slot_checkpoint()."""
+        src = Path(path)
+        with self._get_step_lock():
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                n = self.total_walks
+                exp_digest = _solver_config_digest(self.w, self.q_point, self.tag, tuple(self.table))
+
+            hdr_sz = _SLOT_CKPT_HDR_STRUCT.size
+            slots_sz = 64 * n
+            min_sz = hdr_sz + slots_sz + 32
+            max_sz = min_sz + 4 * n
+
+            with open(src, "rb") as fh:
+                file_sz = os.fstat(fh.fileno()).st_size
+                if not (min_sz <= file_sz <= max_sz):
+                    raise ValueError(
+                        f"Slot checkpoint size mismatch in {src} (got {file_sz} B, expected [{min_sz}, {max_sz}] B)"
+                    )
+                hdr_raw = fh.read(hdr_sz)
+                if len(hdr_raw) != hdr_sz:
+                    raise ValueError(f"Truncated slot checkpoint header in {src}")
+                (
+                    magic, walk_cfg, fw, fn_thr, fb_thr, n_refills,
+                    fmax_len, steps_done, abandoned, cycle_escapes, fcfg_digest,
+                ) = _SLOT_CKPT_HDR_STRUCT.unpack(hdr_raw)
+                if magic != _SLOT_CKPT_MAGIC:
+                    raise ValueError(f"Invalid slot checkpoint magic in {src}")
+                if n_refills > n or file_sz != min_sz + 4 * n_refills:
+                    raise ValueError(f"Corrupt slot checkpoint refill section size in {src}")
+                if (walk_cfg != WALK_CONFIG_MAGIC or fw != self.w or
+                        fn_thr != self.num_threads or fb_thr != self.batch_per_thread or
+                        fmax_len != self.max_len or not hmac.compare_digest(fcfg_digest, exp_digest)):
+                    raise ValueError(
+                        f"Slot checkpoint configuration mismatch in {src} "
+                        f"(file w={fw}, grid={fn_thr}x{fb_thr}, max_len={fmax_len}, walk_cfg={walk_cfg:#x})"
+                    )
+
+                slot_buf = bytearray(slots_sz)
+                got_slots = fh.readinto(slot_buf)
+                if got_slots != slots_sz:
+                    raise ValueError(f"Truncated slot payload in {src}")
+                refills_bytes = fh.read(4 * n_refills) if n_refills else b""
+                if len(refills_bytes) != 4 * n_refills:
+                    raise ValueError(f"Truncated refill queue in {src}")
+                file_digest = fh.read(32)
+                if len(file_digest) != 32:
+                    raise ValueError(f"Truncated SHA-256 trailer in {src}")
+
+            h = hashlib.sha256()
+            h.update(hdr_raw)
+            h.update(slot_buf)
+            h.update(refills_bytes)
+            if not hmac.compare_digest(file_digest, h.digest()):
+                raise ValueError(f"Slot checkpoint SHA-256 integrity check failed for {src}")
+
+            refills = list(struct.unpack(f"<{n_refills}I", refills_bytes)) if n_refills else []
+            if (len(set(refills)) != len(refills) or
+                    any(idx >= n or (slot_buf[32 * n + 8 * idx + 7] & 1) != 0 for idx in refills)):
+                raise ValueError(f"Invalid pending refill slot indices in {src}")
+
+            with self._lock:
+                if not self.ctx:
+                    raise RuntimeError("EccP131CudaSolver is closed")
+                c_buf = ctypes.c_char * slots_sz
+                raw = c_buf.from_buffer(slot_buf)
+                base_addr = ctypes.addressof(raw)
+                rc = self.lib.eccp131_cuda_import_slots(
+                    self.ctx,
+                    ctypes.c_void_p(base_addr),
+                    ctypes.c_void_p(base_addr + 16 * n),
+                    ctypes.c_void_p(base_addr + 32 * n),
+                    ctypes.c_void_p(base_addr + 40 * n),
+                    ctypes.c_void_p(base_addr + 48 * n),
+                    ctypes.c_void_p(base_addr + 56 * n),
+                )
+                if rc == -2:
+                    raise ValueError(f"Slot checkpoint contains invalid or off-curve GPU slot state in {src}")
+                if rc != 0:
+                    raise RuntimeError("eccp131_cuda_import_slots failed")
+                if self.lib.eccp131_cuda_set_cycle_escapes(self.ctx, cycle_escapes) != 0:
+                    raise RuntimeError("eccp131_cuda_set_cycle_escapes failed")
+                self.steps_done = steps_done
+                self.abandoned = abandoned
+                self.cycle_escapes = cycle_escapes
+                self._pending_refills = deque(refills)
+                self._unprocessed_dps.clear()
+                self._pending_dps.clear()
+
+    def step(self, num_steps: int = SNAP_MASK + 1, auto_replace: bool = True,
              start_overrides: dict | None = None) -> list[dict]:
         """Advance every active walk slot by up to ``num_steps`` steps.
 
         Slots that detect a short cycle pause until end-of-call on-GPU canonical
         doubling escape reactivates them (their exact ``steps`` counter is preserved
-        for deterministic CPU replay). For peak sustained WarpSpec throughput, warm up
-        ``SNAP_WINDOW`` steps and call ``step(SNAP_MASK + 1)``.
+        for deterministic CPU replay). Default ``num_steps = SNAP_MASK + 1`` keeps
+        all slots phase-aligned for peak sustained WarpSpec hot-path residency.
         """
         max_steps = (UINT32_MAX // 2) if self.is_warpspec else UINT32_MAX
         if type(num_steps) is not int or not (0 <= num_steps <= max_steps):
@@ -1401,14 +1790,7 @@ class EccP131CudaSolver:
             raise TypeError("rng_t must be callable when auto_replace=True")
         if start_overrides is not None and self.dp_sink is not None:
             raise ValueError("start_overrides must be passed to AsyncDpSink when dp_sink is attached")
-        step_lock = getattr(self, "_step_lock", None)
-        if step_lock is None:
-            with self._lock:
-                step_lock = getattr(self, "_step_lock", None)
-                if step_lock is None:
-                    step_lock = threading.Lock()
-                    self._step_lock = step_lock
-        with step_lock:
+        with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
                     raise RuntimeError("EccP131CudaSolver is closed")
@@ -1497,7 +1879,8 @@ class EccP131CudaSolver:
         self.close()
 
 
-def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: float = 0.0):
+def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: float = 0.0,
+                      w: int = DEFAULT_DP_WIDTH):
     """Validate bit-exactness on real Certicom ECCp-131 and benchmark end-to-end GPU throughput."""
     if iters < 1:
         raise ValueError("iters must be >= 1")
@@ -1505,36 +1888,47 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
         raise ValueError("min_seconds must be a finite number >= 0")
     if not math.isfinite(warmup_seconds) or warmup_seconds < 0.0:
         raise ValueError("warmup_seconds must be a finite number >= 0")
+    if type(w) is not int or not (1 <= w <= 63):
+        raise ValueError("w must be an int in [1, 63]")
     table = build_eccp131_table()
-    W_VAL = 32
+    W_VAL = w
+
+    def _verify_bench_slot(s: EccP131CudaSolver, idx: int, seed_t: int, fast: bool) -> None:
+        st = s.get_walk_state(idx)
+        k = st["steps"]
+        if not (1 <= k <= 300):
+            raise RuntimeError(f"expected walk {idx} steps in [1, 300], got {k}")
+        if st["active"] == 1:
+            if k != 300:
+                raise RuntimeError(f"expected active walk {idx} at step 300, got {k}")
+        else:
+            is_dp = (_to_mont(st["x"]) & ((1 << W_VAL) - 1)) == 0
+            hit_max = (k == s.max_len)
+            is_degen = (not is_dp and not hit_max and replay_walk(seed_t, k + 1, table, W_VAL) is None)
+            if not (is_dp or hit_max or is_degen):
+                raise RuntimeError(f"walk {idx} stopped early at step {k} without DP/max_len/degeneracy")
+        ref = replay_walk_fast(seed_t, k, table, W_VAL) if fast else replay_walk(seed_t, k, table, W_VAL)
+        if ref is None or (st["x"], st["y"], st["branch_j"], st["snap_x"]) != (ref[0], ref[1], ref[4], ref[5]):
+            raise RuntimeError(f"mismatch on walk {idx} at step {k}: got {st}, expected {ref}")
+
     with EccP131CudaSolver(w=W_VAL, num_threads=11, batch_per_thread=3,
                            rng_t=itertools.count(100).__next__) as s:
         s.step(300, auto_replace=False)
-        if s.steps_done != 33 * 300:
-            raise RuntimeError(f"expected {33 * 300} steps, got {s.steps_done}")
+        if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 30 * 300):
+            raise RuntimeError(f"unexpected General self-test steps_done={s.steps_done}")
         for idx in range(33):
-            st = s.get_walk_state(idx)
-            if st["steps"] != 300:
-                raise RuntimeError(f"expected walk {idx} at step 300, got {st['steps']}")
-            ref = replay_walk(100 + idx, st["steps"], table, W_VAL)
-            if ref is None or (st["x"], st["y"], st["branch_j"], st["snap_x"]) != (ref[0], ref[1], ref[4], ref[5]):
-                raise RuntimeError(f"mismatch on walk {idx} at step {st['steps']}: got {st}, expected {ref}")
-    print("PASS [ECCP131-CUDA] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)")
+            _verify_bench_slot(s, idx, 100 + idx, fast=False)
+    print(f"PASS [ECCP131-CUDA w={W_VAL}] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)")
 
     # Also validate WarpSpec 15+1 fast path (1 full CTA = 480 threads x B=12 = 5,760 walks)
-    sample_ids = [0, 1, 31, 479, 480 * 5 + 479, 480 * 6 + 0, 480 * 11 + 479]
+    sample_ids = [0, 1, 31, 384, 479, 480 * 5 + 479, 480 * 6 + 0, 480 * 11 + 479]
     with EccP131CudaSolver(w=W_VAL, num_threads=480, batch_per_thread=12,
                            rng_t=itertools.count(500).__next__) as s:
         s.step(300, auto_replace=False)
-        if s.steps_done < 5750 * 300:
+        if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 5750 * 300):
             raise RuntimeError(f"expected ~{5760 * 300} WarpSpec steps_done, got {s.steps_done}")
         for idx in sample_ids:
-            st = s.get_walk_state(idx)
-            if st["steps"] != 300:
-                raise RuntimeError(f"expected WarpSpec walk {idx} at step 300, got {st['steps']}")
-            ref = replay_walk_fast(500 + idx, st["steps"], table, W_VAL)
-            if ref is None or (st["x"], st["y"], st["branch_j"], st["snap_x"]) != (ref[0], ref[1], ref[4], ref[5]):
-                raise RuntimeError(f"WarpSpec/CTA mismatch on walk {idx} at step {st['steps']}")
+            _verify_bench_slot(s, idx, 500 + idx, fast=True)
         mode_tag = "WarpSpec 15+1 M=3" if s.is_warpspec else "General fallback"
     print(f"PASS [ECCP131-CUDA {mode_tag}] sampled {len(sample_ids)}/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference")
 
@@ -1547,7 +1941,7 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
     ]
     for (n_thr, b_thr, k_steps) in configs:
         with tempfile.TemporaryDirectory(prefix="eccp131_bench_") as tmpdir:
-            ckpt_path = os.path.join(tmpdir, f"bench_b{b_thr}.jsonl")
+            ckpt_path = os.path.join(tmpdir, f"bench_b{b_thr}.dpbin")
             t_init0 = time.perf_counter()
             with AsyncDpSink(table, W_VAL, checkpoint_path=ckpt_path, track_collisions=False) as sink:
                 with EccP131CudaSolver(w=W_VAL, num_threads=n_thr, batch_per_thread=b_thr,
@@ -1595,8 +1989,9 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA solver")
     ap.add_argument("--bench", action="store_true", help="Run validation and end-to-end throughput sweep (default)")
-    ap.add_argument("--iters", type=int, default=4, help="Minimum 4096-step benchmark iterations per config (default: 4)")
+    ap.add_argument("--iters", type=int, default=16, help="Minimum (SNAP_MASK+1)-step benchmark iterations per config (default: 16)")
     ap.add_argument("--seconds", type=float, default=0.0, help="Minimum measured wall-clock seconds per config")
     ap.add_argument("--warmup-seconds", type=float, default=0.0, help="Thermal pre-warm seconds per config before timing")
+    ap.add_argument("--w", type=int, default=DEFAULT_DP_WIDTH, help=f"Distinguished-point bit width (default: {DEFAULT_DP_WIDTH})")
     args = ap.parse_args()
-    benchmark_eccp131(iters=args.iters, min_seconds=args.seconds, warmup_seconds=args.warmup_seconds)
+    benchmark_eccp131(iters=args.iters, min_seconds=args.seconds, warmup_seconds=args.warmup_seconds, w=args.w)
