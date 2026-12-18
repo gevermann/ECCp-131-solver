@@ -35,6 +35,16 @@ def _default_smi_gpu_target() -> str:
     return "0"
 
 
+def _parse_smi_csv_row(row: str) -> tuple[float, int, int, str]:
+    parts = [p.strip() for p in row.split(",")]
+    if len(parts) < 4:
+        raise ValueError(f"Incomplete nvidia-smi CSV row: {row!r}")
+    pwr = float(parts[0])
+    if not math.isfinite(pwr) or pwr < 0.0:
+        raise ValueError(f"Non-finite or negative GPU power reading: {parts[0]!r}")
+    return pwr, int(parts[1]), int(parts[2]), parts[3]
+
+
 def sample_smi_once(gpu_target: str | None = None) -> tuple[float, int, int, str]:
     target = _default_smi_gpu_target() if gpu_target is None else str(gpu_target)
     out = subprocess.check_output(
@@ -47,9 +57,9 @@ def sample_smi_once(gpu_target: str | None = None) -> tuple[float, int, int, str
         ],
         text=True,
     ).strip()
-    first_line = out.splitlines()[0]
-    parts = [p.strip() for p in first_line.split(",")]
-    return float(parts[0]), int(parts[1]), int(parts[2]), parts[3]
+    if not out:
+        raise RuntimeError("nvidia-smi returned empty output")
+    return _parse_smi_csv_row(out.splitlines()[0])
 
 
 class SmiMonitor:
@@ -82,11 +92,8 @@ class SmiMonitor:
             s = line.strip()
             if not s:
                 continue
-            parts = [p.strip() for p in s.split(",")]
-            if len(parts) < 4:
-                continue
             try:
-                sample = (float(parts[0]), int(parts[1]), int(parts[2]), parts[3])
+                sample = _parse_smi_csv_row(s)
             except ValueError:
                 continue
             with self._lock:
@@ -109,39 +116,57 @@ class SmiMonitor:
                 pass
 
 
+def _format_window_label(sec: float, upper: bool = False) -> str:
+    mins = sec / 60.0
+    if abs(mins - round(mins)) < 1e-6 and round(mins) >= 1:
+        unit = "MINUTE" if upper else "Minute"
+        return f"{int(round(mins))}-{unit}"
+    unit = "SECOND" if upper else "Second"
+    return f"{sec:g}-{unit}"
+
+
 def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
              batch_per_thread: int = 12, w: int = m.DEFAULT_DP_WIDTH,
-             dp_format: str = "binary") -> None:
+             dp_format: str = "binary", gpu_target: str | None = None) -> None:
     if (isinstance(prewarm_sec, bool) or not isinstance(prewarm_sec, (int, float)) or
-            isinstance(measure_sec, bool) or not isinstance(measure_sec, (int, float)) or
-            not math.isfinite(prewarm_sec) or not math.isfinite(measure_sec) or
-            prewarm_sec <= 0.0 or measure_sec <= 0.0):
+            isinstance(measure_sec, bool) or not isinstance(measure_sec, (int, float))):
         raise ValueError("prewarm_sec and measure_sec must be finite numbers > 0")
+    try:
+        prewarm_f = float(prewarm_sec)
+        measure_f = float(measure_sec)
+    except OverflowError as exc:
+        raise ValueError("prewarm_sec and measure_sec must be finite numbers > 0") from exc
+    if not math.isfinite(prewarm_f) or not math.isfinite(measure_f) or prewarm_f <= 0.0 or measure_f <= 0.0:
+        raise ValueError("prewarm_sec and measure_sec must be finite numbers > 0")
+    prewarm_sec = prewarm_f
+    measure_sec = measure_f
     if dp_format not in ("binary", "jsonl"):
         raise ValueError("dp_format must be 'binary' or 'jsonl'")
     table = m.build_eccp131_table()
     k_steps = m.SNAP_MASK + 1
     ext = "dpbin" if dp_format == "binary" else "jsonl"
+    total_label = _format_window_label(prewarm_sec + measure_sec, upper=False)
+    meas_label = _format_window_label(measure_sec, upper=True)
 
     with tempfile.TemporaryDirectory(prefix="eccp131_soak_") as tmpdir:
         ckpt_path = os.path.join(tmpdir, f"production_soak_dps.{ext}")
         slot_ckpt_path = os.path.join(tmpdir, "production_soak_slots.ckpt")
-        p0, temp0, clk0, pst0 = sample_smi_once()
+        p0, temp0, clk0, pst0 = sample_smi_once(gpu_target=gpu_target)
         t_init0 = time.perf_counter()
         with m.AsyncDpSink(table, w, checkpoint_path=ckpt_path,
                            track_collisions=False, checkpoint_format=dp_format) as sink:
             with m.EccP131CudaSolver(w=w, batch_per_thread=batch_per_thread,
                                      init_walks=True, dp_sink=sink) as s:
                 init_dt = time.perf_counter() - t_init0
-                print("=== ECCp-131 10-Minute Sustained 600 W Production Soak ===", flush=True)
+                print(f"=== ECCp-131 {total_label} Sustained 600 W Production Soak ===", flush=True)
                 print(
                     f"Device: {s.device_name} | Mode: {'WarpSpec 15+1 M=3' if s.is_warpspec else 'General'} | "
                     f"w={w} ({dp_format}) | Grid: {s.num_threads}t x B={s.batch_per_thread} = {s.total_walks:,} distinct walks | "
                     f"Init: {init_dt:.2f}s | Pre-run: {p0:.1f}W, {temp0}C, {clk0}MHz ({pst0})",
                     flush=True,
                 )
-                s.step(m.SNAP_WINDOW, auto_replace=True)
-                mon = SmiMonitor(interval_sec=2)
+                warmup_dps = len(s.step(m.SNAP_WINDOW, auto_replace=True))
+                mon = SmiMonitor(interval_sec=2, gpu_target=gpu_target)
                 try:
                     def run_phase(phase_name: str, total_sec: float) -> dict:
                         n_mins = max(1, int(round(total_sec / 60.0)))
@@ -171,7 +196,7 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
 
                             samples = mon.drain()
                             if not samples:
-                                samples = [sample_smi_once()]
+                                samples = [sample_smi_once(gpu_target=gpu_target)]
                             sink.flush()
                             m_dt = max(1e-9, time.perf_counter() - m_t0)
                             m_steps = s.steps_done - m_steps0
@@ -247,18 +272,29 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                                         min(479, s.total_walks - 1), min(480, s.total_walks - 1),
                                         s.total_walks // 2, s.total_walks - 1})
                     st_probes = {idx: s.get_walk_state(idx) for idx in probe_ids}
-                    # Mutate sampled slots across CTAs/banks before reload so load_slot_checkpoint
-                    # verifies both pending-patch clearing and H2D device buffer restoration.
-                    for idx in probe_ids:
-                        s.set_slot_raw(idx, m.ECCP131_P_POINT[0], m.ECCP131_P_POINT[1],
-                                       seed_t=st_probes[idx]["t"] ^ 1, steps=0, active=0)
-                    t_ld0 = time.perf_counter()
-                    s.load_slot_checkpoint(slot_ckpt_path)
-                    load_ms = (time.perf_counter() - t_ld0) * 1000.0
+                    pre_steps = s.steps_done
+                    pre_abandoned = s.abandoned
+                    pre_esc = s.cycle_escapes
+                    # Advance 1 GPU step (dirtying live GPU device buffers & counters, without emitting
+                    # post-checkpoint DPs to sink) AND queue a host slot patch so load_slot_checkpoint
+                    # verifies both pending-patch clearing and true H2D device buffer restoration.
+                    s.dp_sink = None
+                    try:
+                        s.step(1, auto_replace=False)
+                        s.set_slot_raw(probe_ids[0], m.ECCP131_P_POINT[0], m.ECCP131_P_POINT[1],
+                                       seed_t=st_probes[probe_ids[0]]["t"] ^ 1, steps=0, active=0)
+                        t_ld0 = time.perf_counter()
+                        s.load_slot_checkpoint(slot_ckpt_path)
+                        load_ms = (time.perf_counter() - t_ld0) * 1000.0
+                    finally:
+                        s.dp_sink = sink
+                    if (s.steps_done, s.abandoned, s.cycle_escapes) != (pre_steps, pre_abandoned, pre_esc):
+                        raise RuntimeError("Slot checkpoint round-trip counter mismatch")
                     for idx in probe_ids:
                         if s.get_walk_state(idx) != st_probes[idx]:
                             raise RuntimeError(f"Slot checkpoint round-trip mismatch on slot {idx}")
                     slot_ckpt_mb = os.path.getsize(slot_ckpt_path) / (1024.0 * 1024.0)
+                    total_produced_dps = warmup_dps + pre["dps"] + meas["dps"]
                 finally:
                     mon.close()
 
@@ -281,16 +317,17 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
             valid_recs = (dp_file_bytes - hdr_sz) // rec_sz
         else:
             valid_recs = recovered_recs
-        if valid_recs != recovered_recs or valid_recs != sink.processed:
+        if valid_recs != recovered_recs or valid_recs != sink.processed or valid_recs != total_produced_dps:
             raise RuntimeError(
-                f"DP record count mismatch: size_recs={valid_recs}, recovered={recovered_recs}, processed={sink.processed}"
+                f"DP record count mismatch: size_recs={valid_recs}, recovered={recovered_recs}, "
+                f"processed={sink.processed}, produced={total_produced_dps}"
             )
 
         var_pct = (
             50.0 * (meas["max_rate_b"] - meas["min_rate_b"]) / meas["rate_b"]
             if meas["rate_b"] > 0.0 else 0.0
         )
-        print("\n=== STEADY-STATE 5-MINUTE PRODUCTION SUMMARY ===", flush=True)
+        print(f"\n=== STEADY-STATE {meas_label} PRODUCTION SUMMARY ===", flush=True)
         print(
             f"Sustained raw rate  : {meas['rate_b']:.3f} B steps/s "
             f"(per-min range {meas['min_rate_b']:.3f}..{meas['max_rate_b']:.3f} B/s, +/-{var_pct:.2f}% half-range)",
@@ -332,6 +369,8 @@ if __name__ == "__main__":
     ap.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
     ap.add_argument("--w", type=int, default=m.DEFAULT_DP_WIDTH, help=f"Distinguished-point width (default: {m.DEFAULT_DP_WIDTH})")
     ap.add_argument("--dp-format", choices=("binary", "jsonl"), default="binary", help="DP sink checkpoint format (default: binary)")
+    ap.add_argument("--smi-gpu", type=str, default=None, help="Explicit nvidia-smi -i target index or UUID (default: first CUDA_VISIBLE_DEVICES entry or 0)")
     args = ap.parse_args()
     run_soak(prewarm_sec=args.prewarm_seconds, measure_sec=args.seconds,
-             batch_per_thread=args.batch_per_thread, w=args.w, dp_format=args.dp_format)
+             batch_per_thread=args.batch_per_thread, w=args.w,
+             dp_format=args.dp_format, gpu_target=args.smi_gpu)
