@@ -12,9 +12,10 @@ Architecture highlights:
     walk coalescence across walk ages)
   - Double-buffered warp-specialized producer-consumer kernel (15 walker warps + 1
     inverter warp per CTA, Ping-Pong fused single-pass, 3-warp symmetric
-    barrier.sync pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee)
-    delivering 29.26 B raw / 41.38 B equiv plain steps/s sustained (10-min soak @
-    600 W, CUDA 13.3; 29.53 B in 30 s bench) on NVIDIA RTX 5090
+    barrier.sync pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee,
+    mont_sqr_sub2_p3_28 + L1::no_allocate / L2::evict_last streaming loads)
+    delivering 29.99 B raw / 42.41 B equiv plain steps/s sustained (10-min soak @
+    600 W, CUDA 13.3; 30.44 B in 30 s bench) on NVIDIA RTX 5090
   - Per-context 256-entry SMEM walk table (10 KiB) + 5 vectorized uint4 SMEM prefix
     slots/bank with register high-limb packing (97.5 KiB SMEM <= 99 KiB, 0 global
     prefix traffic at B = 12); DP-only emission
