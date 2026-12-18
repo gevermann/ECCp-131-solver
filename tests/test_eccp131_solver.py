@@ -99,12 +99,14 @@ class EccP131SolverTests(unittest.TestCase):
         lib = s131.load_eccp131_cpu_replay_lib()
         self.assertIsNotNone(lib, "libeccp131_cpu_replay failed to load after make")
         table = s131.build_eccp131_table()
-        # Seed 1 enters a real 4-cycle at 333180..333184 and escapes at snapshot window 335876.
-        # Verify fast C11 replay at 335876 and 336000 against pure-Python replay starting from 335870.
-        fast_pre = s131.replay_walk_fast(1, 335870, table, w=32)
+        # Seed 1 enters a real 4-cycle at 333180..333184 and escapes at the next snapshot window + 4.
+        # Verify fast C11 replay across pre-escape, exact escape step, and post-escape against Python.
+        esc_snap = (333184 + s131.SNAP_MASK) & ~s131.SNAP_MASK
+        esc_step = esc_snap + 4
+        fast_pre = s131.replay_walk_fast(1, esc_snap - 2, table, w=32)
         self.assertIsNotNone(fast_pre)
-        fast_esc = s131.replay_walk_fast(1, 335876, table, w=32)
-        fast_post = s131.replay_walk_fast(1, 336000, table, w=32)
+        fast_esc = s131.replay_walk_fast(1, esc_step, table, w=32)
+        fast_post = s131.replay_walk_fast(1, esc_step + 124, table, w=32)
         self.assertIsNotNone(fast_esc)
         self.assertIsNotNone(fast_post)
         # Verify exact algebraic invariant a*P + b*Q == (x, y) across the real doubling escape!
@@ -114,14 +116,18 @@ class EccP131SolverTests(unittest.TestCase):
                 s131.ECCP131_CURVE.mul(res[3], s131.ECCP131_Q_POINT),
             )
             self.assertEqual(pt_check, (res[0], res[1]))
-        # Cross-check C11 vs pure-Python across 10,000 full steps from seed 1
+        # Cross-check C11 vs pure-Python across 10,000 full steps from seed 1 (crosses >= 2 SNAP_MASK periods)
         ref_10k = s131.replay_walk(1, 10000, table, w=32)
         fast_10k = s131.replay_walk_fast(1, 10000, table, w=32)
         self.assertEqual(fast_10k, ref_10k)
-        # And cross-check pure-Python vs C11 across the exact real cycle-escape window (335872..335880)
-        # by verifying step 335876 landed on the doubled canonical vertex (not the pre-escape vertex).
+        # Cross-check age-independent canonical doubled vertex at esc_step
         self.assertEqual(fast_esc[0], 827927649807856034863959210067373508718)
         self.assertEqual(fast_esc[1], 308940735354493143640287330743414533210)
+        # Also verify w=28 branch specialization in C11 matches pure-Python across 5,000 steps
+        self.assertEqual(
+            s131.replay_walk(1, 5000, table, w=28),
+            s131.replay_walk_fast(1, 5000, table, w=28),
+        )
 
     def test_async_dp_sink_checkpoint_and_collision_recovery(self):
         """AsyncDpSink persists DPs, invokes callbacks, and recovers 131-bit DL off-thread."""
@@ -391,6 +397,68 @@ class EccP131SolverTests(unittest.TestCase):
                             self.assertEqual((sn["x"], sn["y"], sn["branch_j"]), (pt_x2[0], pt_x2[1], j2))
                             self.assertEqual((sz["x"], sz["y"], sz["branch_j"]), (pt_xz[0], pt_xz[1], jz))
 
+            # Also exercise mont_mul_sub_p_28 at its bi(i=4) == UINT64_MAX (-1 mod 2^64) wrap-and-cancel
+            # ceiling (y1_m == p - 1 => (y1_m >> 84) == P1_EX34 + 1 == 0x48e1d43f2934) across General,
+            # escape_cycles_kernel, WarpSpec slow bank, and WarpSpec am == FULL_MASK fast hot path (both banks)!
+            pt_ymax = (
+                1295853576791484237468969606830257685684,
+                1471339956170518378107908566837496417864,
+            )
+            self.assertTrue(curve.on_curve(pt_ymax))
+            self.assertEqual(s131._to_mont(pt_ymax[1]), p_f - 1)
+            jy1 = (s131._to_mont(pt_ymax[0]) >> 28) & s131.TABLE_MASK
+            jy_zero = (jy1 + 1) & s131.TABLE_MASK
+            tbl_y = list(table)
+            tbl_y[jy1] = (pt_rx1[0], pt_rx1[1], 1, 0)
+            tbl_y[jy_zero] = (pt_rx1[0], pt_ymax[1], 1, 0)  # ry == y1 => lam === 0 & y1_m == p - 1
+            pty_2, _, _, jy2, _ = s131._step_one_point(pt_ymax, 1, 0, jy1, tbl_y, 28)
+            pty_z, _, _, jyz, _ = s131._step_one_point(pt_ymax, 1, 0, jy_zero, tbl_y, 28)
+            pty_dbl, _ = s131.canonicalize_point(curve.add(pt_ymax, pt_ymax))
+            jy_dbl = (s131._to_mont(pty_dbl[0]) >> 28) & s131.TABLE_MASK
+            snap_ymax = s131._snap_tag(s131._to_mont(pt_ymax[0]), jy1)
+            with mock.patch.object(s131, "build_eccp131_table", return_value=tbl_y):
+                with s131.EccP131CudaSolver(w=28, num_threads=1, batch_per_thread=2, init_walks=False) as sg_y:
+                    sg_y.set_slot_raw(0, pt_ymax[0], pt_ymax[1], seed_t=1, steps=0, active=1, branch_j=jy1)
+                    sg_y.set_slot_raw(1, pt_ymax[0], pt_ymax[1], seed_t=2, steps=0, active=1, branch_j=jy_zero)
+                    sg_y.step(1, auto_replace=False)
+                    s0, s1 = sg_y.get_walk_state(0), sg_y.get_walk_state(1)
+                    self.assertEqual((s0["x"], s0["y"], s0["branch_j"]), (pty_2[0], pty_2[1], jy2))
+                    self.assertEqual((s1["x"], s1["y"], s1["branch_j"]), (pty_z[0], pty_z[1], jyz))
+                    # Construct an exact 2-step cycle pt_ymax <-> p2_cyc (with neg=False on both steps and
+                    # x_m(pt_ymax) < x_m(p2_cyc)) so escape_cycles_kernel selects pt_ymax as canonical minimum
+                    # vertex and doubles pt_ymax (y1_m == p - 1) via mont_mul_sub_p_28!
+                    _, _, p2_cyc = s131.derive_start(1)
+                    j2_cyc = (s131._to_mont(p2_cyc[0]) >> 28) & s131.TABLE_MASK
+                    r1_cyc = curve.add(p2_cyc, (pt_ymax[0], (-pt_ymax[1]) % p_f))
+                    r2_cyc = curve.add(pt_ymax, (p2_cyc[0], (-p2_cyc[1]) % p_f))
+                tbl_cyc = list(table)
+                tbl_cyc[jy1] = (r1_cyc[0], r1_cyc[1], 1, 0)
+                tbl_cyc[j2_cyc] = (r2_cyc[0], r2_cyc[1], 1, 0)
+                with mock.patch.object(s131, "build_eccp131_table", return_value=tbl_cyc):
+                    with s131.EccP131CudaSolver(w=28, num_threads=1, batch_per_thread=1, init_walks=False) as sg_esc:
+                        sg_esc.set_slot_raw(0, pt_ymax[0], pt_ymax[1], seed_t=1,
+                                            steps=s131.SNAP_MASK, active=1, branch_j=jy1, snap_x=snap_ymax)
+                        sg_esc.step(3, auto_replace=False)
+                        se = sg_esc.get_walk_state(0)
+                        self.assertEqual(sg_esc.cycle_escapes, 1)
+                        self.assertEqual((se["x"], se["y"], se["branch_j"]), (pty_dbl[0], pty_dbl[1], jy_dbl))
+                with s131.EccP131CudaSolver(w=28, num_threads=480, batch_per_thread=12, init_walks=False) as sw_y:
+                    if sw_y.is_warpspec:
+                        _, _, (x_bg, y_bg) = s131.derive_start(88)
+                        b1_base = 480 * 6
+                        for step_init in (0, 20):
+                            for idx in range(sw_y.total_walks):
+                                sw_y.set_slot_raw(idx, x_bg, y_bg, seed_t=100 + idx, steps=step_init, active=1)
+                            sw_y.set_slot_raw(0, pt_ymax[0], pt_ymax[1], seed_t=1, steps=step_init, active=1, branch_j=jy1)
+                            sw_y.set_slot_raw(1, pt_ymax[0], pt_ymax[1], seed_t=2, steps=step_init, active=1, branch_j=jy_zero)
+                            sw_y.set_slot_raw(b1_base, pt_ymax[0], pt_ymax[1], seed_t=3, steps=step_init, active=1, branch_j=jy1)
+                            sw_y.set_slot_raw(b1_base + 1, pt_ymax[0], pt_ymax[1], seed_t=4, steps=step_init, active=1, branch_j=jy_zero)
+                            sw_y.step(1, auto_replace=False)
+                            for base in (0, b1_base):
+                                s0, s1 = sw_y.get_walk_state(base), sw_y.get_walk_state(base + 1)
+                                self.assertEqual((s0["x"], s0["y"], s0["branch_j"]), (pty_2[0], pty_2[1], jy2))
+                                self.assertEqual((s1["x"], s1["y"], s1["branch_j"]), (pty_z[0], pty_z[1], jyz))
+
     def test_cuda_two_contexts_distinct_tables_isolated(self):
         """Creating solver B with a different table must not corrupt solver A."""
         if not self.has_cuda:
@@ -594,19 +662,20 @@ class EccP131SolverTests(unittest.TestCase):
                     self.fail("ECCP131_REQUIRE_WARPSPEC=1 set, but GPU fell back to General kernel")
                 self.skipTest("GPU lacks 97.5 KiB dynamic SMEM for WarpSpec 15+1 kernel")
             # Initialize all 7,680 slots rapidly, leaving a few strategically inactive
-            # (including entire inactive warps wid=9 [gr=0] and wid=13 [gr=1]) and 1 degenerate slot!
+            # (including entire inactive warps wid=0 [gr=0], wid=12 [gr=0], and wid=13 [gr=1]) and 1 degenerate slot!
             sample_active = [
-                0, 1, 31, 32, 320, 352, 415, 448, 479,      # Bank 0 across groups (wid=9 [gr=0] & wid=13 [gr=1] inactive)
-                480 * 7 + 0, 480 * 7 + 320, 480 * 7 + 448, 480 * 7 + 479,
-                480 * 8 + 0, 480 * 8 + 31, 480 * 8 + 320, 480 * 8 + 352, 480 * 8 + 448,
-                480 * 15 + 0, 480 * 15 + 479,
+                32, 33, 63, 224, 320, 352, 448, 479,         # Bank 0 across groups (wid=0, wid=12, wid=13 inactive)
+                480 * 7 + 32, 480 * 7 + 320, 480 * 7 + 448, 480 * 7 + 479,
+                480 * 8 + 32, 480 * 8 + 63, 480 * 8 + 320, 480 * 8 + 352, 480 * 8 + 448,
+                480 * 15 + 32, 480 * 15 + 479,
             ]
             inactive_set = (
-                {5, 480 * 8 + 5}
-                | {b * 480 + (9 * 32 + l) for b in range(16) for l in range(32)}
+                {37, 480 * 8 + 37}
+                | {b * 480 + (0 * 32 + l) for b in range(16) for l in range(32)}
+                | {b * 480 + (12 * 32 + l) for b in range(16) for l in range(32)}
                 | {b * 480 + (13 * 32 + l) for b in range(16) for l in range(32)}
             )
-            degen_idx = 480 * 3 + 17  # Bank 0, paired warp 0, lane 17
+            degen_idx = 480 * 3 + 49  # Bank 0, paired warp 1, lane 17
             rx0, ry0, _, _ = table[7]
             _, _, (x_def, y_def) = s131.derive_start(1)
             for idx in range(solver.total_walks):
@@ -631,8 +700,8 @@ class EccP131SolverTests(unittest.TestCase):
             self.assertEqual(st_deg["steps"], 0)
             self.assertEqual(solver.abandoned, 1)
 
-            # Verify inactive slots stayed untouched (including wid=9 [gr=0] and wid=13 [gr=1])
-            for idx in (5, 480 * 8 + 5, 9 * 32, 13 * 32):
+            # Verify inactive slots stayed untouched (including wid=0 [gr=0], wid=12 [solo], and wid=13 [gr=1])
+            for idx in (37, 480 * 8 + 37, 0 * 32, 12 * 32, 13 * 32):
                 st_in = solver.get_walk_state(idx)
                 self.assertEqual(st_in["active"], 0)
                 self.assertEqual(st_in["steps"], 0)
@@ -827,24 +896,26 @@ class EccP131SolverTests(unittest.TestCase):
                 self.assertEqual((dps[0]["x"], dps[0]["y"]), f3_pt)
                 self.assertEqual(s_f3.cycle_escapes, 0)
 
-        # Non-DP 4-cycle match at exact max_len=335876 escapes identically across C11 & both GPU kernels
+        # Non-DP 4-cycle match at exact max_len=esc_step escapes identically across C11 & both GPU kernels
         # and increments solver.cycle_escapes!
-        st_335872 = s131.replay_walk_fast(1, 335872, table, w=32)
-        st_335876 = s131.replay_walk_fast(1, 335876, table, w=32)
-        self.assertIsNotNone(st_335872)
-        self.assertIsNotNone(st_335876)
+        esc_snap = (333184 + s131.SNAP_MASK) & ~s131.SNAP_MASK
+        esc_step = esc_snap + 4
+        st_pre_esc = s131.replay_walk_fast(1, esc_snap, table, w=32)
+        st_at_esc = s131.replay_walk_fast(1, esc_step, table, w=32)
+        self.assertIsNotNone(st_pre_esc)
+        self.assertIsNotNone(st_at_esc)
         for n_thr, b_thr in ((1, 1), (480, 14)):
             with s131.EccP131CudaSolver(w=32, num_threads=n_thr, batch_per_thread=b_thr,
-                                        max_len=335876, init_walks=False) as s_f6:
+                                        max_len=esc_step, init_walks=False) as s_f6:
                 s_f6.set_slot_raw(
-                    0, st_335872[0], st_335872[1], seed_t=1, steps=335872, active=1,
-                    branch_j=st_335872[4], snap_x=st_335872[5],
+                    0, st_pre_esc[0], st_pre_esc[1], seed_t=1, steps=esc_snap, active=1,
+                    branch_j=st_pre_esc[4], snap_x=st_pre_esc[5],
                 )
                 s_f6.step(10, auto_replace=False)
                 st_end = s_f6.get_walk_state(0)
                 self.assertEqual(st_end["active"], 0)
-                self.assertEqual(st_end["steps"], 335876)
-                self.assertEqual((st_end["x"], st_end["y"]), (st_335876[0], st_335876[1]))
+                self.assertEqual(st_end["steps"], esc_step)
+                self.assertEqual((st_end["x"], st_end["y"]), (st_at_esc[0], st_at_esc[1]))
                 self.assertEqual(s_f6.cycle_escapes, 1)
                 self.assertEqual(s_f6.abandoned, 1)
 
@@ -863,8 +934,8 @@ class EccP131SolverTests(unittest.TestCase):
                 self.assertEqual(st5["steps"], 5)
                 self.assertEqual((st5["x"], st5["y"]), (ref5[0], ref5[1]))
 
-        # Multi-w bit-exact parity across General and WarpSpec (w = 1, 31, 32, 33, 63)
-        for w_val in (1, 31, 32, 33, 63):
+        # Multi-w bit-exact parity across General and WarpSpec (w = 1, 28 [W_MODE=28], 31, 32 [W_MODE=32], 33, 63)
+        for w_val in (1, 28, 31, 32, 33, 63):
             with s131.EccP131CudaSolver(w=w_val, num_threads=1, batch_per_thread=1,
                                         init_walks=False) as sg, \
                  s131.EccP131CudaSolver(w=w_val, num_threads=480, batch_per_thread=14,
@@ -1149,7 +1220,8 @@ class EccP131SolverTests(unittest.TestCase):
 
             # Zero-work GPU stub must fail benchmark_eccp131 validation rather than printing PASS
             class ZeroWorkStub:
-                def __init__(self, num_threads, batch_per_thread, **_kw):
+                def __init__(self, num_threads, batch_per_thread, w=s131.DEFAULT_DP_WIDTH, **_kw):
+                    self.w = w
                     self.num_threads = num_threads
                     self.total_walks = num_threads * batch_per_thread
                     self.is_warpspec = False
@@ -1162,7 +1234,7 @@ class EccP131SolverTests(unittest.TestCase):
                 def get_walk_state(self, i):
                     x, y = s131.derive_start(100 + i)[2]
                     xm = s131._to_mont(x)
-                    j = (xm >> 32) & 255
+                    j = (xm >> self.w) & 255
                     return {"t": 100 + i, "active": 1, "steps": 0, "x": x, "y": y,
                             "branch_j": j, "snap_x": s131._snap_tag(xm, j)}
             with mock.patch.object(s131, "EccP131CudaSolver", ZeroWorkStub):
@@ -1190,31 +1262,877 @@ class EccP131SolverTests(unittest.TestCase):
             464551206555744558103120019875036220916,
             (986393059443858007602917914288680351958, 1530251428266927008742348387118092717994),
         )
+        s_pre = ((3094 + s131.SNAP_MASK) & ~s131.SNAP_MASK) - 1
         for replay_fn in (s131.replay_walk, s131.replay_walk_fast):
-            old_4095 = replay_fn(1, 4095, table, 32, start_override=c4_start)
-            fresh = (old_4095[2], old_4095[3], old_4095[:2])
-            esc_old = replay_fn(1, 4100, table, 32, start_override=c4_start)
+            old_pre = replay_fn(1, s_pre, table, 32, start_override=c4_start)
+            fresh = (old_pre[2], old_pre[3], old_pre[:2])
+            esc_old = replay_fn(1, s_pre + 5, table, 32, start_override=c4_start)
             esc_fresh = replay_fn(1, 4, table, 32, start_override=fresh)
             self.assertEqual(esc_old[:5], esc_fresh[:5])
-            self.assertNotEqual(esc_old[:2], old_4095[:2])
-            post_old = replay_fn(1, 4140, table, 32, start_override=c4_start)
+            self.assertNotEqual(esc_old[:2], old_pre[:2])
+            post_old = replay_fn(1, s_pre + 45, table, 32, start_override=c4_start)
             post_fresh = replay_fn(1, 44, table, 32, start_override=fresh)
             self.assertEqual(post_old[:5], post_fresh[:5])
         if self.has_cuda:
             for n_thr, b_thr in ((1, 1), (480, 14)):
                 with s131.EccP131CudaSolver(w=32, num_threads=n_thr, batch_per_thread=b_thr,
                                             init_walks=False) as s_c4:
-                    s_c4.set_slot_raw(0, old_4095[0], old_4095[1], seed_t=1, steps=4095,
-                                      active=1, branch_j=old_4095[4], snap_x=old_4095[5])
+                    s_c4.set_slot_raw(0, old_pre[0], old_pre[1], seed_t=1, steps=s_pre,
+                                      active=1, branch_j=old_pre[4], snap_x=old_pre[5])
                     s_c4.step(10, auto_replace=False)
                     st_c4 = s_c4.get_walk_state(0)
                     self.assertEqual(s_c4.cycle_escapes, 1)
                     self.assertEqual((st_c4["x"], st_c4["y"], st_c4["branch_j"]),
                                      (esc_old[0], esc_old[1], esc_old[4]))
-            # Default random seeds across two solver instances must not duplicate walks
-            with s131.EccP131CudaSolver(w=32, num_threads=1, batch_per_thread=1) as sa, \
-                 s131.EccP131CudaSolver(w=32, num_threads=1, batch_per_thread=1) as sb:
+            # Default random seeds across two solver instances must not duplicate walks, and default w == 28
+            with s131.EccP131CudaSolver(num_threads=1, batch_per_thread=1) as sa, \
+                 s131.EccP131CudaSolver(num_threads=1, batch_per_thread=1) as sb:
+                self.assertEqual(sa.w, 28)
                 self.assertNotEqual(sa.get_walk_state(0)["t"], sb.get_walk_state(0)["t"])
+
+    def test_binary_dp_sink_and_live_gpu_slot_checkpoint(self):
+        """Verify binary .dpbin AsyncDpSink durability/streaming/recovery and atomic
+        live GPU walk-slot checkpoint save/load + corruption rejection."""
+        import hashlib
+        import struct
+        import tracemalloc
+
+        c = s131.ECCP131_CURVE
+        l_test = 0x414159265358979323846264338327951
+        q_test = c.mul(l_test, s131.ECCP131_P_POINT)
+        w = 6
+        table = s131.build_eccp131_table(q_point=q_test)
+        mid = s131.replay_walk_fast(1, 5, table, w=w, q_point=q_test)
+        self.assertIsNotNone(mid)
+        mx, my, ma, mb, _, _ = mid
+        a2 = (ma + 999 * l_test) % s131.ECCP131_N
+        b2 = (mb - 999) % s131.ECCP131_N
+        dp_step = next(
+            k for k in range(6, 1281)
+            if (s131._to_mont(s131.replay_walk_fast(1, k, table, w=w, q_point=q_test)[0]) & ((1 << w) - 1)) == 0
+        )
+        end1 = s131.replay_walk_fast(1, dp_step, table, w=w, q_point=q_test)
+        end2 = s131.replay_walk_fast(2, dp_step - 5, table, w=w, q_point=q_test,
+                                     start_override=(a2, b2, (mx, my)))
+        dp1 = {"t": 1, "steps": dp_step, "x": end1[0], "y": end1[1]}
+        dp2 = {"t": 2, "steps": dp_step - 5, "x": end2[0], "y": end2[1]}
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Binary .dpbin persistence + collision recovery across restart
+            bin_ckpt = Path(td) / "campaign.dpbin"
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=bin_ckpt,
+                                  start_overrides={2: (a2, b2, (mx, my))}) as sink1:
+                self.assertEqual(sink1.checkpoint_format, "binary")
+                sink1.submit([dp1])
+            self.assertEqual(bin_ckpt.stat().st_size, 32 + 52)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=bin_ckpt,
+                                  start_overrides={2: (a2, b2, (mx, my))}) as sink2:
+                self.assertIn(dp1["x"], sink2.dp_table)
+                sink2.submit([dp2])
+                sink2.flush()
+                self.assertEqual(sink2.solution, l_test)
+            self.assertEqual(bin_ckpt.stat().st_size, 32 + 2 * 52)
+
+            # 2) Mismatched w or foreign file in binary mode raises ValueError WITHOUT modifying bytes
+            raw_before = bin_ckpt.read_bytes()
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=28, q_point=q_test, checkpoint_path=bin_ckpt)
+            self.assertEqual(bin_ckpt.read_bytes(), raw_before)
+
+            foreign_bin = Path(td) / "foreign.dpbin"
+            foreign_bin.write_bytes(b'{"other":true}\n')
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=foreign_bin)
+            self.assertEqual(foreign_bin.read_bytes(), b'{"other":true}\n')
+
+            # 3) Torn partial header, torn partial record (17 B), and torn 52 B trailing CRC-bad sector repair cleanly,
+            #    while mid-file CRC corruption raises ValueError without truncating!
+            torn_hdr = Path(td) / "torn_hdr.dpbin"
+            torn_hdr.write_bytes(raw_before[:11])
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=torn_hdr, track_collisions=False) as sh:
+                sh.submit([dp1])
+            self.assertEqual(torn_hdr.stat().st_size, 32 + 52)
+
+            torn_tail = Path(td) / "torn_tail.dpbin"
+            torn_tail.write_bytes(raw_before[:32 + 52] + b"\xaa" * 19)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=torn_tail) as st:
+                self.assertEqual(len(st.dp_table), 1)
+            self.assertEqual(torn_tail.stat().st_size, 32 + 52)
+
+            torn_sector = Path(td) / "torn_sector.dpbin"
+            bad_last = bytearray(raw_before)
+            bad_last[-1] ^= 0x80  # flip CRC bit in final 52 B record
+            torn_sector.write_bytes(bytes(bad_last))
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=torn_sector) as ss:
+                self.assertEqual(len(ss.dp_table), 1)
+            self.assertEqual(torn_sector.stat().st_size, 32 + 52)
+
+            mid_corrupt = Path(td) / "mid_corrupt.dpbin"
+            bad_mid = bytearray(raw_before)
+            bad_mid[32 + 51] ^= 0x80  # flip CRC bit in record 1 of 2
+            mid_corrupt.write_bytes(bytes(bad_mid))
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=mid_corrupt)
+            self.assertEqual(mid_corrupt.read_bytes(), bytes(bad_mid))
+
+            # 3b) Auto-detect magic on non-.dpbin extension (.dat), protect 1-byte foreign .dpbin and foreign
+            #     binary/non-JSON files in JSONL mode without truncating, reject CRC-valid off-curve trailing
+            #     .dpbin record without truncating, and roll back partial .dpbin batch writes on ENOSPC!
+            dat_bin = Path(td) / "campaign_dps.dat"
+            dat_bin.write_bytes(raw_before)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=dat_bin,
+                                  start_overrides={2: (a2, b2, (mx, my))}) as sdat:
+                self.assertEqual(sdat.checkpoint_format, "binary")
+                self.assertEqual(len(sdat.dp_table), 1)
+                self.assertEqual(sdat.solution, l_test)
+            self.assertEqual(dat_bin.read_bytes(), raw_before)
+
+            one_byte_foreign = Path(td) / "one_byte.dpbin"
+            one_byte_foreign.write_bytes(b"E")
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=one_byte_foreign)
+            self.assertEqual(one_byte_foreign.read_bytes(), b"E")
+
+            foreign_jsonl = Path(td) / "slots_foreign.ckpt"
+            foreign_payload = b"ECCP131SLOTS\x00\x01\x02\x03\x04\x05"
+            foreign_jsonl.write_bytes(foreign_payload)
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=foreign_jsonl)
+            self.assertEqual(foreign_jsonl.read_bytes(), foreign_payload)
+
+            crc_valid_offcurve = Path(td) / "crc_valid_offcurve.dpbin"
+            bad_x = dp1["x"]
+            bad_y = (dp1["y"] + 1) % s131.ECCP131_P
+            hi6_bad = ((bad_x >> 128) & 0x7) | (((bad_y >> 128) & 0x7) << 3)
+            crc26_bad = (s131.zlib.crc32(s131._DPBIN_CRC_INPUT.pack(
+                1, 10, bad_x & s131.UINT64_MAX, (bad_x >> 64) & s131.UINT64_MAX,
+                bad_y & s131.UINT64_MAX, (bad_y >> 64) & s131.UINT64_MAX, hi6_bad,
+            )) & s131.UINT32_MAX) >> 6
+            bad_rec52 = s131._DPBIN_REC_STRUCT.pack(
+                1, 10, bad_x & s131.UINT64_MAX, (bad_x >> 64) & s131.UINT64_MAX,
+                bad_y & s131.UINT64_MAX, (bad_y >> 64) & s131.UINT64_MAX, hi6_bad | (crc26_bad << 6),
+            )
+            oc_payload = raw_before[:32 + 52] + bad_rec52
+            crc_valid_offcurve.write_bytes(oc_payload)
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=crc_valid_offcurve)
+            self.assertEqual(crc_valid_offcurve.read_bytes(), oc_payload)
+
+            enospc_bin = Path(td) / "enospc.dpbin"
+            enospc_bin.write_bytes(raw_before[:32 + 52])
+
+            def _partial_enospc(fh, data: bytes):
+                fh.write(data[:19])
+                raise OSError(28, "No space left on device")
+
+            s_err = s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=enospc_bin, track_collisions=False)
+            try:
+                with mock.patch.object(s131, "_write_all_unbuffered", side_effect=_partial_enospc):
+                    s_err.submit([dp2])
+                    with self.assertRaises(OSError):
+                        s_err.flush()
+            finally:
+                try:
+                    s_err.close()
+                except OSError:
+                    pass
+            self.assertEqual(enospc_bin.read_bytes(), raw_before[:32 + 52])
+            self.assertEqual(s_err.processed, 0)
+            self.assertEqual(s_err.unprocessed_dps, [dp2])
+
+            # 4) Streaming O(1) memory (<1 MB peak) on a 5.5 MB .dpbin checkpoint
+            big_bin = Path(td) / "big.dpbin"
+            hdr_b = raw_before[:32]
+            rec_b = raw_before[32:84]
+            big_bin.write_bytes(hdr_b + rec_b * (5_500_000 // 52 + 1))
+            tracemalloc.start()
+            try:
+                with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=big_bin, track_collisions=False) as s_big:
+                    self.assertEqual(s_big.recovered_records, 5_500_000 // 52 + 1)
+                _, peak_b = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak_b, 1_000_000)
+
+            # 4b) Foreign JSONL preservation across ambiguous/impossible JSON prefixes, blank lines, and binary bytes
+            for idx_fg, fg_bytes in enumerate((
+                b"{not a checkpoint}",
+                b"{",
+                b'{"',
+                b'{"t',
+                b'{"t"',
+                b'{"other": 123',
+                b'{"t":000123',
+                b'{"t": 000123',
+                b'{"t":18446744073709551616,',
+                b'{"t":1,"steps":1,"x":' + str(s131.ECCP131_P).encode("ascii"),
+                b"\nforeign-data",
+                b"\n\x80\x00\x01",
+                b"   ",
+                b"   \n",
+                b"\n",
+                b"foreign-data",
+            )):
+                fg_path = Path(td) / f"foreign_guard_{idx_fg}.jsonl"
+                fg_path.write_bytes(fg_bytes)
+                with self.assertRaises(ValueError):
+                    s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=fg_path, track_collisions=False)
+                self.assertEqual(fg_path.read_bytes(), fg_bytes)
+
+            dp1_json = json.dumps(dp1).encode("utf-8")
+            for cut in (5, 8, 25, len(dp1_json) - 1):
+                torn_p = Path(td) / f"torn_prefix_{cut}.jsonl"
+                torn_p.write_bytes(dp1_json[:cut])
+                with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=torn_p, track_collisions=False) as sp:
+                    self.assertEqual(sp.recovered_records, 0)
+                    sp.submit([dp1])
+                self.assertEqual([json.loads(ln) for ln in torn_p.read_text(encoding="utf-8").splitlines()], [dp1])
+
+            # 4c) Short reads, premature body EOF, and non-blocking None (EAGAIN) MUST NOT truncate records
+            import io
+            import threading
+            from types import SimpleNamespace
+
+            class ShortReadBytesIO(io.BytesIO):
+                def read(self, n=-1):
+                    if n is None or n < 0:
+                        return super().read(5)
+                    return super().read(min(n, 5))
+
+            short_fh = ShortReadBytesIO(raw_before)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, track_collisions=False, checkpoint_format="binary") as s_sr:
+                s_sr._recover_and_load_binary_checkpoint(short_fh)
+                self.assertEqual(s_sr.recovered_records, 2)
+            self.assertEqual(short_fh.getvalue(), raw_before)
+
+            class PrematureEofBytesIO(io.BytesIO):
+                def read(self, n=-1):
+                    if self.tell() == 0:
+                        return super().read(12)
+                    return b""
+
+            eof_fh = PrematureEofBytesIO(raw_before)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, track_collisions=False, checkpoint_format="binary") as s_pe:
+                with self.assertRaises(ValueError):
+                    s_pe._recover_and_load_binary_checkpoint(eof_fh)
+            self.assertEqual(eof_fh.getvalue(), raw_before)
+
+            class PrematureBodyEofBytesIO(io.BytesIO):
+                def __init__(self, initial: bytes, cutoff: int):
+                    super().__init__(initial)
+                    self.cutoff = cutoff
+
+                def read(self, n=-1):
+                    pos = self.tell()
+                    if pos >= self.cutoff:
+                        return b""
+                    cap = self.cutoff - pos
+                    return super().read(cap if (n is None or n < 0) else min(n, cap))
+
+            body_eof_bin = PrematureBodyEofBytesIO(raw_before, cutoff=32 + 60)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, track_collisions=False, checkpoint_format="binary") as s_pbe:
+                with self.assertRaises(OSError):
+                    s_pbe._recover_and_load_binary_checkpoint(body_eof_bin)
+            self.assertEqual(body_eof_bin.getvalue(), raw_before)
+
+            two_jsonl = dp1_json + b"\n" + json.dumps(dp2).encode("utf-8") + b"\n"
+            body_eof_jl = PrematureBodyEofBytesIO(two_jsonl, cutoff=len(dp1_json) + 12)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, track_collisions=False) as s_jbe:
+                with self.assertRaises(OSError):
+                    s_jbe._recover_and_load_checkpoint(body_eof_jl)
+            self.assertEqual(body_eof_jl.getvalue(), two_jsonl)
+
+            class EagainBytesIO(io.BytesIO):
+                def read(self, _n=-1):
+                    return None
+
+                def readinto(self, _b):
+                    return None
+
+            with self.assertRaises(BlockingIOError):
+                s131._read_exact(EagainBytesIO(b"abc"), 3)
+            with self.assertRaises(BlockingIOError):
+                s131._read_into_exact(EagainBytesIO(b"abc"), bytearray(3))
+
+            # 4d) JSONL writer validation, 65535/65536 newline-less boundary consistency, and <1 MB memory
+            #     ceiling on both 60 KiB whitespace-padded lines and 65 KiB adversarial JSON array bombs
+            bad_jsonl = Path(td) / "reject_bad_write.jsonl"
+            s_jw = s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=bad_jsonl, track_collisions=False)
+            try:
+                s_jw.submit([{"other": True}])
+                with self.assertRaises(ValueError):
+                    s_jw.flush()
+            finally:
+                with self.assertRaises(ValueError):
+                    s_jw.close()
+            self.assertEqual(bad_jsonl.read_bytes(), b"")
+
+            extra_key_jsonl = Path(td) / "reject_extra_key.jsonl"
+            s_ek = s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=extra_key_jsonl, track_collisions=False)
+            try:
+                s_ek.submit([{**dp1, "extra": "x" * 100}])
+                with self.assertRaises(ValueError):
+                    s_ek.flush()
+            finally:
+                with self.assertRaises(ValueError):
+                    s_ek.close()
+            self.assertEqual(extra_key_jsonl.read_bytes(), b"")
+
+            oversized_chunk_jsonl = Path(td) / "oversized_same_chunk.jsonl"
+            oversized_line = (b" " * 70_000) + dp1_json + b"\n"
+            oversized_chunk_jsonl.write_bytes(oversized_line)
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=oversized_chunk_jsonl, track_collisions=False)
+            self.assertEqual(oversized_chunk_jsonl.read_bytes(), oversized_line)
+
+            # Exactly 65,536 B without '\n' must be rejected without mutating to 65,537 B;
+            # 65,535 B without '\n' normalizes to 65,536 B and reopens cleanly!
+            edge_65536 = Path(td) / "edge_65536_nonl.jsonl"
+            payload_65536 = (b" " * (65536 - len(dp1_json))) + dp1_json
+            self.assertEqual(len(payload_65536), 65536)
+            edge_65536.write_bytes(payload_65536)
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=edge_65536, track_collisions=False)
+            self.assertEqual(edge_65536.read_bytes(), payload_65536)
+
+            edge_65535 = Path(td) / "edge_65535_nonl.jsonl"
+            payload_65535 = (b" " * (65535 - len(dp1_json))) + dp1_json
+            self.assertEqual(len(payload_65535), 65535)
+            edge_65535.write_bytes(payload_65535)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=edge_65535, track_collisions=False) as se1:
+                self.assertEqual(se1.recovered_records, 1)
+            self.assertEqual(edge_65535.stat().st_size, 65536)
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=edge_65535, track_collisions=False) as se2:
+                self.assertEqual(se2.recovered_records, 1)
+
+            array_bomb_jsonl = Path(td) / "array_bomb.jsonl"
+            bomb_bytes = b"[" + (b"{}," * 21840) + b"{}]\n"
+            self.assertLessEqual(len(bomb_bytes), 65536)
+            array_bomb_jsonl.write_bytes(bomb_bytes)
+            tracemalloc.start()
+            try:
+                with self.assertRaises(ValueError):
+                    s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=array_bomb_jsonl, track_collisions=False)
+                _, peak_bomb = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak_bomb, 1_000_000)
+
+            padded_60k_jsonl = Path(td) / "padded_60k.jsonl"
+            padded_line = (b" " * 60_000) + dp1_json + b"\n"
+            padded_60k_jsonl.write_bytes(padded_line * 80)
+            tracemalloc.start()
+            try:
+                with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=padded_60k_jsonl,
+                                      track_collisions=False) as s_p60:
+                    self.assertEqual(s_p60.recovered_records, 80)
+                _, peak_p60 = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak_p60, 1_000_000)
+
+            # 4e) Partial-write rollback accounting when initial seek fails or rollback truncate fails,
+            #     plus persist-before-callback ensuring zero callback side effects on write failure
+            cb_calls_on_enospc = []
+            enospc_nocb = Path(td) / "enospc_nocb.dpbin"
+            enospc_nocb.write_bytes(hdr_b)
+            s_ncb = s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=enospc_nocb,
+                                     on_dp=cb_calls_on_enospc.append, track_collisions=False)
+            try:
+                with mock.patch.object(s131, "_write_all_unbuffered", side_effect=_partial_enospc):
+                    s_ncb.submit([dp1, dp2])
+                    with self.assertRaises(OSError):
+                        s_ncb.flush()
+            finally:
+                with self.assertRaises(OSError):
+                    s_ncb.close()
+            self.assertEqual(cb_calls_on_enospc, [])
+            self.assertEqual(enospc_nocb.read_bytes(), hdr_b)
+            self.assertEqual(s_ncb.processed, 0)
+            self.assertEqual(s_ncb.unprocessed_dps, [dp1, dp2])
+
+            class FailSeekAndTruncateIO(io.BytesIO):
+                def __init__(self, initial: bytes, fail_seek: bool, fail_trunc: bool):
+                    super().__init__(initial)
+                    self.fail_seek = fail_seek
+                    self.fail_trunc = fail_trunc
+
+                def seek(self, pos, whence=0):
+                    if self.fail_seek:
+                        raise OSError("ESPIPE on seek")
+                    return super().seek(pos, whence)
+
+                def truncate(self, pos=None):
+                    if self.fail_trunc:
+                        raise OSError("EIO on truncate")
+                    return super().truncate(pos)
+
+            def _write_60_then_enospc(fh, data: bytes):
+                fh.write(data[:60])
+                raise OSError(28, "ENOSPC after 60 B")
+
+            # Initial seek fails -> 0 bytes written, 0 processed, 2 returned for retry
+            fake_seek_io = FailSeekAndTruncateIO(hdr_b, fail_seek=False, fail_trunc=False)
+            with mock.patch.object(s131, "fcntl", None), \
+                 mock.patch("builtins.open", return_value=fake_seek_io):
+                s_fseek = s131.AsyncDpSink(
+                    table, w=w, q_point=q_test, checkpoint_path=Path(td) / "fseek.dpbin",
+                    track_collisions=False, checkpoint_format="binary",
+                )
+            fake_seek_io.fail_seek = True
+            try:
+                with mock.patch.object(s131, "_write_all_unbuffered", side_effect=_write_60_then_enospc):
+                    s_fseek.submit([dp1, dp2])
+                    with self.assertRaises(OSError):
+                        s_fseek.flush()
+            finally:
+                with self.assertRaises(OSError):
+                    s_fseek.close()
+            self.assertEqual(s_fseek.processed, 0)
+            self.assertEqual(s_fseek.unprocessed_dps, [dp1, dp2])
+
+            # 60 B written (1 complete 52 B record + 8 B torn) + truncate fails -> rollback_failed=True,
+            # processed=0, persisted_unprocessed_dps=[dp1], unprocessed_dps=[dp2]
+            class NoCloseFailTruncIO(FailSeekAndTruncateIO):
+                def close(self):
+                    self.was_closed = True
+
+            fake_trunc_io = NoCloseFailTruncIO(hdr_b, fail_seek=False, fail_trunc=False)
+            with mock.patch.object(s131, "fcntl", None), \
+                 mock.patch("builtins.open", return_value=fake_trunc_io):
+                s_ftrunc = s131.AsyncDpSink(
+                    table, w=w, q_point=q_test, checkpoint_path=Path(td) / "ftrunc.dpbin",
+                    track_collisions=False, checkpoint_format="binary",
+                )
+            fake_trunc_io.fail_trunc = True
+            try:
+                with mock.patch.object(s131, "_write_all_unbuffered", side_effect=_write_60_then_enospc):
+                    s_ftrunc.submit([dp1, dp2])
+                    with self.assertRaises(OSError):
+                        s_ftrunc.flush()
+            finally:
+                with self.assertRaises(OSError):
+                    s_ftrunc.close()
+            self.assertTrue(s_ftrunc.rollback_failed)
+            self.assertFalse(s_ftrunc.rollback_state_unknown)
+            self.assertEqual(len(fake_trunc_io.getvalue()), 32 + 60)
+            self.assertEqual(s_ftrunc.processed, 0)
+            self.assertEqual(s_ftrunc.persisted_unprocessed_dps, [dp1])
+            self.assertEqual(s_ftrunc.unprocessed_dps, [dp2])
+
+            # Callback failure on record 0 + truncate failure: processed stays 0 (not 2!),
+            # persisted_unprocessed_dps=[dp1, dp2], unprocessed_dps=[]
+            fake_cb_trunc_io = NoCloseFailTruncIO(hdr_b, fail_seek=False, fail_trunc=False)
+            with mock.patch.object(s131, "fcntl", None), \
+                 mock.patch("builtins.open", return_value=fake_cb_trunc_io):
+                s_cb_trunc = s131.AsyncDpSink(
+                    table, w=w, q_point=q_test, checkpoint_path=Path(td) / "cbtrunc.dpbin",
+                    on_dp=lambda _d: (_ for _ in ()).throw(RuntimeError("cb boom")),
+                    track_collisions=False, checkpoint_format="binary",
+                )
+            fake_cb_trunc_io.fail_trunc = True
+            try:
+                s_cb_trunc.submit([dp1, dp2])
+                with self.assertRaises(RuntimeError):
+                    s_cb_trunc.flush()
+            finally:
+                with self.assertRaises(RuntimeError):
+                    s_cb_trunc.close()
+            self.assertTrue(s_cb_trunc.rollback_failed)
+            self.assertEqual(s_cb_trunc.processed, 0)
+            self.assertEqual(s_cb_trunc.persisted_unprocessed_dps, [dp1, dp2])
+            self.assertEqual(s_cb_trunc.unprocessed_dps, [])
+
+            # Partial write + truncate failure + post-error seek failure -> rollback_state_unknown=True
+            class FailPostWriteSeekIO(NoCloseFailTruncIO):
+                def __init__(self, initial: bytes):
+                    super().__init__(initial, fail_seek=False, fail_trunc=False)
+                    self.post_write_fail = False
+
+                def seek(self, pos, whence=0):
+                    if self.post_write_fail:
+                        raise OSError("EIO on post-error seek")
+                    return super().seek(pos, whence)
+
+            fake_unk_io = FailPostWriteSeekIO(hdr_b)
+            with mock.patch.object(s131, "fcntl", None), \
+                 mock.patch("builtins.open", return_value=fake_unk_io):
+                s_unk = s131.AsyncDpSink(
+                    table, w=w, q_point=q_test, checkpoint_path=Path(td) / "unk.dpbin",
+                    track_collisions=False, checkpoint_format="binary",
+                )
+            fake_unk_io.fail_trunc = True
+
+            def _write_60_then_break_seek(fh, data: bytes):
+                fh.write(data[:60])
+                fh.post_write_fail = True
+                raise OSError(28, "ENOSPC + broken metadata")
+
+            try:
+                with mock.patch.object(s131, "_write_all_unbuffered", side_effect=_write_60_then_break_seek):
+                    s_unk.submit([dp1, dp2])
+                    with self.assertRaises(OSError) as cm_unk:
+                        s_unk.flush()
+            finally:
+                with self.assertRaises(OSError):
+                    s_unk.close()
+            self.assertTrue(s_unk.rollback_failed)
+            self.assertTrue(s_unk.rollback_state_unknown)
+            self.assertEqual(s_unk.processed, 0)
+            self.assertEqual(s_unk.persisted_unprocessed_dps, [])
+            self.assertEqual(s_unk.unprocessed_dps, [dp1, dp2])
+            if hasattr(cm_unk.exception, "__notes__"):
+                self.assertTrue(any("unknown" in n for n in cm_unk.exception.__notes__))
+
+            # 4f) Reentrant on_dp callback calling save_slot_checkpoint / load_slot_checkpoint / step
+            #     cannot deadlock when another thread holds _step_lock inside save_slot_checkpoint -> sink.flush()!
+            cb_in_re, saver_started, release_cb = (threading.Event() for _ in range(3))
+            cb_re_errors = []
+            slot_mock_path = Path(td) / "mock_reentrant.ckpt"
+            dp_mock_path = Path(td) / "mock_reentrant.dpbin"
+            mock_s = s131.EccP131CudaSolver.__new__(s131.EccP131CudaSolver)
+            mock_s._step_lock = threading.Lock()
+            mock_s._lock = threading.Lock()
+            mock_s.ctx = 1
+            mock_s.w = w
+            mock_s.q_point = q_test
+            mock_s.tag = b"eccp131-v1"
+            mock_s.table = table
+            mock_s.num_threads = 1
+            mock_s.batch_per_thread = 1
+            mock_s.total_walks = 1
+            mock_s.max_len = 1000
+            mock_s.is_warpspec = False
+            mock_s.rng_t = lambda: 1
+            mock_s.steps_done = 0
+            mock_s.abandoned = 0
+            mock_s.cycle_escapes = 0
+            mock_s._pending_refills = s131.deque()
+            mock_s._unprocessed_dps = s131.deque()
+            mock_s._pending_dps = []
+            mock_s._solution = None
+            mock_s.lib = SimpleNamespace(
+                eccp131_cuda_export_slots=lambda *_a: 0,
+                eccp131_cuda_cycle_escapes=lambda _c: 0,
+                eccp131_cuda_set_slot=lambda *_a: 0,
+                eccp131_cuda_destroy=lambda _c: None,
+            )
+
+            # Active slot validation in set_slot_raw rejects off-curve (0, 0) and odd-y_m on-curve points,
+            # while allowing inactive slots (active=0)
+            with self.assertRaises(ValueError):
+                mock_s.set_slot_raw(0, 0, 0, seed_t=1, active=1)
+            odd_ym_x = 0x145E0FCB3271BCF7708B10D75205F93E5
+            odd_ym_y = 0x47BF3630CB283A506F53D0BB49DB0A96F
+            self.assertTrue(c.on_curve((odd_ym_x, odd_ym_y)))
+            self.assertEqual(s131._to_mont(odd_ym_y) & 1, 1)
+            with self.assertRaises(ValueError):
+                mock_s.set_slot_raw(0, odd_ym_x, odd_ym_y, seed_t=1, active=1)
+            mock_s.set_slot_raw(0, odd_ym_x, odd_ym_y, seed_t=1, active=0)
+
+            def _deadlock_probe_cb(_dp):
+                cb_in_re.set()
+                release_cb.wait(timeout=3.0)
+                for fn in (
+                    lambda: mock_s.save_slot_checkpoint(slot_mock_path),
+                    lambda: mock_s.load_slot_checkpoint(slot_mock_path),
+                    lambda: mock_s.step(1, auto_replace=False),
+                    lambda: mock_s.set_slot_raw(0, odd_ym_x, odd_ym_y, seed_t=1, active=0),
+                ):
+                    try:
+                        fn()
+                    except RuntimeError as exc:
+                        cb_re_errors.append(str(exc))
+
+            fsync_fds = []
+            real_fsync = os.fsync
+
+            def _spy_fsync(fd):
+                fsync_fds.append(fd)
+                return real_fsync(fd)
+
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=dp_mock_path,
+                                  on_dp=_deadlock_probe_cb, track_collisions=False) as sink_dl:
+                mock_s.dp_sink = sink_dl
+                sink_dl.submit([dp1])
+                self.assertTrue(cb_in_re.wait(timeout=2.0))
+                orig_flush = sink_dl.flush
+
+                def _signaling_flush(*a, **kw):
+                    saver_started.set()
+                    return orig_flush(*a, **kw)
+
+                with mock.patch("os.fsync", side_effect=_spy_fsync), \
+                     mock.patch.object(sink_dl, "flush", side_effect=_signaling_flush):
+                    saver_err = []
+
+                    def _run_saver():
+                        try:
+                            mock_s.save_slot_checkpoint(slot_mock_path)
+                        except BaseException as exc:
+                            saver_err.append(exc)
+
+                    t_save = threading.Thread(target=_run_saver, daemon=True)
+                    t_save.start()
+                    self.assertTrue(saver_started.wait(timeout=2.0))
+                    release_cb.set()
+                    t_save.join(timeout=3.0)
+                    self.assertFalse(t_save.is_alive(), "save_slot_checkpoint deadlocked with reentrant on_dp")
+                    self.assertEqual(saver_err, [])
+                    self.assertEqual(len(cb_re_errors), 4)
+                    self.assertTrue(slot_mock_path.exists())
+                    self.assertGreaterEqual(len(fsync_fds), 2)
+
+                # save_slot_checkpoint must refuse to clobber active dp_sink path, independently locked
+                # AsyncDpSink path, or non-empty non-slot-checkpoint files!
+                dp_bytes_pre = dp_mock_path.read_bytes()
+                with self.assertRaises(ValueError):
+                    mock_s.save_slot_checkpoint(dp_mock_path)
+                self.assertEqual(dp_mock_path.read_bytes(), dp_bytes_pre)
+
+                other_locked = Path(td) / "independent_locked.dpbin"
+                with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=other_locked,
+                                      track_collisions=False) as other_sink:
+                    other_sink.submit([dp1])
+                    other_sink.flush(fsync=True)
+                    locked_bytes = other_locked.read_bytes()
+                    with self.assertRaises(BlockingIOError):
+                        mock_s.save_slot_checkpoint(other_locked)
+                    self.assertEqual(other_locked.read_bytes(), locked_bytes)
+
+                foreign_target = Path(td) / "important_user_file.txt"
+                foreign_target.write_bytes(b"do not overwrite me")
+                with self.assertRaises(ValueError):
+                    mock_s.save_slot_checkpoint(foreign_target)
+                self.assertEqual(foreign_target.read_bytes(), b"do not overwrite me")
+
+                # EIO during directory fsync must propagate (not be silently discarded)
+                with mock.patch("os.fsync", side_effect=OSError(s131.errno.EIO, "disk I/O error")):
+                    with self.assertRaises(OSError):
+                        s131._fsync_parent_dir(slot_mock_path)
+
+            # Calling flush(fsync=True) after close() must raise RuntimeError rather than silently doing 0 fsyncs
+            with self.assertRaises(RuntimeError):
+                sink_dl.flush(fsync=True)
+            # Overwriting an existing valid .ckpt exercises held advisory flock across os.replace
+            mock_s.dp_sink = None
+            mock_s.save_slot_checkpoint(slot_mock_path)
+            mock_s.close()
+
+            # Unclosed AsyncDpSink dropped on exception / scope exit must be GC-finalized cleanly
+            # (releasing flock, FD, and _ACTIVE_CHECKPOINT_PATHS / _ACTIVE_CHECKPOINT_INODES)
+            import gc
+            import warnings
+            gc_ckpt = Path(td) / "gc_unclosed.dpbin"
+
+            def _drop_unclosed_sink():
+                _s_leak = s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=gc_ckpt,
+                                           track_collisions=False)
+                raise ValueError("caller failed before entering context manager")
+
+            with self.assertRaises(ValueError):
+                _drop_unclosed_sink()
+            gc.collect()
+            gc.collect()
+            with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=gc_ckpt,
+                                  track_collisions=False) as s_reopen_gc:
+                s_reopen_gc.submit([dp1])
+                s_reopen_gc.flush()
+                self.assertEqual(s_reopen_gc.processed, 1)
+
+            # Multi-record JSONL checkpoint with torn trailing bytes containing '[' (0x5b) must
+            # truncate the torn tail cleanly, whereas balanced non-DP JSON array raises ValueError
+            for idx_tb, torn_tail_b in enumerate((b'{"t": 2, "steps": \xff[\x80', b"[[[")):
+                tb_path = Path(td) / f"torn_bracket_tail_{idx_tb}.jsonl"
+                tb_path.write_bytes(dp1_json + b"\n" + torn_tail_b)
+                with s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=tb_path,
+                                      track_collisions=False) as s_tb:
+                    self.assertEqual(s_tb.recovered_records, 1)
+                self.assertEqual(tb_path.read_bytes(), dp1_json + b"\n")
+
+            bal_non_dp = Path(td) / "balanced_non_dp.jsonl"
+            bal_payload = dp1_json + b"\n[{}, {}]"
+            bal_non_dp.write_bytes(bal_payload)
+            with self.assertRaises(ValueError):
+                s131.AsyncDpSink(table, w=w, q_point=q_test, checkpoint_path=bal_non_dp, track_collisions=False)
+            self.assertEqual(bal_non_dp.read_bytes(), bal_payload)
+
+            # 4g) Strict parameter validation in benchmark_eccp131 & benchmarks/soak_600w.py + -i GPU scoping
+            for bad_args in (
+                {"iters": 0},
+                {"iters": True},
+                {"iters": float("nan")},
+                {"iters": float("inf")},
+                {"min_seconds": True},
+                {"min_seconds": -0.1},
+                {"min_seconds": float("nan")},
+                {"min_seconds": 10 ** 400},
+                {"warmup_seconds": False},
+                {"warmup_seconds": float("inf")},
+                {"warmup_seconds": 10 ** 400},
+                {"w": True},
+            ):
+                with self.assertRaises(ValueError):
+                    s131.benchmark_eccp131(**bad_args)
+
+            from benchmarks import soak_600w
+            for bad_soak in (
+                {"prewarm_sec": 0.0},
+                {"prewarm_sec": True},
+                {"prewarm_sec": float("nan")},
+                {"prewarm_sec": 10 ** 400},
+                {"measure_sec": False},
+                {"measure_sec": -1.0},
+                {"measure_sec": 10 ** 400},
+                {"dp_format": "csv"},
+            ):
+                with self.assertRaises(ValueError):
+                    soak_600w.run_soak(**bad_soak)
+
+            for bad_smi in ("nan, 67, 2678, P0", "inf, 67, 2678, P0", "-5.0, 67, 2678, P0"):
+                with self.assertRaises(ValueError):
+                    soak_600w._parse_smi_csv_row(bad_smi)
+            self.assertEqual(soak_600w._format_window_label(600.0, upper=False), "10-Minute")
+            self.assertEqual(soak_600w._format_window_label(300.0, upper=True), "5-MINUTE")
+            self.assertEqual(soak_600w._format_window_label(45.0, upper=False), "45-Second")
+
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "2,3"}):
+                self.assertEqual(soak_600w._default_smi_gpu_target(), "2")
+                with mock.patch.object(soak_600w.subprocess, "check_output", return_value="599.9, 67, 2678, P0\n") as m_co:
+                    pw, tp, ck, ps = soak_600w.sample_smi_once()
+                    self.assertEqual((pw, tp, ck, ps), (599.9, 67, 2678, "P0"))
+                    cmd_passed = m_co.call_args[0][0]
+                    self.assertIn("-i", cmd_passed)
+                    self.assertEqual(cmd_passed[cmd_passed.index("-i") + 1], "2")
+
+                fake_stdout = io.StringIO("600.0, 66, 2680, P0\n")
+                fake_proc = SimpleNamespace(
+                    stdout=fake_stdout,
+                    terminate=lambda: None,
+                    wait=lambda timeout=None: 0,
+                    kill=lambda: None,
+                )
+                with warnings.catch_warnings(record=True) as w_rec:
+                    warnings.simplefilter("always", ResourceWarning)
+                    with mock.patch.object(soak_600w.subprocess, "Popen", return_value=fake_proc):
+                        mon = soak_600w.SmiMonitor(interval_sec=2)
+                        mon.close()
+                    self.assertTrue(fake_stdout.closed)
+                    self.assertEqual([x for x in w_rec if issubclass(x.category, ResourceWarning)], [])
+
+            if not self.has_cuda:
+                return
+
+            # 5) Live GPU walk-slot checkpoint save/load round-trip + atomic corruption rejection
+            slot_ckpt = Path(td) / "slots.ckpt"
+            with s131.EccP131CudaSolver(w=28, num_threads=480, batch_per_thread=12,
+                                        rng_t=itertools.count(7000).__next__) as s_orig:
+                # Advance past a snapshot boundary and disable auto_replace on 1 call with small w?
+                # Here w=28: step SNAP_MASK + 20 steps, deactivate slot 5 manually, and queue a pending refill!
+                s_orig.step(s131.SNAP_MASK + 20, auto_replace=True)
+                st3 = s_orig.get_walk_state(3)
+                s_orig.set_slot_raw(5, st3["x"], st3["y"], seed_t=55555, steps=0, active=0)
+                s_orig._pending_refills.append(5)
+                s_orig.save_slot_checkpoint(slot_ckpt)
+                pre_states = [s_orig.get_walk_state(i) for i in (0, 3, 5, 384, 479, 480 * 6, 480 * 11 + 479)]
+                s_orig.step(200, auto_replace=True)
+                exp_after = [s_orig.get_walk_state(i) for i in (0, 3, 5, 384, 479, 480 * 6, 480 * 11 + 479)]
+                exp_steps_done = s_orig.steps_done
+
+            with s131.EccP131CudaSolver(w=28, num_threads=480, batch_per_thread=12,
+                                        rng_t=itertools.count(7000 + 480 * 12).__next__,
+                                        init_walks=False) as s_restored:
+                s_restored.load_slot_checkpoint(slot_ckpt)
+                self.assertEqual(list(s_restored._pending_refills), [5])
+                got_pre = [s_restored.get_walk_state(i) for i in (0, 3, 5, 384, 479, 480 * 6, 480 * 11 + 479)]
+                self.assertEqual(got_pre, pre_states)
+
+                # Verify tampered SHA-256, wrong-w solver, and re-signed off-curve active point all fail
+                # ATOMICALLY without corrupting s_restored's live GPU state!
+                good_bytes = slot_ckpt.read_bytes()
+                tampered_sha = Path(td) / "bad_sha.ckpt"
+                b_sha = bytearray(good_bytes)
+                b_sha[-1] ^= 0x01
+                tampered_sha.write_bytes(bytes(b_sha))
+                with self.assertRaises(ValueError):
+                    s_restored.load_slot_checkpoint(tampered_sha)
+
+                with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12, init_walks=False) as s_w32:
+                    with self.assertRaises(ValueError):
+                        s_w32.load_slot_checkpoint(slot_ckpt)
+
+                # Corrupt slot 0 x_lo.x ^= 1 (off-curve active point!) and re-sign trailing SHA-256
+                # to test C++ host_u140_on_curve atomic rejection!
+                off_curve_ckpt = Path(td) / "off_curve.ckpt"
+                b_oc = bytearray(good_bytes[:-32])
+                hdr_sz = s131._SLOT_CKPT_HDR_STRUCT.size
+                x0_limb0 = struct.unpack_from("<I", b_oc, hdr_sz)[0]
+                struct.pack_into("<I", b_oc, hdr_sz, (x0_limb0 ^ 1) & 0x0FFFFFFF)
+                off_curve_ckpt.write_bytes(bytes(b_oc) + hashlib.sha256(b_oc).digest())
+                with self.assertRaises(ValueError):
+                    s_restored.load_slot_checkpoint(off_curve_ckpt)
+
+                # Negate slot 0 y_m -> p - y_m (on-curve, but ODD Montgomery y_m!) and re-sign SHA-256
+                # to test C++ canonical even-y_m atomic rejection!
+                odd_y_ckpt = Path(td) / "odd_ym.ckpt"
+                b_oy = bytearray(good_bytes[:-32])
+                n_slots = s_restored.total_walks
+                y_lo_off = hdr_sz + 16 * n_slots
+                xy4_off = hdr_sz + 32 * n_slots
+                y0_l0, y0_l1, y0_l2, y0_l3 = struct.unpack_from("<IIII", b_oy, y_lo_off)
+                xy4_x0, xy4_y0 = struct.unpack_from("<II", b_oy, xy4_off)
+                ym0_int = y0_l0 | (y0_l1 << 28) | (y0_l2 << 56) | (y0_l3 << 84) | ((xy4_y0 & 0x00FFFFFF) << 112)
+                ym0_neg = (s131.ECCP131_P - ym0_int) % s131.ECCP131_P
+                self.assertEqual(ym0_neg & 1, 1)
+                struct.pack_into(
+                    "<IIII", b_oy, y_lo_off,
+                    ym0_neg & 0x0FFFFFFF,
+                    (ym0_neg >> 28) & 0x0FFFFFFF,
+                    (ym0_neg >> 56) & 0x0FFFFFFF,
+                    (ym0_neg >> 84) & 0x0FFFFFFF,
+                )
+                struct.pack_into("<II", b_oy, xy4_off, xy4_x0, (xy4_y0 & 0xFF000000) | ((ym0_neg >> 112) & 0x00FFFFFF))
+                odd_y_ckpt.write_bytes(bytes(b_oy) + hashlib.sha256(b_oy).digest())
+                with self.assertRaises(ValueError):
+                    s_restored.load_slot_checkpoint(odd_y_ckpt)
+
+                # Reject checkpoint listing an ACTIVE slot (slot 0) inside _pending_refills!
+                active_refill_ckpt = Path(td) / "active_refill.ckpt"
+                b_ar = bytearray(good_bytes[:-36]) + struct.pack("<I", 0)
+                active_refill_ckpt.write_bytes(bytes(b_ar) + hashlib.sha256(b_ar).digest())
+                with self.assertRaises(ValueError):
+                    s_restored.load_slot_checkpoint(active_refill_ckpt)
+
+                # Verify queued host patch + stale _unprocessed_dps/_pending_dps are cleared on valid reload!
+                s_restored.set_slot_raw(0, s131.ECCP131_P_POINT[0], s131.ECCP131_P_POINT[1],
+                                        seed_t=999999, steps=0, active=0)
+                s_restored._unprocessed_dps.append(dp1)
+                s_restored._pending_dps.append(dp2)
+                s_restored.load_slot_checkpoint(slot_ckpt)
+                self.assertEqual(len(s_restored._unprocessed_dps), 0)
+                self.assertEqual(len(s_restored._pending_dps), 0)
+                self.assertEqual([s_restored.get_walk_state(i) for i in (0, 3, 5, 384, 479, 480 * 6, 480 * 11 + 479)],
+                                 pre_states)
+
+                # Live GPU slots in s_restored must remain 100% intact after all rejected loads!
+                s_restored.step(200, auto_replace=True)
+                self.assertEqual(s_restored.steps_done, exp_steps_done)
+                got_after = [s_restored.get_walk_state(i) for i in (0, 3, 5, 384, 479, 480 * 6, 480 * 11 + 479)]
+                self.assertEqual(got_after, exp_after)
+
+            # 6) Small 1-walk (64 B payload, pymalloc 8-mod-16 alignment stress) slot checkpoint + small-w bench check
+            tiny_ckpt = Path(td) / "tiny1.ckpt"
+            for _ in range(4):
+                with s131.EccP131CudaSolver(w=28, num_threads=1, batch_per_thread=1,
+                                            rng_t=itertools.count(4242).__next__) as s_tiny:
+                    s_tiny.step(17, auto_replace=True)
+                    st_tiny = s_tiny.get_walk_state(0)
+                    s_tiny.save_slot_checkpoint(tiny_ckpt)
+                    s_tiny.step(1, auto_replace=False)
+                    s_tiny.set_slot_raw(0, s131.ECCP131_P_POINT[0], s131.ECCP131_P_POINT[1],
+                                        seed_t=1, steps=0, active=0)
+                    s_tiny.load_slot_checkpoint(tiny_ckpt)
+                    self.assertEqual(s_tiny.get_walk_state(0), st_tiny)
 
 
 if __name__ == "__main__":

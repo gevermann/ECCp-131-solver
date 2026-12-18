@@ -1,55 +1,55 @@
-# Author-Measured RTX 5090 Benchmark Logs (ABI v8, CUDA 13.3.73)
+# Author-Measured RTX 5090 Benchmark Logs (ABI v9 / CPU ABI v5, CUDA 13.3.73)
 #
 # Environment:
 #   GPU          : NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, 32 GB GDDR7, 96 MB L2)
-#   Power limit  : 600.00 W (power.max_limit = 600.00 W) — Sections 1 & 2 (+ compute-sanitizer racecheck/synccheck)
-#                  575.00 W stock board limit            — Section 3 (earlier baseline reference)
+#   Power limit  : 600.00 W (power.max_limit = 600.00 W) — Sections 1, 2 & 3 (+ compute-sanitizer racecheck/synccheck)
 #   Driver       : 610.57.04
 #   CUDA Toolkit : 13.3 (nvcc V13.3.73)
 #   Container    : nvidia/cuda:13.3.1-devel-ubuntu26.04
 
 --------------------------------------------------------------------------------
-1. 10-Minute Sustained 600 W Production Soak
+1. 10-Minute Sustained 600 W Production Soak (w=28 default, binary .dpbin + live slot ckpt)
    Command: python3 -O -u benchmarks/soak_600w.py
 --------------------------------------------------------------------------------
 === ECCp-131 10-Minute Sustained 600 W Production Soak ===
-Device: NVIDIA GeForce RTX 5090 | Mode: WarpSpec 15+1 M=3 | Grid: 81600t x B=12 = 979,200 distinct walks | Init: 3.17s | Pre-run: 161.0W, 56C, 2940MHz (P0)
-[PREWARM min 1/5] 30.080 B raw/s (42.540 B equiv/s) | active=99.982% | DPs= 404 (exp 421.1) | escapes=6,918,993 | 583.80 W | 69.1 C | 2661.5 MHz
-[PREWARM min 2/5] 29.919 B raw/s (42.312 B equiv/s) | active=99.980% | DPs= 382 (exp 417.3) | escapes=6,853,334 | 599.81 W | 71.7 C | 2655.8 MHz
-[PREWARM min 3/5] 29.850 B raw/s (42.214 B equiv/s) | active=99.980% | DPs= 431 (exp 417.3) | escapes=6,858,192 | 599.98 W | 72.6 C | 2650.7 MHz
-[PREWARM min 4/5] 29.863 B raw/s (42.233 B equiv/s) | active=99.980% | DPs= 427 (exp 417.3) | escapes=6,858,354 | 600.12 W | 72.1 C | 2650.7 MHz
-[PREWARM min 5/5] 29.878 B raw/s (42.255 B equiv/s) | active=99.980% | DPs= 408 (exp 417.3) | escapes=6,858,751 | 600.00 W | 71.9 C | 2652.0 MHz
---- Prewarm Summary (300.1s): 29.918 B raw/s (42.310 B equiv/s), 596.66W, 55..73C, 2654.2MHz ---
-[MEASURE min 1/5] 29.943 B raw/s (42.346 B equiv/s) | active=99.980% | DPs= 390 (exp 419.2) | escapes=6,888,186 | 600.10 W | 71.4 C | 2656.6 MHz
-[MEASURE min 2/5] 29.988 B raw/s (42.410 B equiv/s) | active=99.980% | DPs= 404 (exp 418.3) | escapes=6,875,363 | 600.05 W | 70.8 C | 2660.5 MHz
-[MEASURE min 3/5] 29.988 B raw/s (42.410 B equiv/s) | active=99.980% | DPs= 451 (exp 419.2) | escapes=6,897,005 | 599.78 W | 70.2 C | 2660.9 MHz
-[MEASURE min 4/5] 29.998 B raw/s (42.423 B equiv/s) | active=99.980% | DPs= 438 (exp 419.2) | escapes=6,886,264 | 599.90 W | 69.9 C | 2662.3 MHz
-[MEASURE min 5/5] 30.018 B raw/s (42.452 B equiv/s) | active=99.980% | DPs= 409 (exp 419.2) | escapes=6,888,056 | 599.94 W | 69.8 C | 2662.9 MHz
+Device: NVIDIA GeForce RTX 5090 | Mode: WarpSpec 15+1 M=3 | w=28 (binary) | Grid: 81600t x B=12 = 979,200 distinct walks | Init: 3.55s | Pre-run: 57.9W, 29C, 2542MHz (P0)
+[PREWARM min 1/5] 30.742 B raw/s (43.475 B equiv/s) | active=99.980% | DPs= 6837 (exp 6871.7) | escapes=7,057,142 | 581.92 W | 56.0 C | 2704.5 MHz
+[PREWARM min 2/5] 30.450 B raw/s (43.063 B equiv/s) | active=99.978% | DPs= 6732 (exp 6811.8) | escapes=6,993,470 | 600.17 W | 65.6 C | 2687.2 MHz
+[PREWARM min 3/5] 30.406 B raw/s (43.000 B equiv/s) | active=99.978% | DPs= 6697 (exp 6796.9) | escapes=6,981,094 | 599.96 W | 67.6 C | 2680.7 MHz
+[PREWARM min 4/5] 30.248 B raw/s (42.777 B equiv/s) | active=99.978% | DPs= 6681 (exp 6767.0) | escapes=6,948,838 | 600.18 W | 67.8 C | 2666.6 MHz
+[PREWARM min 5/5] 30.261 B raw/s (42.796 B equiv/s) | active=99.978% | DPs= 6861 (exp 6752.0) | escapes=6,935,142 | 599.83 W | 67.8 C | 2668.5 MHz
+--- Prewarm Summary (300.0s): 30.421 B raw/s (43.022 B equiv/s), 596.42W, 29..68C, 2681.5MHz ---
+[MEASURE min 1/5] 30.248 B raw/s (42.777 B equiv/s) | active=99.978% | DPs= 6653 (exp 6767.0) | escapes=6,947,464 | 599.92 W | 67.8 C | 2668.9 MHz
+[MEASURE min 2/5] 30.352 B raw/s (42.924 B equiv/s) | active=99.978% | DPs= 6738 (exp 6781.9) | escapes=6,965,530 | 600.00 W | 67.7 C | 2675.6 MHz
+[MEASURE min 3/5] 30.376 B raw/s (42.958 B equiv/s) | active=99.978% | DPs= 6755 (exp 6796.9) | escapes=6,981,081 | 599.90 W | 67.9 C | 2677.6 MHz
+[MEASURE min 4/5] 30.442 B raw/s (43.051 B equiv/s) | active=99.978% | DPs= 6833 (exp 6796.9) | escapes=6,982,044 | 599.96 W | 67.8 C | 2683.2 MHz
+[MEASURE min 5/5] 30.439 B raw/s (43.047 B equiv/s) | active=99.978% | DPs= 6763 (exp 6811.8) | escapes=6,997,361 | 599.99 W | 67.7 C | 2682.8 MHz
 
 === STEADY-STATE 5-MINUTE PRODUCTION SUMMARY ===
-Sustained raw rate  : 29.987 B steps/s (per-min range 29.943..30.018 B/s, +/-0.13%)
-Sustained equiv rate: 42.408 B plain steps/s (sqrt(2) negation speedup)
-Measured window     : 300.08 s | Total raw steps: 8,998,464,202,213
-Active slot duty    : 99.9802% | Cycle escapes: 34,434,874
-Measured DPs (w=32) : 2092 (expected 2095.1) | Total JSONL records verified on disk: 4144 (prewarm+measure)
-Board power / clocks: avg 599.95 W (598.1..601.4 W) | temp avg 70.4 C (68..72 C) | SM clock avg 2660.6 MHz (2647..2670 MHz)
+Sustained raw rate  : 30.371 B steps/s (per-min range 30.248..30.442 B/s, +/-0.32% half-range)
+Sustained equiv rate: 42.951 B plain steps/s (sqrt(2) negation speedup)
+Measured window     : 300.11 s | Total raw steps: 9,114,565,607,503
+Active slot duty    : 99.9782% | Cycle escapes: 34,873,480
+Measured DPs (w=28) : 33742 (expected 33954.4) | Total binary records verified on disk: 67550 (3.35 MiB)
+Live slot ckpt      : 59.77 MiB | save=128.4 ms | validated load=206.1 ms
+Board power / clocks: avg 599.95 W (598.6..601.3 W) | temp avg 67.8 C (65..68 C) | SM clock avg 2677.6 MHz (2662..2692 MHz)
 
 --------------------------------------------------------------------------------
-2. 600 W Configuration Sweep (20 s warmup + 30 s measured per B) + Sanitizers
+2. 600 W Configuration Sweep (w=28 default, 20 s warmup + 30 s measured per B) + Sanitizers
    Sweep command:
      python3 -O -u eccp131_solver.py --bench --warmup-seconds 20 --seconds 30
-   Sanitizer command (WarpSpec B=12/14 + General + fast/slow DP flush + Shamir DP refills + 4-cycle escapes):
-     (set -e; for tool in racecheck synccheck; do
-       compute-sanitizer --tool "$tool" --error-exitcode=1 python3 -u -c 'import itertools, sys, eccp131_solver as m; pre = m.replay_walk_fast(1, 335870, m.build_eccp131_table(), w=32); s1 = m.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12, rng_t=itertools.count(101).__next__); s1.step(32); s1.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s1.step(12); s2 = m.EccP131CudaSolver(w=11, num_threads=480, batch_per_thread=12, rng_t=itertools.count(202).__next__); d2 = s2.step(48); s3 = m.EccP131CudaSolver(w=20, num_threads=480, batch_per_thread=14, rng_t=itertools.count(303).__next__); s3.step(24); s4 = m.EccP131CudaSolver(w=32, num_threads=128, batch_per_thread=8, rng_t=itertools.count(404).__next__); s4.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s4.step(12); s5 = m.EccP131CudaSolver(w=7, num_threads=128, batch_per_thread=8, rng_t=itertools.count(505).__next__); d5 = s5.step(24); ok = (s1.cycle_escapes >= 1 and len(d2) >= 1 and s4.cycle_escapes >= 1 and len(d5) >= 1); [s.close() for s in (s1, s2, s3, s4, s5)]; ok or sys.exit("sanitizer check failed"); print("SANITIZER WORKLOAD COMPLETE")'
-     done)
+   Sanitizer command (WarpSpec B=12/14 + General + fast/slow DP flush + Shamir DP refills + 4-cycle escapes + live slot ckpt, with failure propagation across both tools):
+     (san_rc=0; for tool in racecheck synccheck; do
+       compute-sanitizer --tool "$tool" --error-exitcode=1 python3 -u -c 'import itertools, os, sys, tempfile, eccp131_solver as m; td = tempfile.TemporaryDirectory(); ck = os.path.join(td.name, "san_final.ckpt"); pre = m.replay_walk_fast(1, 335870, m.build_eccp131_table(), w=32); s1 = m.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12, rng_t=itertools.count(101).__next__); s1.step(32); s1.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s1.step(12); s1.save_slot_checkpoint(ck); s1.load_slot_checkpoint(ck); s2 = m.EccP131CudaSolver(w=11, num_threads=480, batch_per_thread=12, rng_t=itertools.count(202).__next__); d2 = s2.step(48); s3 = m.EccP131CudaSolver(w=28, num_threads=480, batch_per_thread=14, rng_t=itertools.count(303).__next__); s3.step(24); s4 = m.EccP131CudaSolver(w=32, num_threads=128, batch_per_thread=8, rng_t=itertools.count(404).__next__); s4.set_slot_raw(0, pre[0], pre[1], 1, steps=335870, active=1, branch_j=pre[4], snap_x=pre[5]); s4.step(12); s5 = m.EccP131CudaSolver(w=7, num_threads=128, batch_per_thread=8, rng_t=itertools.count(505).__next__); d5 = s5.step(24); ok = (s1.cycle_escapes >= 1 and len(d2) >= 1 and s4.cycle_escapes >= 1 and len(d5) >= 1); [s.close() for s in (s1, s2, s3, s4, s5)]; td.cleanup(); ok or sys.exit("sanitizer check failed"); print("SANITIZER WORKLOAD COMPLETE")' || san_rc=$?
+     done; test "$san_rc" -eq 0)
 --------------------------------------------------------------------------------
-PASS [ECCP131-CUDA] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)
-PASS [ECCP131-CUDA WarpSpec 15+1 M=3] sampled 7/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference
-  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=12, init=2.88s, 228x4096 steps, 30.03s):  30.44 B steps/s  (equiv  43.05 B plain steps/s, active=99.981%, dps=200, escapes=3498598)
-  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=14, init=3.15s, 194x4096 steps, 30.01s):  30.24 B steps/s  (equiv  42.77 B plain steps/s, active=99.981%, dps=203, escapes=3469342)
-  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=16, init=3.45s, 168x4096 steps, 30.13s):  29.81 B steps/s  (equiv  42.16 B plain steps/s, active=99.981%, dps=205, escapes=3437276)
+PASS [ECCP131-CUDA w=28] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)
+PASS [ECCP131-CUDA WarpSpec 15+1 M=3] sampled 8/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference
+  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=12, init=2.86s, 229x4096 steps, 30.13s):  30.48 B steps/s  (equiv  43.10 B plain steps/s, active=99.979%, dps=3442, escapes=3512243)
+  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=14, init=3.14s, 196x4096 steps, 30.11s):  30.45 B steps/s  (equiv  43.07 B plain steps/s, active=99.979%, dps=3372, escapes=3507943)
+  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=16, init=3.44s, 170x4096 steps, 30.04s):  30.25 B steps/s  (equiv  42.79 B plain steps/s, active=99.979%, dps=3396, escapes=3475947)
 
-========= COMPUTE-SANITIZER (racecheck + synccheck on WarpSpec B=12/14 + General + DP refills + cycle escapes)
+========= COMPUTE-SANITIZER (racecheck + synccheck on WarpSpec B=12/14 + General + DP refills + cycle escapes + slot ckpt)
 SANITIZER WORKLOAD COMPLETE
 ========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)
 ========= COMPUTE-SANITIZER
@@ -57,11 +57,11 @@ SANITIZER WORKLOAD COMPLETE
 ========= ERROR SUMMARY: 0 errors
 
 --------------------------------------------------------------------------------
-3. Earlier Pre-L1-Bypass Stock 575 W RTX 5090 Reference
-   Command: python3 -O -u eccp131_solver.py --bench --warmup-seconds 15 --seconds 20
+3. 600 W w=32 Reference Sweep (10 s warmup + 30 s measured per B)
+   Command: python3 -O -u eccp131_solver.py --bench --w 32 --warmup-seconds 10 --seconds 30
 --------------------------------------------------------------------------------
-PASS [ECCP131-CUDA] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)
-PASS [ECCP131-CUDA WarpSpec 15+1 M=3] sampled 7/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference
-  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=12, init=1.00s, 142x4096 steps, 20.12s):  28.30 B steps/s  (equiv  40.02 B plain steps/s, active=99.981%, dps=122, escapes=2179835)
-  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=14, init=1.11s, 115x4096 steps, 20.07s):  26.81 B steps/s  (equiv  37.91 B plain steps/s, active=99.982%, dps=124, escapes=2057983)
-  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=16, init=1.20s, 96x4096 steps, 20.00s):  25.66 B steps/s  (equiv  36.29 B plain steps/s, active=99.983%, dps=115, escapes=1963041)
+PASS [ECCP131-CUDA w=32] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)
+PASS [ECCP131-CUDA WarpSpec 15+1 M=3] sampled 8/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference
+  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=12, init=2.87s, 229x4096 steps, 30.07s):  30.53 B steps/s  (equiv  43.18 B plain steps/s, active=99.981%, dps=188, escapes=3514502)
+  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=14, init=3.14s, 196x4096 steps, 30.05s):  30.52 B steps/s  (equiv  43.16 B plain steps/s, active=99.982%, dps=203, escapes=3508553)
+  ECCp-131 CUDA [WarpSpec] (NVIDIA GeForce RTX 5090, 81600t x B=16, init=3.44s, 171x4096 steps, 30.12s):  30.36 B steps/s  (equiv  42.93 B plain steps/s, active=99.982%, dps=204, escapes=3498049)
