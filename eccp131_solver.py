@@ -11,13 +11,15 @@ Architecture highlights:
     with stateless 2-cycle escape + canonical-vertex cycle escape (preserving
     walk coalescence across walk ages)
   - Phase-locked split Fast/Snap double-buffered warp-specialized kernel (15 walker
-    warps + 1 inverter warp per CTA, Ping-Pong fused single-pass, unpacked 5-reg
-    FastPrefHiRegs, PTX sub.cc/subc.cc reductions, 3-warp symmetric barrier.sync
-    pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee,
-    mont_sqr_sub2_p3_28 + mont_mul_sub_p_28 + L1::no_allocate / L2::evict_last
-    streaming loads + compile-time w in {28, 30, 32} specialization) delivering
-    31.56 B raw / 44.63 B equiv plain steps/s sustained (10m soak @ 600 W, B=14,
-    CUDA 13.3.73; 31.86 B / 45.05 B equiv at w=32 in 30 s bench) on NVIDIA RTX 5090
+    warps + 1 inverter warp per CTA, single-copy unrolled Ping-Pong fused single-pass,
+    unpacked 5-reg FastPrefHiRegs, PTX sub.cc/subc.cc reductions & branchless
+    mod_neg28_nz, 3-warp symmetric barrier.sync pre-merge, compact unified 1-loop
+    Pornin 2020 binary XGCD mont_inv28_divsteps_ee with sm_120 IMNMX.U64/IADD.64 +
+    u = R^2 mod p init, mont_sqr_sub2_p3_28 + mont_mul_sub_p_28 + L1::no_allocate /
+    L2::evict_last streaming loads + L1::no_allocate streaming stores + compile-time
+    w in {28, 30, 32} specialization) delivering 33.01 B raw / 46.69 B equiv plain
+    steps/s sustained (10m soak @ 600 W, B=12, CUDA 13.3.73; 33.19 B / 46.94 B equiv
+    at w=30 and 33.51 B / 47.40 B equiv at w=32 in 30 s bench) on NVIDIA RTX 5090
   - Per-context 256-entry SMEM walk table (10 KiB) + 5 vectorized uint4 SMEM prefix
     slots/bank (unpacked 5-reg FastPrefHiRegs on the pure-fast kernel, retaining
     high-limb packing for B >= 14 global slot 5 and the Snap/unified kernel; 97.5 KiB

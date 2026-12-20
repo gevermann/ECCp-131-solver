@@ -2,7 +2,7 @@
 """10-minute sustained production soak harness for ECCp-131 on CUDA GPUs.
 
 Runs 5 minutes of thermal pre-warm followed by 5 minutes of timed steady-state
-production walking (default: 81,600 x B=14 = 1,142,400 distinct derive_start walks
+production walking (default: 81,600 x B=12 = 979,200 distinct derive_start walks
 on RTX 5090) with live on-GPU Shamir DP refills, on-GPU canonical cycle escapes,
 and AsyncDpSink binary .dpbin (or JSONL) checkpointing plus live GPU walk-slot
 checkpoint round-trip verification, while streaming continuous in-flight
@@ -141,7 +141,7 @@ def _format_window_label(sec: float, upper: bool = False) -> str:
 
 
 def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
-             batch_per_thread: int = 14, w: int = m.DEFAULT_DP_WIDTH,
+             batch_per_thread: int = 12, w: int = m.DEFAULT_DP_WIDTH,
              dp_format: str = "binary", gpu_target: str | None = None) -> None:
     if (isinstance(prewarm_sec, bool) or not isinstance(prewarm_sec, (int, float)) or
             isinstance(measure_sec, bool) or not isinstance(measure_sec, (int, float))):
@@ -382,7 +382,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="10-minute sustained production soak harness for ECCp-131")
     ap.add_argument("--prewarm-seconds", type=float, default=300.0, help="Thermal pre-warm duration (default: 300s)")
     ap.add_argument("--seconds", type=float, default=300.0, help="Steady-state timed measurement duration (default: 300s)")
-    ap.add_argument("--batch-per-thread", type=int, default=14, help="Walks per GPU walker thread (default: 14)")
+    ap.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
     ap.add_argument("--w", type=int, default=m.DEFAULT_DP_WIDTH, help=f"Distinguished-point width (default: {m.DEFAULT_DP_WIDTH})")
     ap.add_argument("--dp-format", choices=("binary", "jsonl"), default="binary", help="DP sink checkpoint format (default: binary)")
     ap.add_argument("--smi-gpu", type=str, default=None, help="Explicit nvidia-smi -i target index or UUID (default: first CUDA_VISIBLE_DEVICES entry or 0)")

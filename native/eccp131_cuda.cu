@@ -4,22 +4,28 @@
  * Prime field:
  *   p = 0x04_8E1D43F2_93469E33_194C4318_6B3ABC0B  (131 bits, R = 2^140 in 5x28-bit)
  *
- * Architecture (ABI v11; phase-locked split Fast/Snap WarpSpec + unpacked 5-reg FastPrefHiRegs +
- * PTX sub.cc/subc.cc reductions — 31.56 B raw / 44.63 B equiv sustained 10m soak @ 600 W, B=14;
- * 31.38 B w=28 / 31.86 B w=32 (45.05 B equiv) in 30 s bench, CUDA 13.3.73 on RTX 5090):
+ * Architecture (ABI v11; phase-locked split Fast/Snap WarpSpec + unified 1-loop Pornin 2020
+ * binary XGCD + single-copy unrolled ping-pong hot loop + L1::no_allocate streaming stores +
+ * unpacked 5-reg FastPrefHiRegs + PTX sub.cc/subc.cc reductions — 33.01 B raw / 46.69 B equiv
+ * sustained 10m soak @ 600 W, B=12; 33.19 B w=30 / 33.51 B w=32 (47.40 B equiv) in 30 s bench,
+ * CUDA 13.3.73 on RTX 5090):
  *   1. PTX mad.wide.u32 + funnelshift shr28_u32 + add.cc/addc 5x28-bit Montgomery arithmetic
  *      (R = 2^140, literal immediates for p/2p/3p, fused mont_sqr_sub2_p3_28 + mont_mul_sub_p_28
- *      via excess-borrow decomposition into free high columns, compile-time W_MODE in {28, 30, 32}
- *      specialization, ZERO mont_reduce in the hot loop).
- *   2. Early-exit Bernstein-Yang divsteps30_ee2 with sm_120 IADD.64 packed 2x32-bit transition
- *      matrix P(x,y) = (x<<32)+y, mad.wide.s32, warp-synchronous g==0 early break at round >= 9,
- *      and register-unrolled 5-way inverter tree (0 spills).
+ *      via excess-borrow decomposition into free high columns, branchless mod_neg28_nz,
+ *      compile-time W_MODE in {28, 30, 32} specialization, ZERO mont_reduce in the hot loop).
+ *   2. Unified 1-loop Pornin 2020 5x30-bit binary XGCD modular inversion (mont_inv28_divsteps_ee)
+ *      with native sm_120 64-bit IMNMX.U64/SEL.64/IADD.64 packed 2x32-bit transition matrix,
+ *      u = R^2 mod p initialization (zero trailing Montgomery multiply), warp-synchronous exact
+ *      60-bit tail + xa==0 early exit (~7 rounds = 210 steps avg, 14.1 KiB compact I-cache
+ *      footprint via #pragma unroll 15), and register-unrolled 5-way inverter tree (0 spills).
  *   3. Double-Buffered Warp-Specialized Producer-Consumer Kernel (15+1 M=3, 16 warps/CTA):
  *        - 15 walker warps + 1 dedicated inverter warp balanced across all 4 SM subcores
  *          (SC0..SC2 = 4 walkers each, SC3 = 3 walkers + 1 inverter).
- *        - Ping-Pong Fused Single-Pass (dir = step & 1): fuses REVERSE + FORWARD into ONE
- *          pass per bank with in-place prefix/suffix reuse, LSU scoreboard decoupling, and
- *          coherent ld.global.L1::no_allocate + L2::evict_last streaming point/prefix loads.
+ *        - Ping-Pong Fused Single-Pass (dir = step & 1) with single-copy compile-time unrolling
+ *          of the pure-fast hot k-loop (collapsing 5-way FastPrefHiRegs dispatch into <=1 SEL
+ *          while keeping walker + Pornin hot code compact inside SM L1 I-cache), LSU scoreboard
+ *          decoupling, coherent ld.global.L1::no_allocate + L2::evict_last streaming loads, and
+ *          st.global.L1::no_allocate streaming stores.
  *        - 3-warp symmetric parallel pre-merge via non-aligned named barrier.sync with pair
  *          products cached in registers (pp0, pp1) and 10-slot vectorized uint4 sh_comm.
  *        - Unpacked 40 B/walk state (uint4 x_lo + uint4 y_lo + uint2 xy4 embedding 8-bit
@@ -93,12 +99,12 @@ static constexpr uint32_t ONE2 = 0x02728e29u;
 static constexpr uint32_t ONE3 = 0x06324cf0u;
 static constexpr uint32_t ONE4 = 0x0000ef3au;
 
-/* R^3 mod p = (2^140)^3 mod p in 5x28-bit limbs */
-static constexpr uint32_t R3_0 = 0x0b40f7f9u;
-static constexpr uint32_t R3_1 = 0x073cd867u;
-static constexpr uint32_t R3_2 = 0x0f4f4e87u;
-static constexpr uint32_t R3_3 = 0x082553b3u;
-static constexpr uint32_t R3_4 = 0x0003ed77u;
+/* R^2 mod p = (2^140)^2 mod p in 5x30-bit little-endian limbs (for Pornin u = R^2 init) */
+static constexpr int32_t R2_30_0 = 0x289f60e3;
+static constexpr int32_t R2_30_1 = 0x3b1b057a;
+static constexpr int32_t R2_30_2 = 0x0b84fd30;
+static constexpr int32_t R2_30_3 = 0x39084f6e;
+static constexpr int32_t R2_30_4 = 0x0000034b;
 
 /* Certicom ECCp-131 curve parameters a, b in Montgomery form ((a, b) * 2^140 mod p) */
 static constexpr uint32_t A_M0 = 0x099c805fu;
@@ -113,12 +119,16 @@ static constexpr uint32_t B_M2 = 0x0954e793u;
 static constexpr uint32_t B_M3 = 0x0359389fu;
 static constexpr uint32_t B_M4 = 0x0000fdc7u;
 
-/* p in 5x30-bit little-endian limbs for divsteps30_ee2 */
+/* p in 5x30-bit little-endian limbs for Pornin 2020 binary XGCD */
 static constexpr uint32_t P30_0 = (P0 | (P1 << 28)) & MASK30;
 static constexpr uint32_t P30_1 = ((P1 >> 2) | (P2 << 26)) & MASK30;
 static constexpr uint32_t P30_2 = ((P2 >> 4) | (P3 << 24)) & MASK30;
 static constexpr uint32_t P30_3 = ((P3 >> 6) | (P4 << 22)) & MASK30;
 static constexpr uint32_t P30_4 = (P4 >> 8);
+/* Compile-time top 32 bits of 131-bit p (P30_4 = 0x48e => clz = 21, sh = 9) + bottom 30 bits */
+static constexpr uint32_t P30_TOP32 = (P30_4 << 21) | (P30_3 >> 9);
+static constexpr uint64_t P30_X62   = ((uint64_t)P30_TOP32 << 30) | (uint64_t)P30_0;
+static_assert(P30_TOP32 == 0x91c3a87eu, "P30_TOP32 must match top 32 bits of 131-bit p");
 
 typedef struct {
     uint32_t v[5];
@@ -427,7 +437,8 @@ __device__ __forceinline__ u140m add_mod_p_28(u140m a, u140m b) {
     return sub_if_ge_p(r);
 }
 
-/* Negate canonical odd (hence guaranteed non-zero) value in (0, p) */
+/* Compute p - a for canonical a in [0, p) (returns p for a == 0, safe for
+ * speculative branchless negation where only odd nonzero y3 selects the result). */
 __device__ __forceinline__ u140m mod_neg28_nz(u140m a) {
 #if ECCP131_PTX_SUB_OPT && defined(__CUDA_ARCH__)
     uint32_t d0, d1, d2, d3, d4;
@@ -687,6 +698,32 @@ __device__ __forceinline__ uint2 ws_ldg_stream_v2(const uint2 *p) {
 #endif
 }
 
+__device__ __forceinline__ void ws_stg_stream_v4(uint4 *p, uint4 val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm volatile(
+        "st.global.L1::no_allocate.v4.u32 [%0], {%1,%2,%3,%4};"
+        :: "l"(gp), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w)
+        : "memory"
+    );
+#else
+    *p = val;
+#endif
+}
+
+__device__ __forceinline__ void ws_stg_stream_v2(uint2 *p, uint2 val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm volatile(
+        "st.global.L1::no_allocate.v2.u32 [%0], {%1,%2};"
+        :: "l"(gp), "r"(val.x), "r"(val.y)
+        : "memory"
+    );
+#else
+    *p = val;
+#endif
+}
+
 __device__ __forceinline__ uint32_t ws_ldg_stream_u32(const uint32_t *p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t r;
@@ -727,140 +764,175 @@ __device__ __forceinline__ u140m mont_reduce28(u140m a) {
 }
 
 /* ==========================================================================
- * EARLY-EXIT 5x30-BIT BERNSTEIN-YANG DIVSTEPS30 MODULAR INVERSION
- * Returns (a_m)^{-1} * R^2 mod p (Montgomery inverse of a_m = a*R mod p).
- * Safe under arbitrary active warp masks via __activemask().
+ * UNIFIED 1-LOOP PORNIN 2020 5x30-BIT BINARY XGCD MODULAR INVERSION
+ * Precondition: a_in in [0, 4*p) with canonical 28-bit low limbs v[0..3] < 2^28.
+ * Returns (a_m)^{-1} * R^2 mod p in [0, p) (Montgomery inverse of a_m = a*R mod p),
+ * or 0 for a_in === 0 (mod p). Provably terminates in <= 9 rounds (round < 18 gives
+ * 2x margin); safe under arbitrary active warp masks via __activemask() and compact
+ * (~14 KiB SASS) to avoid L1 I-cache contention with the 15 walker warps.
  * ========================================================================== */
 
 typedef struct {
     int32_t v[5];
 } s150;
 
+__device__ __forceinline__ void neg_s150(s150 &x) {
+    int64_t c = 0;
+    #pragma unroll
+    for (int i = 0; i < 5; i++) {
+        int64_t val = -(int64_t)x.v[i] + c;
+        x.v[i] = (i < 4) ? ((int32_t)val & (int32_t)MASK30) : (int32_t)val;
+        c = val >> 30;
+    }
+}
+
+__device__ __forceinline__ void extract_pornin62(const s150 &a, const s150 &b,
+                                                 uint64_t &xa, uint64_t &xb) {
+    uint32_t m4 = (uint32_t)(a.v[4] | b.v[4]);
+    uint32_t m3 = (uint32_t)(a.v[3] | b.v[3]);
+    uint32_t m2 = (uint32_t)(a.v[2] | b.v[2]);
+    if (m4 != 0u) {
+        int sh = 30 - __clz(m4);
+        uint64_t ah = ((uint64_t)(uint32_t)a.v[4] << 30) | (uint32_t)a.v[3];
+        uint64_t bh = ((uint64_t)(uint32_t)b.v[4] << 30) | (uint32_t)b.v[3];
+        uint32_t at = (sh >= 0) ? (uint32_t)(ah >> sh) : (uint32_t)((ah << 1) | ((uint32_t)a.v[2] >> 29));
+        uint32_t bt = (sh >= 0) ? (uint32_t)(bh >> sh) : (uint32_t)((bh << 1) | ((uint32_t)b.v[2] >> 29));
+        xa = ((uint64_t)at << 30) | (uint32_t)a.v[0];
+        xb = ((uint64_t)bt << 30) | (uint32_t)b.v[0];
+    } else if (m3 != 0u) {
+        int sh = 30 - __clz(m3);
+        uint64_t ah = ((uint64_t)(uint32_t)a.v[3] << 30) | (uint32_t)a.v[2];
+        uint64_t bh = ((uint64_t)(uint32_t)b.v[3] << 30) | (uint32_t)b.v[2];
+        uint32_t at = (sh >= 0) ? (uint32_t)(ah >> sh) : (uint32_t)((ah << 1) | ((uint32_t)a.v[1] >> 29));
+        uint32_t bt = (sh >= 0) ? (uint32_t)(bh >> sh) : (uint32_t)((bh << 1) | ((uint32_t)b.v[1] >> 29));
+        xa = ((uint64_t)at << 30) | (uint32_t)a.v[0];
+        xb = ((uint64_t)bt << 30) | (uint32_t)b.v[0];
+    } else if (m2 != 0u) {
+        int lz = __clz(m2);
+        if (lz >= 30) {
+            xa = ((uint64_t)(uint32_t)a.v[2] << 60) | ((uint64_t)(uint32_t)a.v[1] << 30) | (uint32_t)a.v[0];
+            xb = ((uint64_t)(uint32_t)b.v[2] << 60) | ((uint64_t)(uint32_t)b.v[1] << 30) | (uint32_t)b.v[0];
+        } else {
+            int sh = 30 - lz;
+            uint64_t ah = ((uint64_t)(uint32_t)a.v[2] << 30) | (uint32_t)a.v[1];
+            uint64_t bh = ((uint64_t)(uint32_t)b.v[2] << 30) | (uint32_t)b.v[1];
+            xa = ((ah >> sh) << 30) | (uint32_t)a.v[0];
+            xb = ((bh >> sh) << 30) | (uint32_t)b.v[0];
+        }
+    } else {
+        xa = ((uint64_t)(uint32_t)a.v[1] << 30) | (uint32_t)a.v[0];
+        xb = ((uint64_t)(uint32_t)b.v[1] << 30) | (uint32_t)b.v[0];
+    }
+}
+
+/* Linear-combination modular update: computes (f*u + g*v) * 2^{-30} mod p
+ * preserving the closed invariant u, v in (-2p, +p) whenever |f| + |g| <= 2^30. */
+__device__ __forceinline__ s150 pornin_update_uv_one(const s150 &u, const s150 &v,
+                                                     int32_t f, int32_t g,
+                                                     int32_t u_neg, int32_t v_neg) {
+    s150 res;
+    int32_t m = (f & u_neg) + (g & v_neg);
+    int64_t c = mad_wide_s32(g, v.v[0], mul_wide_s32(f, u.v[0]));
+    m -= (int32_t)(((PINV30 * (uint32_t)c) + (uint32_t)m) & MASK30);
+    c = mad_wide_s32((int32_t)P30_0, m, c) >> 30;
+    c = mad_wide_s32((int32_t)P30_1, m, mad_wide_s32(g, v.v[1], mad_wide_s32(f, u.v[1], c))); res.v[0] = (int32_t)c & (int32_t)MASK30; c >>= 30;
+    c = mad_wide_s32((int32_t)P30_2, m, mad_wide_s32(g, v.v[2], mad_wide_s32(f, u.v[2], c))); res.v[1] = (int32_t)c & (int32_t)MASK30; c >>= 30;
+    c = mad_wide_s32((int32_t)P30_3, m, mad_wide_s32(g, v.v[3], mad_wide_s32(f, u.v[3], c))); res.v[2] = (int32_t)c & (int32_t)MASK30; c >>= 30;
+    c = mad_wide_s32((int32_t)P30_4, m, mad_wide_s32(g, v.v[4], mad_wide_s32(f, u.v[4], c))); res.v[3] = (int32_t)c & (int32_t)MASK30; res.v[4] = (int32_t)(c >> 30);
+    return res;
+}
+
 __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
     const uint32_t amask = __activemask();
     u140m a30 = u140_to_u150(sub_if_ge_p(sub_if_ge_p2(a_in)));
+    const bool is_zero = (a30.v[0] | a30.v[1] | a30.v[2] | a30.v[3] | a30.v[4]) == 0u;
+    if (__builtin_expect(is_zero, 0)) a30.v[0] = 1u;
+
     const u140m p30 = {{P30_0, P30_1, P30_2, P30_3, P30_4}};
-    s150 f = {{(int32_t)P30_0, (int32_t)P30_1, (int32_t)P30_2, (int32_t)P30_3, (int32_t)P30_4}};
-    s150 g = {{(int32_t)a30.v[0], (int32_t)a30.v[1], (int32_t)a30.v[2],
-               (int32_t)a30.v[3], (int32_t)a30.v[4]}};
-    s150 d = {{0, 0, 0, 0, 0}}, e = {{1, 0, 0, 0, 0}};
-    int32_t delta = 1;
+    s150 a = {{(int32_t)a30.v[0], (int32_t)a30.v[1], (int32_t)a30.v[2], (int32_t)a30.v[3], (int32_t)a30.v[4]}};
+    s150 b = {{(int32_t)P30_0, (int32_t)P30_1, (int32_t)P30_2, (int32_t)P30_3, (int32_t)P30_4}};
+    s150 u = {{R2_30_0, R2_30_1, R2_30_2, R2_30_3, R2_30_4}};
+    s150 v = {{0, 0, 0, 0, 0}};
 
-    for (int round = 0; round < 13; round++) {
-        uint32_t fl = (uint32_t)f.v[0], gl = (uint32_t)g.v[0];
-        uint64_t uv = 1ULL << 32; /* P(1, 0) = (u << 32) + v mod 2^64 */
-        uint64_t qr = 1ULL;       /* P(0, 1) = (q << 32) + r mod 2^64 */
-        #pragma unroll
+    bool exact = false;
+    uint64_t xa = 0ULL, xb = 0ULL;
+    for (int round = 0; round < 18; round++) {
+        if (!exact) {
+            if (round == 0) {
+                uint32_t at = ((uint32_t)a.v[4] << 21) | ((uint32_t)a.v[3] >> 9);
+                xa = ((uint64_t)at << 30) | (uint32_t)a.v[0];
+                xb = P30_X62;
+            } else {
+                uint32_t hi_or = (uint32_t)(a.v[2] | a.v[3] | a.v[4] | b.v[2] | b.v[3] | b.v[4]);
+                if (round >= 3 && __all_sync(amask, hi_or == 0u)) {
+                    exact = true;
+                    xa = ((uint64_t)(uint32_t)a.v[1] << 30) | (uint32_t)a.v[0];
+                    xb = ((uint64_t)(uint32_t)b.v[1] << 30) | (uint32_t)b.v[0];
+                } else {
+                    extract_pornin62(a, b, xa, xb);
+                }
+            }
+        }
+        uint64_t fg0 = 1ULL << 32, fg1 = 1ULL;
+        #pragma unroll 15
         for (int i = 0; i < 30; i++) {
-            uint32_t odd = gl & 1u;
-            if ((delta > 0) & (odd != 0u)) {
-                delta = -delta;
-                uint32_t tf = fl; fl = gl; gl = 0u - tf;
-                uint64_t tuv = uv; uv = qr; qr = 0ULL - tuv;
+            if ((xa & 1ULL) != 0ULL) {
+                if (xa < xb) {
+                    uint64_t tx = xa; xa = xb; xb = tx;
+                    uint64_t tf = fg0; fg0 = fg1; fg1 = tf;
+                }
+                xa -= xb;
+                fg0 -= fg1;
             }
-            delta++;
-            if (odd) { gl += fl; qr += uv; }
-            gl >>= 1;
-            uv += uv;
+            xa >>= 1;
+            uint64_t fg1_dbl;
+            asm("add.u64 %0, %1, %1;" : "=l"(fg1_dbl) : "l"(fg1));
+            fg1 = fg1_dbl;
         }
-        int32_t v = (int32_t)(uint32_t)uv;
-        int32_t u = (int32_t)((uint32_t)(uv >> 32) + ((uint32_t)v >> 31));
-        int32_t r = (int32_t)(uint32_t)qr;
-        int32_t q = (int32_t)((uint32_t)(qr >> 32) + ((uint32_t)r >> 31));
-        if (round == 0) {
-            s150 f_n, g_n;
-            int64_t cf = mad_wide_s32(v, g.v[0], mul_wide_s32(u, f.v[0])) >> 30;
-            int64_t cg = mad_wide_s32(r, g.v[0], mul_wide_s32(q, f.v[0])) >> 30;
-            cf = mad_wide_s32(v, g.v[1], mad_wide_s32(u, f.v[1], cf)); f_n.v[0] = (int32_t)cf & (int32_t)MASK30; cf >>= 30;
-            cg = mad_wide_s32(r, g.v[1], mad_wide_s32(q, f.v[1], cg)); g_n.v[0] = (int32_t)cg & (int32_t)MASK30; cg >>= 30;
-            cf = mad_wide_s32(v, g.v[2], mad_wide_s32(u, f.v[2], cf)); f_n.v[1] = (int32_t)cf & (int32_t)MASK30; cf >>= 30;
-            cg = mad_wide_s32(r, g.v[2], mad_wide_s32(q, f.v[2], cg)); g_n.v[1] = (int32_t)cg & (int32_t)MASK30; cg >>= 30;
-            cf = mad_wide_s32(v, g.v[3], mad_wide_s32(u, f.v[3], cf)); f_n.v[2] = (int32_t)cf & (int32_t)MASK30; cf >>= 30;
-            cg = mad_wide_s32(r, g.v[3], mad_wide_s32(q, f.v[3], cg)); g_n.v[2] = (int32_t)cg & (int32_t)MASK30; cg >>= 30;
-            cf = mad_wide_s32(v, g.v[4], mad_wide_s32(u, f.v[4], cf)); f_n.v[3] = (int32_t)cf & (int32_t)MASK30; f_n.v[4] = (int32_t)(cf >> 30);
-            cg = mad_wide_s32(r, g.v[4], mad_wide_s32(q, f.v[4], cg)); g_n.v[3] = (int32_t)cg & (int32_t)MASK30; g_n.v[4] = (int32_t)(cg >> 30);
-            f = f_n; g = g_n;
-            int32_t md = -(int32_t)((PINV30 * (uint32_t)v) & MASK30);
-            int32_t me = -(int32_t)((PINV30 * (uint32_t)r) & MASK30);
-            int64_t cd = mad_wide_s32((int32_t)P30_0, md, (int64_t)v) >> 30;
-            int64_t ce = mad_wide_s32((int32_t)P30_0, me, (int64_t)r) >> 30;
-            cd = mad_wide_s32((int32_t)P30_1, md, cd); d.v[0] = (int32_t)cd & (int32_t)MASK30; cd >>= 30;
-            ce = mad_wide_s32((int32_t)P30_1, me, ce); e.v[0] = (int32_t)ce & (int32_t)MASK30; ce >>= 30;
-            cd = mad_wide_s32((int32_t)P30_2, md, cd); d.v[1] = (int32_t)cd & (int32_t)MASK30; cd >>= 30;
-            ce = mad_wide_s32((int32_t)P30_2, me, ce); e.v[1] = (int32_t)ce & (int32_t)MASK30; ce >>= 30;
-            cd = mad_wide_s32((int32_t)P30_3, md, cd); d.v[2] = (int32_t)cd & (int32_t)MASK30; cd >>= 30;
-            ce = mad_wide_s32((int32_t)P30_3, me, ce); e.v[2] = (int32_t)ce & (int32_t)MASK30; ce >>= 30;
-            cd = mad_wide_s32((int32_t)P30_4, md, cd); d.v[3] = (int32_t)cd & (int32_t)MASK30; d.v[4] = (int32_t)(cd >> 30);
-            ce = mad_wide_s32((int32_t)P30_4, me, ce); e.v[3] = (int32_t)ce & (int32_t)MASK30; e.v[4] = (int32_t)(ce >> 30);
-        } else {
-            s150 f_n, g_n, d_n;
-            int64_t cf = mad_wide_s32(v, g.v[0], mul_wide_s32(u, f.v[0])) >> 30;
-            int64_t cg = mad_wide_s32(r, g.v[0], mul_wide_s32(q, f.v[0])) >> 30;
-            cf = mad_wide_s32(v, g.v[1], mad_wide_s32(u, f.v[1], cf)); f_n.v[0] = (int32_t)cf & (int32_t)MASK30; cf >>= 30;
-            cg = mad_wide_s32(r, g.v[1], mad_wide_s32(q, f.v[1], cg)); g_n.v[0] = (int32_t)cg & (int32_t)MASK30; cg >>= 30;
-            cf = mad_wide_s32(v, g.v[2], mad_wide_s32(u, f.v[2], cf)); f_n.v[1] = (int32_t)cf & (int32_t)MASK30; cf >>= 30;
-            cg = mad_wide_s32(r, g.v[2], mad_wide_s32(q, f.v[2], cg)); g_n.v[1] = (int32_t)cg & (int32_t)MASK30; cg >>= 30;
-            cf = mad_wide_s32(v, g.v[3], mad_wide_s32(u, f.v[3], cf)); f_n.v[2] = (int32_t)cf & (int32_t)MASK30; cf >>= 30;
-            cg = mad_wide_s32(r, g.v[3], mad_wide_s32(q, f.v[3], cg)); g_n.v[2] = (int32_t)cg & (int32_t)MASK30; cg >>= 30;
-            cf = mad_wide_s32(v, g.v[4], mad_wide_s32(u, f.v[4], cf)); f_n.v[3] = (int32_t)cf & (int32_t)MASK30; f_n.v[4] = (int32_t)(cf >> 30);
-            cg = mad_wide_s32(r, g.v[4], mad_wide_s32(q, f.v[4], cg)); g_n.v[3] = (int32_t)cg & (int32_t)MASK30; g_n.v[4] = (int32_t)(cg >> 30);
+        int32_t g0 = (int32_t)(uint32_t)fg0;
+        int32_t f0 = (int32_t)((uint32_t)(fg0 >> 32) + ((uint32_t)g0 >> 31));
+        int32_t g1 = (int32_t)(uint32_t)fg1;
+        int32_t f1 = (int32_t)((uint32_t)(fg1 >> 32) + ((uint32_t)g1 >> 31));
 
-            int32_t d_neg = d.v[4] >> 31, e_neg = e.v[4] >> 31;
-            int32_t md = (u & d_neg) + (v & e_neg);
-            int64_t cd = mad_wide_s32(v, e.v[0], mul_wide_s32(u, d.v[0]));
-            md -= (int32_t)(((PINV30 * (uint32_t)cd) + (uint32_t)md) & MASK30);
-            cd = mad_wide_s32((int32_t)P30_0, md, cd) >> 30;
-            cd = mad_wide_s32((int32_t)P30_1, md, mad_wide_s32(v, e.v[1], mad_wide_s32(u, d.v[1], cd))); d_n.v[0] = (int32_t)cd & (int32_t)MASK30; cd >>= 30;
-            cd = mad_wide_s32((int32_t)P30_2, md, mad_wide_s32(v, e.v[2], mad_wide_s32(u, d.v[2], cd))); d_n.v[1] = (int32_t)cd & (int32_t)MASK30; cd >>= 30;
-            cd = mad_wide_s32((int32_t)P30_3, md, mad_wide_s32(v, e.v[3], mad_wide_s32(u, d.v[3], cd))); d_n.v[2] = (int32_t)cd & (int32_t)MASK30; cd >>= 30;
-            cd = mad_wide_s32((int32_t)P30_4, md, mad_wide_s32(v, e.v[4], mad_wide_s32(u, d.v[4], cd))); d_n.v[3] = (int32_t)cd & (int32_t)MASK30; d_n.v[4] = (int32_t)(cd >> 30);
-
-            f = f_n; g = g_n;
-            bool done = (round == 12);
-            if (!done && round >= 9) {
-                int gz = (g_n.v[0] | g_n.v[1] | g_n.v[2] | g_n.v[3] | g_n.v[4]) == 0;
-                done = (__all_sync(amask, gz) != 0);
-            }
-            if (done) { d = d_n; break; }
-
-            s150 e_n;
-            int32_t me = (q & d_neg) + (r & e_neg);
-            int64_t ce = mad_wide_s32(r, e.v[0], mul_wide_s32(q, d.v[0]));
-            me -= (int32_t)(((PINV30 * (uint32_t)ce) + (uint32_t)me) & MASK30);
-            ce = mad_wide_s32((int32_t)P30_0, me, ce) >> 30;
-            ce = mad_wide_s32((int32_t)P30_1, me, mad_wide_s32(r, e.v[1], mad_wide_s32(q, d.v[1], ce))); e_n.v[0] = (int32_t)ce & (int32_t)MASK30; ce >>= 30;
-            ce = mad_wide_s32((int32_t)P30_2, me, mad_wide_s32(r, e.v[2], mad_wide_s32(q, d.v[2], ce))); e_n.v[1] = (int32_t)ce & (int32_t)MASK30; ce >>= 30;
-            ce = mad_wide_s32((int32_t)P30_3, me, mad_wide_s32(r, e.v[3], mad_wide_s32(q, d.v[3], ce))); e_n.v[2] = (int32_t)ce & (int32_t)MASK30; ce >>= 30;
-            ce = mad_wide_s32((int32_t)P30_4, me, mad_wide_s32(r, e.v[4], mad_wide_s32(q, d.v[4], ce))); e_n.v[3] = (int32_t)ce & (int32_t)MASK30; e_n.v[4] = (int32_t)(ce >> 30);
-            d = d_n; e = e_n;
+        if (!exact) {
+            s150 a_n, b_n;
+            int64_t ca = mad_wide_s32(g0, b.v[0], mul_wide_s32(f0, a.v[0])) >> 30;
+            int64_t cb = mad_wide_s32(g1, b.v[0], mul_wide_s32(f1, a.v[0])) >> 30;
+            ca = mad_wide_s32(g0, b.v[1], mad_wide_s32(f0, a.v[1], ca)); a_n.v[0] = (int32_t)ca & (int32_t)MASK30; ca >>= 30;
+            cb = mad_wide_s32(g1, b.v[1], mad_wide_s32(f1, a.v[1], cb)); b_n.v[0] = (int32_t)cb & (int32_t)MASK30; cb >>= 30;
+            ca = mad_wide_s32(g0, b.v[2], mad_wide_s32(f0, a.v[2], ca)); a_n.v[1] = (int32_t)ca & (int32_t)MASK30; ca >>= 30;
+            cb = mad_wide_s32(g1, b.v[2], mad_wide_s32(f1, a.v[2], cb)); b_n.v[1] = (int32_t)cb & (int32_t)MASK30; cb >>= 30;
+            ca = mad_wide_s32(g0, b.v[3], mad_wide_s32(f0, a.v[3], ca)); a_n.v[2] = (int32_t)ca & (int32_t)MASK30; ca >>= 30;
+            cb = mad_wide_s32(g1, b.v[3], mad_wide_s32(f1, a.v[3], cb)); b_n.v[2] = (int32_t)cb & (int32_t)MASK30; cb >>= 30;
+            ca = mad_wide_s32(g0, b.v[4], mad_wide_s32(f0, a.v[4], ca)); a_n.v[3] = (int32_t)ca & (int32_t)MASK30; a_n.v[4] = (int32_t)(ca >> 30);
+            cb = mad_wide_s32(g1, b.v[4], mad_wide_s32(f1, a.v[4], cb)); b_n.v[3] = (int32_t)cb & (int32_t)MASK30; b_n.v[4] = (int32_t)(cb >> 30);
+            if (a_n.v[4] < 0) { neg_s150(a_n); f0 = -f0; g0 = -g0; }
+            if (b_n.v[4] < 0) { neg_s150(b_n); f1 = -f1; g1 = -g1; }
+            a = a_n; b = b_n;
         }
+        int32_t u_neg = u.v[4] >> 31, v_neg = v.v[4] >> 31;
+        s150 v_n = pornin_update_uv_one(u, v, f1, g1, u_neg, v_neg);
+        if (exact && __all_sync(amask, xa == 0ULL)) { v = v_n; break; }
+        s150 u_n = pornin_update_uv_one(u, v, f0, g0, u_neg, v_neg);
+        u = u_n; v = v_n;
     }
 
-    if (f.v[4] < 0) {
-        int64_t c = 0;
-        #pragma unroll
-        for (int i = 0; i < 5; i++) {
-            int64_t val = -(int64_t)d.v[i] + c;
-            d.v[i] = (i < 4) ? ((int32_t)val & (int32_t)MASK30) : (int32_t)val;
-            c = val >> 30;
-        }
-    }
+    if (__builtin_expect(is_zero, 0)) return {{0u, 0u, 0u, 0u, 0u}};
     for (int pass = 0; pass < 2; pass++) {
-        if (d.v[4] < 0) {
+        if (v.v[4] < 0) {
             int64_t c = 0;
             #pragma unroll
             for (int i = 0; i < 5; i++) {
-                int64_t val = (int64_t)d.v[i] + (int64_t)p30.v[i] + c;
-                d.v[i] = (i < 4) ? ((int32_t)val & (int32_t)MASK30) : (int32_t)val;
+                int64_t val = (int64_t)v.v[i] + (int64_t)p30.v[i] + c;
+                v.v[i] = (i < 4) ? ((int32_t)val & (int32_t)MASK30) : (int32_t)val;
                 c = val >> 30;
             }
         }
     }
-    u140m du = {{(uint32_t)d.v[0], (uint32_t)d.v[1], (uint32_t)d.v[2],
-                 (uint32_t)d.v[3], (uint32_t)d.v[4]}};
-    if (u140_ge(du, p30)) du = u150_sub(du, p30);
-    const u140m r3_m = {{R3_0, R3_1, R3_2, R3_3, R3_4}};
-    return mont_mul28(u150_to_u140(du), r3_m);
+    u140m vu = {{(uint32_t)v.v[0], (uint32_t)v.v[1], (uint32_t)v.v[2],
+                 (uint32_t)v.v[3], (uint32_t)v.v[4]}};
+    if (u140_ge(vu, p30)) vu = u150_sub(vu, p30);
+    return u150_to_u140(vu);
 }
 
 /* ==========================================================================
@@ -1117,8 +1189,8 @@ __device__ __forceinline__ u140m ws_load_pref_fast(
 ) {
     (void)p_off; (void)nthreads; (void)wtid; (void)pref_lo_buf; (void)pref_hi_buf;
     if constexpr (B_BANK - 1 <= (int)WS_SH_PREF) {
-        uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
-        uint4 lo = sh_pref_lo[lidx];
+        uint32_t base_lidx = (((bank * WS_SH_PREF) * WS_W_WALK + wid) << 5) + lane;
+        uint4 lo = sh_pref_lo[base_lidx + slot * (WS_W_WALK << 5)];
         uint32_t hi;
         if constexpr (B_BANK == 5) {
             hi = (slot == 0u) ? phr.h0 : (slot == 1u) ? phr.h1 : (slot == 2u) ? phr.h2 : phr.h3;
@@ -1129,8 +1201,8 @@ __device__ __forceinline__ u140m ws_load_pref_fast(
         return {{lo.x, lo.y, lo.z, lo.w, hi}};
     } else {
         if (slot < WS_SH_PREF) {
-            uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
-            uint4 lo = sh_pref_lo[lidx];
+            uint32_t base_lidx = (((bank * WS_SH_PREF) * WS_W_WALK + wid) << 5) + lane;
+            uint4 lo = sh_pref_lo[base_lidx + slot * (WS_W_WALK << 5)];
             uint32_t hi = (slot == 0u) ? phr.h0 : (slot == 1u) ? phr.h1
                         : (slot == 2u) ? phr.h2 : (slot == 3u) ? phr.h3 : (phr.h4 & 0xfffffu);
             return {{lo.x, lo.y, lo.z, lo.w, hi}};
@@ -1156,8 +1228,8 @@ __device__ __forceinline__ void ws_store_pref_fast(
 ) {
     (void)p_off; (void)nthreads; (void)wtid; (void)pref_lo_buf; (void)pref_hi_buf;
     if constexpr (B_BANK - 1 <= (int)WS_SH_PREF) {
-        uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
-        sh_pref_lo[lidx] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+        uint32_t base_lidx = (((bank * WS_SH_PREF) * WS_W_WALK + wid) << 5) + lane;
+        sh_pref_lo[base_lidx + slot * (WS_W_WALK << 5)] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
         if constexpr (B_BANK == 5) {
             if (slot == 0u)      phr.h0 = val.v[4];
             else if (slot == 1u) phr.h1 = val.v[4];
@@ -1172,8 +1244,8 @@ __device__ __forceinline__ void ws_store_pref_fast(
         }
     } else {
         if (slot < WS_SH_PREF) {
-            uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
-            sh_pref_lo[lidx] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+            uint32_t base_lidx = (((bank * WS_SH_PREF) * WS_W_WALK + wid) << 5) + lane;
+            sh_pref_lo[base_lidx + slot * (WS_W_WALK << 5)] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
             if (slot == 0u)      phr.h0 = val.v[4];
             else if (slot == 1u) phr.h1 = val.v[4];
             else if (slot == 2u) phr.h2 = val.v[4];
@@ -1183,16 +1255,16 @@ __device__ __forceinline__ void ws_store_pref_fast(
         }
         uint32_t pidx = p_off + (slot - WS_SH_PREF) * nthreads + wtid;
         if constexpr (B_BANK == 7) {
-            pref_lo_buf[pidx] = pack_u140_lo16(val);
+            ws_stg_stream_v4(pref_lo_buf + pidx, pack_u140_lo16(val));
             uint32_t top4 = (val.v[4] >> 16) & 0xfu;
             phr.h4 = (phr.h4 & ~(0xfu << 24)) | (top4 << 24);
         } else {
             if (slot == 5u) {
-                pref_lo_buf[pidx] = pack_u140_lo16(val);
+                ws_stg_stream_v4(pref_lo_buf + pidx, pack_u140_lo16(val));
                 uint32_t top4 = (val.v[4] >> 16) & 0xfu;
                 phr.h4 = (phr.h4 & ~(0xfu << 24)) | (top4 << 24);
             } else {
-                pref_lo_buf[pidx] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+                ws_stg_stream_v4(pref_lo_buf + pidx, make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]));
                 pref_hi_buf[pidx] = val.v[4];
             }
         }
@@ -2080,13 +2152,12 @@ void eccp131_walk_warpspec_fast_kernel(
 
             if (__builtin_expect(__all_sync(0xffffffffu, am == FULL_MASK), 1)) {
                 uint32_t dp_mask_ev = 0u;
-                uint32_t i = dir ? 0u : (uint32_t)(B_BANK - 1);
-                const uint32_t di_step = dir ? 1u : 0xffffffffu;
-                uint32_t idx = b_off + i * nthreads + wtid;
+                uint32_t idx = b_off + (dir ? 0u : (uint32_t)(B_BANK - 1)) * nthreads + wtid;
                 const uint32_t idx_step = dir ? nthreads : (0u - nthreads);
-                #pragma unroll 1
+                #pragma unroll
                 for (int k = 0; k < B_BANK; k++) {
-                    const uint32_t slot = dir ? i : (i - 1u);
+                    const uint32_t ii = dir ? (uint32_t)k : (uint32_t)(B_BANK - 1 - k);
+                    const uint32_t slot = dir ? (uint32_t)k : (uint32_t)(B_BANK - 2 - k);
                     const bool has_pref = (k + 1 < B_BANK);
 
                     uint2 xy4 = ws_ldg_stream_v2(xy4_buf + idx);
@@ -2117,7 +2188,14 @@ void eccp131_walk_warpspec_fast_kernel(
                     if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
 
                     bool neg = (y3.v[0] & 1u) != 0u;
-                    if (neg) y3 = mod_neg28_nz(y3);
+                    {
+                        u140m yn = mod_neg28_nz(y3);
+                        y3.v[0] = neg ? yn.v[0] : y3.v[0];
+                        y3.v[1] = neg ? yn.v[1] : y3.v[1];
+                        y3.v[2] = neg ? yn.v[2] : y3.v[2];
+                        y3.v[3] = neg ? yn.v[3] : y3.v[3];
+                        y3.v[4] = neg ? yn.v[4] : y3.v[4];
+                    }
 
                     uint32_t jn = branch_index28_t<W_MODE>(x3, w);
                     if (__builtin_expect(neg && jn == j, 0)) {
@@ -2125,9 +2203,9 @@ void eccp131_walk_warpspec_fast_kernel(
                         jn = (j + 1u) & TABLE_MASK;
                     }
 
-                    x_lo_buf[idx] = make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]);
-                    y_lo_buf[idx] = make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]);
-                    xy4_buf[idx]  = make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24));
+                    ws_stg_stream_v4(x_lo_buf + idx, make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]));
+                    ws_stg_stream_v4(y_lo_buf + idx, make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]));
+                    ws_stg_stream_v2(xy4_buf + idx,  make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24)));
 
                     u140m d_new = sub_pre_28(load_rxp_only(jn), x3);
                     bool maybe_rare = ((W_MODE == 28 || W_MODE == 30 || W_MODE == 32)
@@ -2136,8 +2214,8 @@ void eccp131_walk_warpspec_fast_kernel(
                                       || (d_new.v[0] == P0);
                     if (__builtin_expect(maybe_rare, 0)) {
                         if (is_dp28_t<W_MODE>(x3, dp_mask)) {
-                            am &= ~(1u << i);
-                            dp_mask_ev |= (1u << i);
+                            am &= ~(1u << ii);
+                            dp_mask_ev |= (1u << ii);
                             d_new = one_m;
                         } else if (u140_eq_p(d_new)) {
                             am |= WS_DEGEN_FLAG;
@@ -2147,7 +2225,6 @@ void eccp131_walk_warpspec_fast_kernel(
 
                     acc = (k == 0) ? d_new : mont_mul28(acc, d_new);
                     if (has_pref) store_pref(cur, p_off, slot, phr, acc);
-                    i += di_step;
                     idx += idx_step;
                 }
                 if (__builtin_expect(dp_mask_ev != 0u, 0)) {

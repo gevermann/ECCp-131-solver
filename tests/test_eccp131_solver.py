@@ -2566,6 +2566,140 @@ class EccP131SolverTests(unittest.TestCase):
                 s_al2.load_slot_checkpoint(mixed_ck)
                 self.assertFalse(s_al2.is_phase_aligned)
 
+    def test_cuda_pornin_inversion_boundaries(self):
+        """Exercise unified 1-loop Pornin 2020 binary XGCD modular inversion on extreme
+        denominators (1, 2, p-1, p-2, limb-boundary powers of 2, deterministic m4==1/sh==-1,
+        m2/lz==30, b_n<0, 9-round worst-case 2^130, and mixed-warp divergence)."""
+        if not self.has_cuda:
+            self.skipTest("CUDA device not available")
+        p_f = s131.ECCP131_P
+        c = s131.ECCP131_CURVE
+        inv_r140 = pow(1 << 140, -1, p_f)
+        table = s131.build_eccp131_table()
+
+        # 1) Construct real on-curve (x1, rx) pairs whose exact Montgomery denominator
+        #    (rx_m - x1_m) mod p hits Pornin edge cases: small/near-p values, limb powers
+        #    of 2 (incl. 9-round worst-case 2^130), and deterministic vectors hitting
+        #    extract_pornin62 m4==1 (sh==-1), m2 (lz==30), and b_n.v[4] < 0 negation.
+        #    Test both single-lane (B=1, T=1: direct inversion of exact dx_m) and
+        #    mixed-warp (T=32, B=1: all 21 edge cases + 11 random lanes diverging together).
+        target_dxms = [
+            1, 2, 3, p_f - 1, p_f - 2,
+            1 << 29, 1 << 30, (1 << 30) - 1,
+            1 << 60, (1 << 60) + 1, p_f - (1 << 60),
+            1 << 90, (1 << 90) - 1,
+            1 << 120, (1 << 120) + 1, 1 << 121, 1 << 130,
+            (1 << 140) % p_f,
+            0x31fcfe00efbc6e6335b6f09e026bc35ab,  # deterministic round>=1 m4==1 (sh==-1)
+            0x60e7a113ec1b8ca1f91e1d4c1ff49b79,  # deterministic m2!=0 && lz==30
+            0x2bbab28c4bec3f8850f2dc1dbb389a405,  # deterministic b_n.v[4] < 0 negation
+        ]
+        custom_tbl = list(table)
+        edge_cases = []
+        for slot_i, dx_m in enumerate(target_dxms):
+            # Find an on-curve pt1 such that rx_m = (x1_m + dx_m) % p also lifts to a curve point!
+            pt1 = None
+            pt_rx = None
+            for tries in range(512):
+                cand_x1m = (0x123456789ABCDEF + slot_i * 0x100003 + tries * 97) % p_f
+                x1_aff = (cand_x1m * inv_r140) % p_f
+                rhs1 = (pow(x1_aff, 3, p_f) + c.a * x1_aff + c.b) % p_f
+                if pow(rhs1, (p_f - 1) // 2, p_f) != 1:
+                    continue
+                cand_rxm = (cand_x1m + dx_m) % p_f
+                rx_aff = (cand_rxm * inv_r140) % p_f
+                rhsr = (pow(rx_aff, 3, p_f) + c.a * rx_aff + c.b) % p_f
+                if pow(rhsr, (p_f - 1) // 2, p_f) != 1:
+                    continue
+                y1_aff = pow(rhs1, (p_f + 1) // 4, p_f)
+                if s131._to_mont(y1_aff) & 1:
+                    y1_aff = p_f - y1_aff
+                yr_aff = pow(rhsr, (p_f + 1) // 4, p_f)
+                if s131._to_mont(yr_aff) & 1:
+                    yr_aff = p_f - yr_aff
+                pt1 = (x1_aff, y1_aff)
+                pt_rx = (rx_aff, yr_aff)
+                self.assertEqual((s131._to_mont(rx_aff) - s131._to_mont(x1_aff)) % p_f, dx_m)
+                break
+            self.assertIsNotNone(pt1, f"could not construct on-curve dx_m={dx_m:#x}")
+            custom_tbl[slot_i] = (pt_rx[0], pt_rx[1], 1, 0)
+            exp_step = s131._step_one_point(pt1, 1, 0, slot_i, custom_tbl, 28)
+            self.assertIsNotNone(exp_step)
+            edge_cases.append((slot_i, pt1, exp_step))
+
+        with mock.patch.object(s131, "build_eccp131_table", return_value=custom_tbl):
+            # (a) Single-thread exact inversion of every individual edge-case dx_m
+            for slot_i, pt1, exp_step in edge_cases:
+                with s131.EccP131CudaSolver(w=28, num_threads=1, batch_per_thread=1,
+                                            init_walks=False) as s1:
+                    s1.set_slot_raw(0, pt1[0], pt1[1], seed_t=100 + slot_i,
+                                    steps=0, active=1, branch_j=slot_i)
+                    s1.step(1, auto_replace=False)
+                    st = s1.get_walk_state(0)
+                    self.assertEqual(
+                        (st["x"], st["y"], st["branch_j"]),
+                        (exp_step[0][0], exp_step[0][1], exp_step[3]),
+                        f"Pornin single-lane mismatch for edge case #{slot_i}",
+                    )
+
+            # (b) Mixed 32-lane warp: all 21 edge cases + 11 random walks diverging together
+            with s131.EccP131CudaSolver(w=28, num_threads=32, batch_per_thread=1,
+                                        init_walks=False) as sw32:
+                rand_exp = {}
+                for slot_i, pt1, exp_step in edge_cases:
+                    sw32.set_slot_raw(slot_i, pt1[0], pt1[1], seed_t=200 + slot_i,
+                                      steps=0, active=1, branch_j=slot_i)
+                for lane in range(len(edge_cases), 32):
+                    _, _, rpt = s131.derive_start(500 + lane)
+                    rbr = (s131._to_mont(rpt[0]) >> 28) & 255
+                    sw32.set_slot_raw(lane, rpt[0], rpt[1], seed_t=500 + lane,
+                                      steps=0, active=1, branch_j=rbr)
+                    rand_exp[lane] = s131._step_one_point(rpt, 1, 0, rbr, custom_tbl, 28)
+                sw32.step(1, auto_replace=False)
+                for slot_i, _, exp_step in edge_cases:
+                    st = sw32.get_walk_state(slot_i)
+                    self.assertEqual((st["x"], st["y"], st["branch_j"]),
+                                     (exp_step[0][0], exp_step[0][1], exp_step[3]))
+                for lane, exp_r in rand_exp.items():
+                    st = sw32.get_walk_state(lane)
+                    self.assertEqual((st["x"], st["y"], st["branch_j"]),
+                                     (exp_r[0][0], exp_r[0][1], exp_r[3]))
+
+    def test_cuda_warpspec_unrolled_fast_boundaries(self):
+        """Verify single-copy unrolled pure-fast WarpSpec (am == FULL_MASK) +
+        L1::no_allocate streaming stores bit-identically across all specialized
+        B in {10, 12, 14, 16, 18} and w in {28, 30, 32} (both dir=0 and dir=1)."""
+        if not self.has_cuda:
+            self.skipTest("CUDA device not available")
+        table = s131.build_eccp131_table()
+        require_ws = os.environ.get("ECCP131_REQUIRE_WARPSPEC") == "1"
+        for b_tot, w_val in ((10, 28), (12, 28), (12, 30), (12, 32), (14, 28), (16, 30), (18, 32)):
+            with s131.EccP131CudaSolver(w=w_val, num_threads=480, batch_per_thread=b_tot,
+                                        rng_t=itertools.count(80000 + b_tot * 1000 + w_val).__next__) as sws:
+                if not sws.is_warpspec:
+                    if require_ws:
+                        self.fail(f"ECCP131_REQUIRE_WARPSPEC=1 set, but B={b_tot} w={w_val} fell back")
+                    self.skipTest("GPU lacks 97.5 KiB dynamic SMEM for WarpSpec 15+1 kernel")
+                # Step 29 from phase 0: 8 snap steps (0 -> 8) + 21 pure-fast unrolled steps (8 -> 29, dir=0 & dir=1)
+                sws.step(29, auto_replace=False)
+                self.assertTrue(sws.is_phase_aligned)
+                half = b_tot // 2
+                probes = sorted({
+                    0, 1, 31, 32, 479,
+                    480 * (half - 1), 480 * (half - 1) + 479,
+                    480 * half, 480 * half + 32,
+                    480 * (b_tot - 1), 480 * (b_tot - 1) + 479,
+                })
+                for sidx in probes:
+                    st = sws.get_walk_state(sidx)
+                    ref = s131.replay_walk_fast(st["t"], st["steps"], table, w=w_val)
+                    self.assertIsNotNone(ref)
+                    self.assertEqual(
+                        (st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                        (ref[0], ref[1], ref[4], ref[5]),
+                        f"unrolled pure-fast mismatch at B={b_tot} w={w_val} slot={sidx}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
