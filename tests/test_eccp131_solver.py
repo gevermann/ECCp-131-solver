@@ -1288,8 +1288,16 @@ class EccP131SolverTests(unittest.TestCase):
                     s_c4.step(10, auto_replace=False)
                     st_c4 = s_c4.get_walk_state(0)
                     self.assertEqual(s_c4.cycle_escapes, 1)
-                    self.assertEqual((st_c4["x"], st_c4["y"], st_c4["branch_j"]),
-                                     (esc_old[0], esc_old[1], esc_old[4]))
+                    if s_c4.is_warpspec and s_c4.is_phase_aligned:
+                        # Phase-locked WarpSpec escapes at s_pre+5 and catches up cleanly to s_pre+10
+                        self.assertEqual(st_c4["steps"], s_pre + 10)
+                        exp_c4 = s131.replay_walk_fast(1, s_pre + 10, table, 32, start_override=c4_start)
+                        self.assertEqual((st_c4["x"], st_c4["y"], st_c4["branch_j"], st_c4["snap_x"]),
+                                         (exp_c4[0], exp_c4[1], exp_c4[4], exp_c4[5]))
+                    else:
+                        self.assertEqual(st_c4["steps"], s_pre + 5)
+                        self.assertEqual((st_c4["x"], st_c4["y"], st_c4["branch_j"]),
+                                         (esc_old[0], esc_old[1], esc_old[4]))
             # Default random seeds across two solver instances must not duplicate walks, and default w == 28
             with s131.EccP131CudaSolver(num_threads=1, batch_per_thread=1) as sa, \
                  s131.EccP131CudaSolver(num_threads=1, batch_per_thread=1) as sb:
@@ -1995,9 +2003,17 @@ class EccP131SolverTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     soak_600w.run_soak(**bad_soak)
 
-            for bad_smi in ("nan, 67, 2678, P0", "inf, 67, 2678, P0", "-5.0, 67, 2678, P0"):
+            for bad_smi in (
+                "nan, 67, 2678, P0",
+                "inf, 67, 2678, P0",
+                "-5.0, 67, 2678, P0",
+                "599.0, nan, 2678, P0",
+                "599.0, -300.0, 2678, P0",
+                "599.0, 67, -10, P0",
+            ):
                 with self.assertRaises(ValueError):
                     soak_600w._parse_smi_csv_row(bad_smi)
+            self.assertEqual(soak_600w._parse_smi_csv_row("599.9, 65.51, 2678.0, P0"), (599.9, 66, 2678, "P0"))
             self.assertEqual(soak_600w._format_window_label(600.0, upper=False), "10-Minute")
             self.assertEqual(soak_600w._format_window_label(300.0, upper=True), "5-MINUTE")
             self.assertEqual(soak_600w._format_window_label(45.0, upper=False), "45-Second")
@@ -2139,6 +2155,416 @@ class EccP131SolverTests(unittest.TestCase):
                                         seed_t=1, steps=0, active=0)
                     s_tiny.load_slot_checkpoint(tiny_ckpt)
                     self.assertEqual(s_tiny.get_walk_state(0), st_tiny)
+
+    def test_cuda_phase_locked_split_fast_catchup_dp_and_maxlen(self):
+        """Verify the phase-locked split Fast/Snap WarpSpec path stays aligned and 100%
+        bit-identical to CPU replay across real 4-cycle escape + catchup, DP refills,
+        exact m==0 max_len abandon, and slot checkpoint restore."""
+        if not self.has_cuda:
+            self.skipTest("CUDA device not available")
+        table = s131.build_eccp131_table()
+        period = s131.SNAP_MASK + 1
+        esc_snap = (333184 + s131.SNAP_MASK) & ~s131.SNAP_MASK
+        self.assertEqual(esc_snap & s131.SNAP_MASK, 0)
+        pre_cycle = s131.replay_walk_fast(1, esc_snap, table, w=32)
+        self.assertIsNotNone(pre_cycle)
+
+        # 1) Real 4-cycle escape + catchup + 1016-step pure-fast kernel + slot checkpoint alignment
+        require_ws = os.environ.get("ECCP131_REQUIRE_WARPSPEC") == "1"
+        with tempfile.TemporaryDirectory(prefix="eccp131_phase_") as td:
+            ck = Path(td) / "aligned.ckpt"
+            with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12,
+                                        rng_t=itertools.count(8000).__next__) as s:
+                if not s.is_warpspec:
+                    if require_ws:
+                        self.fail("ECCP131_REQUIRE_WARPSPEC=1 set, but GPU fell back to General kernel")
+                    self.skipTest("GPU lacks WarpSpec 15+1 SMEM")
+                self.assertTrue(s.is_phase_aligned)
+                # Put seed 1 at exact phase-0 boundary right before its real 4-cycle (m=4)
+                s.set_slot_raw(
+                    0, pre_cycle[0], pre_cycle[1], seed_t=1,
+                    steps=esc_snap, active=1, branch_j=pre_cycle[4], snap_x=pre_cycle[5],
+                )
+                s.step(period, auto_replace=True)
+                self.assertTrue(s.is_phase_aligned)
+                self.assertGreaterEqual(s.cycle_escapes, 1)
+                st0 = s.get_walk_state(0)
+                self.assertEqual(st0["active"], 1)
+                self.assertEqual(st0["steps"], esc_snap + period)
+                ref0 = s131.replay_walk_fast(1, esc_snap + period, table, w=32)
+                self.assertEqual((st0["x"], st0["y"], st0["branch_j"], st0["snap_x"]),
+                                 (ref0[0], ref0[1], ref0[4], ref0[5]))
+                for idx in (1, 31, 479, 480 * 6, 480 * 11 + 479):
+                    st = s.get_walk_state(idx)
+                    self.assertEqual(st["steps"], period)
+                    ref = s131.replay_walk_fast(8000 + idx, period, table, w=32)
+                    self.assertEqual((st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                                     (ref[0], ref[1], ref[4], ref[5]))
+
+                # Multi-macro-cycle call (2 * period) + checkpoint save/restore must stay aligned
+                s.step(2 * period, auto_replace=True)
+                self.assertTrue(s.is_phase_aligned)
+                st0_2 = s.get_walk_state(0)
+                self.assertEqual(st0_2["steps"], esc_snap + 3 * period)
+                ref0_2 = s131.replay_walk_fast(1, esc_snap + 3 * period, table, w=32)
+                self.assertEqual((st0_2["x"], st0_2["y"], st0_2["branch_j"], st0_2["snap_x"]),
+                                 (ref0_2[0], ref0_2[1], ref0_2[4], ref0_2[5]))
+                s.save_slot_checkpoint(ck)
+
+            with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12,
+                                        rng_t=itertools.count(50000).__next__,
+                                        init_walks=False) as s_res:
+                s_res.load_slot_checkpoint(ck)
+                self.assertTrue(s_res.is_phase_aligned)
+                s_res.step(period, auto_replace=True)
+                self.assertTrue(s_res.is_phase_aligned)
+                st0_3 = s_res.get_walk_state(0)
+                ref0_3 = s131.replay_walk_fast(1, esc_snap + 4 * period, table, w=32)
+                self.assertEqual((st0_3["x"], st0_3["y"], st0_3["branch_j"], st0_3["snap_x"]),
+                                 (ref0_3[0], ref0_3[1], ref0_3[4], ref0_3[5]))
+
+        # 2) Frequent DP refills at w=11 (max_len=40960, multiple of period) stay 100% aligned & exact
+        with s131.EccP131CudaSolver(w=11, num_threads=480, batch_per_thread=12,
+                                    rng_t=itertools.count(90000).__next__) as s_dp:
+            dps1 = s_dp.step(period, auto_replace=True)
+            self.assertGreater(len(dps1), 50)
+            self.assertTrue(s_dp.is_phase_aligned)
+            for dp in dps1[:16]:
+                ref_dp = s131.replay_walk_fast(dp["t"], dp["steps"], table, w=11)
+                self.assertIsNotNone(ref_dp)
+                self.assertEqual((dp["x"], dp["y"]), (ref_dp[0], ref_dp[1]))
+            dps2 = s_dp.step(period, auto_replace=True)
+            self.assertGreater(len(dps2), 50)
+            self.assertTrue(s_dp.is_phase_aligned)
+            for idx in (0, 17, 480 * 5 + 31, 480 * 11 + 479):
+                st = s_dp.get_walk_state(idx)
+                self.assertEqual(st["steps"] & s131.SNAP_MASK, 0)
+                ref = s131.replay_walk_fast(st["t"], st["steps"], table, w=11)
+                self.assertEqual((st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                                 (ref[0], ref[1], ref[4], ref[5]))
+
+        # 3) Exact m==0 max_len abandon in the epilogue of eccp131_walk_warpspec_fast_kernel,
+        #    verifying active_count reaches 0 and resets is_phase_aligned -> False
+        with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=10,
+                                    max_len=period, rng_t=itertools.count(120000).__next__) as s_ml:
+            self.assertTrue(s_ml.is_warpspec)
+            self.assertTrue(s_ml.is_phase_aligned)
+            dps_ml = s_ml.step(period, auto_replace=False)
+            self.assertEqual(s_ml.abandoned + len(dps_ml), s_ml.total_walks)
+            self.assertFalse(s_ml.is_phase_aligned)
+            st_ml = s_ml.get_walk_state(480 * 9 + 479)
+            self.assertEqual(st_ml["active"], 0)
+            self.assertEqual(st_ml["steps"], period)
+            ref_ml = s131.replay_walk_fast(120000 + 480 * 9 + 479, period, table, w=32)
+            self.assertEqual((st_ml["x"], st_ml["y"], st_ml["branch_j"], st_ml["snap_x"]),
+                             (ref_ml[0], ref_ml[1], ref_ml[4], ref_ml[5]))
+
+        # 4) B=14 (FastPrefHiRegs slot-5 packed h4[24..27]) and B=16/18 (global d_pref_hi overflow)
+        #    with deliberate partial-active banks exercising warpspec_fast_partial_bank + save_snap_on_exit
+        for b_thr, seed_base in ((14, 150000), (16, 160000), (18, 170000)):
+            with s131.EccP131CudaSolver(w=11, num_threads=480, batch_per_thread=b_thr,
+                                        rng_t=itertools.count(seed_base).__next__) as s_b:
+                self.assertTrue(s_b.is_warpspec)
+                self.assertTrue(s_b.is_phase_aligned)
+                inactive_slots = {0, 480 * (b_thr // 2) + 31, 480 * (b_thr - 1) + 479}
+                p_pt = s131.ECCP131_P_POINT
+                for sidx in inactive_slots:
+                    s_b.set_slot_raw(sidx, p_pt[0], p_pt[1], seed_t=seed_base + sidx, steps=0, active=0)
+                self.assertTrue(s_b.is_phase_aligned)
+                dps_b = s_b.step(period, auto_replace=True)
+                self.assertGreater(len(dps_b), 40)
+                self.assertTrue(s_b.is_phase_aligned)
+                for dp in dps_b[:12]:
+                    ref_dp = s131.replay_walk_fast(dp["t"], dp["steps"], table, w=11)
+                    self.assertIsNotNone(ref_dp)
+                    self.assertEqual((dp["x"], dp["y"]), (ref_dp[0], ref_dp[1]))
+                probe_b = [
+                    1, 480 * 5 + 1, 480 * 6 + 31,
+                    480 * (b_thr // 2) + 1,
+                    480 * (b_thr - 1) + 1,
+                    480 * (b_thr - 1) + 478,
+                ]
+                for sidx in probe_b:
+                    st = s_b.get_walk_state(sidx)
+                    self.assertEqual(st["active"], 1)
+                    self.assertEqual(st["steps"] & s131.SNAP_MASK, 0)
+                    ref = s131.replay_walk_fast(st["t"], st["steps"], table, w=11)
+                    self.assertEqual((st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                                     (ref[0], ref[1], ref[4], ref[5]))
+
+        # 5) 100%-active hot-loop (am == FULL_MASK) AND partial-bank coverage in warpspec_fast_kernel:
+        #    - exact m==0 DP/max_len priority + snap_buf update in BOTH warpspec_flush_dp_events & partial_bank
+        #    - true mid-fast WS_DEGEN_FLAG transition (hot-loop -> partial_bank) & prologue WS_DEGEN_FLAG
+        dp_cases = []
+        seen_dp_x = set()
+        for cand_t in range(1, 500):
+            for k_try in range(20, 400):
+                r_try = s131.replay_walk_fast(cand_t, k_try, table, w=8)
+                if r_try is not None and (s131._to_mont(r_try[0]) & 0xFF) == 0 and r_try[0] not in seen_dp_x:
+                    if all((s131._to_mont(s131.replay_walk_fast(cand_t, kk, table, w=8)[0]) & 0xFF) != 0
+                           for kk in range(k_try - 10, k_try)):
+                        pre_c = s131.replay_walk_fast(cand_t, k_try - 10, table, w=8)
+                        exp_c = r_try
+                        snap_c = s131._snap_tag(s131._to_mont(exp_c[0]), exp_c[4])
+                        dp_cases.append((cand_t, pre_c, exp_c, snap_c))
+                        seen_dp_x.add(r_try[0])
+                        break
+            if len(dp_cases) == 3:
+                break
+        self.assertEqual(len(dp_cases), 3)
+        non_dp_seed = None
+        for cand_t in range(dp_cases[-1][0] + 1, dp_cases[-1][0] + 500):
+            if all((s131._to_mont(s131.replay_walk_fast(cand_t, kk, table, w=8)[0]) & 0xFF) != 0
+                   for kk in range(11, 21)):
+                non_dp_seed = cand_t
+                break
+        self.assertIsNotNone(non_dp_seed)
+        pre_nondp = s131.replay_walk_fast(non_dp_seed, 10, table, w=8)
+        exp_nondp = s131.replay_walk_fast(non_dp_seed, 20, table, w=8)
+        exp_nondp_snap = s131._snap_tag(s131._to_mont(exp_nondp[0]), exp_nondp[4])
+        rx0, ry0, _, _ = table[0]
+        if s131._to_mont(ry0) & 1:
+            ry0 = (s131.ECCP131_P - ry0) % s131.ECCP131_P
+
+        # Construct a canonical point 1 step before a non-DP fixed-branch table entry for true mid-fast WS_DEGEN_FLAG
+        c = s131.ECCP131_CURVE
+        pre_degen_pt, pre_degen_br = None, 0
+        for cand_j, (rx_c, ry_c, _, _) in enumerate(table):
+            xm_c = s131._to_mont(rx_c)
+            if ((xm_c >> 8) & s131.TABLE_MASK) != cand_j or (xm_c & 0xFF) == 0:
+                continue
+            for br0 in range(1, 32):
+                rx_b, ry_b, _, _ = table[br0]
+                for target_y in (ry_c, (-ry_c) % s131.ECCP131_P):
+                    cand_pre = c.add((rx_c, target_y), (rx_b, (-ry_b) % s131.ECCP131_P))
+                    if cand_pre is None or (s131._to_mont(cand_pre[1]) & 1) != 0:
+                        continue
+                    chk = s131._step_one_point(cand_pre, 0, 0, br0, table, 8)
+                    if chk is not None and chk[0][0] == rx_c and chk[3] == cand_j:
+                        pre_degen_pt, pre_degen_br = cand_pre, br0
+                        break
+                if pre_degen_pt is not None:
+                    break
+            if pre_degen_pt is not None:
+                break
+        self.assertIsNotNone(pre_degen_pt)
+
+        with s131.EccP131CudaSolver(w=8, num_threads=480, batch_per_thread=14,
+                                    max_len=period, init_walks=False) as s_edge:
+            self.assertFalse(s_edge.is_phase_aligned)
+            # Fill ALL 6,720 slots active at steps=period-10 so every warp starts am == FULL_MASK!
+            for sidx in range(s_edge.total_walks):
+                s_edge.set_slot_raw(sidx, pre_nondp[0], pre_nondp[1], seed_t=non_dp_seed,
+                                    steps=period - 10, active=1, branch_j=pre_nondp[4], snap_x=pre_nondp[5])
+            # Warp 0 Bank 0 (slot 0) & Bank 1 (slot 480*7): 100%-active hot loop -> warpspec_flush_dp_events at m==0==max_len
+            dp_full_b0 = 0
+            dp_full_b1 = 480 * 7
+            # Warp 1 Bank 0 (tid=32): starts am==FULL_MASK -> mid-fast WS_DEGEN_FLAG on step 0 -> partial_bank abandon at step 1
+            degen_mid_slot = 480 * 2 + 32
+            # Warp 2 Bank 0 (tid=64 & 65): prologue WS_DEGEN_FLAG forces partial_bank; tid=65 tests partial_bank m==0 DP!
+            degen_pro_slot = 480 * 1 + 64
+            dp_part_slot = 480 * 1 + 65
+            dp_slots = (dp_full_b0, dp_full_b1, dp_part_slot)
+            expected_by_t = {}
+            for dp_sidx, (dt, pre_c, exp_c, snap_c) in zip(dp_slots, dp_cases):
+                s_edge.set_slot_raw(dp_sidx, pre_c[0], pre_c[1], seed_t=dt,
+                                    steps=period - 10, active=1, branch_j=pre_c[4], snap_x=pre_c[5])
+                expected_by_t[dt] = (dp_sidx, exp_c, snap_c)
+            s_edge.set_slot_raw(degen_mid_slot, pre_degen_pt[0], pre_degen_pt[1], seed_t=888888,
+                                steps=period - 10, active=1, branch_j=pre_degen_br, snap_x=0)
+            s_edge.set_slot_raw(degen_pro_slot, rx0, ry0, seed_t=999999,
+                                steps=period - 10, active=1, branch_j=0, snap_x=0)
+            self.assertTrue(s_edge.is_phase_aligned)
+            dps_edge = s_edge.step(10, auto_replace=False)
+            self.assertEqual(len(dps_edge), 3)
+            self.assertEqual({d["t"] for d in dps_edge}, set(expected_by_t.keys()))
+            for d in dps_edge:
+                dp_sidx, exp_c, snap_c = expected_by_t[d["t"]]
+                self.assertEqual(d["steps"], period)
+                self.assertEqual((d["x"], d["y"]), (exp_c[0], exp_c[1]))
+                st_d = s_edge.get_walk_state(dp_sidx)
+                self.assertEqual((st_d["active"], st_d["steps"]), (0, period))
+                self.assertEqual((st_d["x"], st_d["y"], st_d["branch_j"], st_d["snap_x"]),
+                                 (exp_c[0], exp_c[1], exp_c[4], snap_c))
+            self.assertEqual(s_edge.abandoned, s_edge.total_walks - 3)
+            self.assertFalse(s_edge.is_phase_aligned)  # all 6,720 active slots deactivated -> reset
+            for nb_sidx in (1, 480 * 7 + 1, degen_mid_slot + 1, dp_part_slot + 1):
+                st_n = s_edge.get_walk_state(nb_sidx)
+                self.assertEqual((st_n["active"], st_n["steps"]), (0, period))
+                self.assertEqual((st_n["x"], st_n["y"], st_n["branch_j"], st_n["snap_x"]),
+                                 (exp_nondp[0], exp_nondp[1], exp_nondp[4], exp_nondp_snap))
+            st_mid = s_edge.get_walk_state(degen_mid_slot)
+            st_pro = s_edge.get_walk_state(degen_pro_slot)
+            self.assertEqual((st_mid["active"], st_mid["steps"]), (0, period - 9))
+            self.assertEqual((st_pro["active"], st_pro["steps"]), (0, period - 10))
+
+        # 6) Split-SNAP_WINDOW catch-up (step(3) then step(5) across m=4 cycle, then fast phase)
+        #    + low-w (w=5) snap+catchup DP verification + non-multiple max_len fallback
+        with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=14,
+                                    init_walks=False) as s_split:
+            s_split.set_slot_raw(0, pre_cycle[0], pre_cycle[1], seed_t=1,
+                                 steps=esc_snap, active=1, branch_j=pre_cycle[4], snap_x=pre_cycle[5])
+            _, _, (x_nb, y_nb) = s131.derive_start(42)
+            s_split.set_slot_raw(1, x_nb, y_nb, seed_t=42, steps=0, active=1)
+            self.assertTrue(s_split.is_phase_aligned)
+            s_split.step(3, auto_replace=False)
+            self.assertTrue(s_split.is_phase_aligned)
+            self.assertEqual(s_split.cycle_escapes, 0)
+            s_split.step(5, auto_replace=False)
+            self.assertTrue(s_split.is_phase_aligned)
+            self.assertEqual(s_split.cycle_escapes, 1)
+            st_s0 = s_split.get_walk_state(0)
+            ref_s0 = s131.replay_walk_fast(1, esc_snap + 8, table, w=32)
+            self.assertEqual(st_s0["steps"], esc_snap + 8)
+            self.assertEqual((st_s0["x"], st_s0["y"], st_s0["branch_j"], st_s0["snap_x"]),
+                             (ref_s0[0], ref_s0[1], ref_s0[4], ref_s0[5]))
+            s_split.step(period - 8, auto_replace=False)
+            self.assertTrue(s_split.is_phase_aligned)
+            st_s0_end = s_split.get_walk_state(0)
+            ref_s0_end = s131.replay_walk_fast(1, esc_snap + period, table, w=32)
+            self.assertEqual(st_s0_end["steps"], esc_snap + period)
+            self.assertEqual((st_s0_end["x"], st_s0_end["y"], st_s0_end["branch_j"], st_s0_end["snap_x"]),
+                             (ref_s0_end[0], ref_s0_end[1], ref_s0_end[4], ref_s0_end[5]))
+
+        # High-DP-rate (w=5) snap+catchup window: every emitted DP and sampled survivor matches C11 replay
+        with s131.EccP131CudaSolver(w=5, num_threads=480, batch_per_thread=12,
+                                    max_len=period, rng_t=itertools.count(210000).__next__) as s_w5:
+            dps_w5 = s_w5.step(s131.SNAP_WINDOW, auto_replace=False)
+            self.assertGreater(len(dps_w5), 500)
+            self.assertTrue(s_w5.is_phase_aligned)
+            for dp in dps_w5:
+                ref_dp = s131.replay_walk_fast(dp["t"], dp["steps"], table, w=5)
+                self.assertIsNotNone(ref_dp)
+                self.assertEqual((dp["x"], dp["y"]), (ref_dp[0], ref_dp[1]))
+            for sidx in range(0, 480 * 12, 193):
+                st = s_w5.get_walk_state(sidx)
+                if st["active"] == 1:
+                    self.assertEqual(st["steps"], s131.SNAP_WINDOW)
+                    ref = s131.replay_walk_fast(st["t"], s131.SNAP_WINDOW, table, w=5)
+                    self.assertEqual((st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                                     (ref[0], ref[1], ref[4], ref[5]))
+
+        # Deterministic catch-up edge cases: immediate post-escape DP (seed 163), mid-catchup DP (seed 1),
+        # and secondary short-cycle escape during catch-up (half-point of vert[1] -> real 4-cycle -> escape 2)
+        def _sim_m2_escape(seed_t: int, w_val: int):
+            _, _, p0 = s131.derive_start(seed_t)
+            j0 = (s131._to_mont(p0[0]) >> w_val) & 255
+            p1, _, _, j1, _ = s131._step_one_point(p0, 0, 0, j0, table, w_val)
+            snap1 = s131._snap_tag(s131._to_mont(p1[0]), j1)
+            cp, cj = p1, j1
+            best_p, best_xm = p1, s131._to_mont(p1[0])
+            for _ in range(2):
+                cp, _, _, cj, _ = s131._step_one_point(cp, 0, 0, cj, table, w_val)
+                xm = s131._to_mont(cp[0])
+                if xm < best_xm:
+                    best_xm, best_p = xm, cp
+            esc = c.add(best_p, best_p)
+            if s131._to_mont(esc[1]) & 1:
+                esc = (esc[0], (-esc[1]) % s131.ECCP131_P)
+            return p0, j0, snap1, esc
+
+        imm_p0, imm_j0, imm_snap, imm_esc = _sim_m2_escape(163, 5)
+        mid_p0, mid_j0, mid_snap, mid_esc = _sim_m2_escape(1, 5)
+        mid_ej = (s131._to_mont(mid_esc[0]) >> 5) & 255
+        mid_dp_pt, _, _, _, _ = s131._step_one_point(mid_esc, 0, 0, mid_ej, table, 5)
+        self.assertEqual(s131._to_mont(imm_esc[0]) & 0x1F, 0)
+        self.assertEqual(s131._to_mont(mid_dp_pt[0]) & 0x1F, 0)
+
+        with s131.EccP131CudaSolver(w=5, num_threads=480, batch_per_thread=12,
+                                    max_len=period, init_walks=False) as s_cu:
+            s_cu.set_slot_raw(0, imm_p0[0], imm_p0[1], seed_t=163, steps=1,
+                              active=1, branch_j=imm_j0, snap_x=imm_snap)
+            s_cu.set_slot_raw(1, mid_p0[0], mid_p0[1], seed_t=1, steps=1,
+                              active=1, branch_j=mid_j0, snap_x=mid_snap)
+            dps_cu = s_cu.step(s131.SNAP_WINDOW - 1, auto_replace=False)
+            self.assertEqual(s_cu.cycle_escapes, 2)
+            self.assertFalse(s_cu.is_phase_aligned)
+            by_t = {d["t"]: d for d in dps_cu}
+            self.assertEqual(set(by_t.keys()), {163, 1})
+            self.assertEqual((by_t[163]["steps"], by_t[163]["x"], by_t[163]["y"]),
+                             (2, imm_esc[0], imm_esc[1]))
+            self.assertEqual((by_t[1]["steps"], by_t[1]["x"], by_t[1]["y"]),
+                             (3, mid_dp_pt[0], mid_dp_pt[1]))
+
+        # Secondary cycle during catch-up: step from pre_h (steps=1) -> hp (m=2 escape -> vert[1])
+        # -> 4 catch-up steps -> returns to vert[1] at m_step=6 (secondary escape -> esc2) -> 2 steps to m=8
+        v1_pt, _, _, v1_j, _ = s131._step_one_point((pre_cycle[0], pre_cycle[1]), 0, 0, pre_cycle[4], table, 32)
+        hp = c.mul((s131.ECCP131_N + 1) // 2, v1_pt)
+        if s131._to_mont(hp[1]) & 1:
+            hp = (hp[0], (-hp[1]) % s131.ECCP131_P)
+        hj = (s131._to_mont(hp[0]) >> 32) & 255
+        pre_h, pre_h_br = None, 0
+        for br_h in range(256):
+            rx_h, ry_h, _, _ = table[br_h]
+            for ty in (hp[1], (-hp[1]) % s131.ECCP131_P):
+                cand = c.add((hp[0], ty), (rx_h, (-ry_h) % s131.ECCP131_P))
+                if cand is None or (s131._to_mont(cand[1]) & 1):
+                    continue
+                r_h = s131._step_one_point(cand, 0, 0, br_h, table, 32)
+                if r_h is not None and r_h[0] == hp and r_h[3] == hj:
+                    pre_h, pre_h_br = cand, br_h
+                    break
+            if pre_h is not None:
+                break
+        self.assertIsNotNone(pre_h)
+        with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=14,
+                                    init_walks=False) as s_sec:
+            s_sec.set_slot_raw(0, pre_h[0], pre_h[1], seed_t=777, steps=1, active=1,
+                               branch_j=pre_h_br, snap_x=s131._snap_tag(s131._to_mont(hp[0]), hj))
+            s_sec.step(s131.SNAP_WINDOW - 1, auto_replace=False)
+            self.assertEqual(s_sec.cycle_escapes, 2)
+            self.assertTrue(s_sec.is_phase_aligned)
+            st_sec = s_sec.get_walk_state(0)
+            ref_sec = s131.replay_walk_fast(1, esc_snap + 6, table, w=32)
+            self.assertEqual((st_sec["active"], st_sec["steps"]), (1, s131.SNAP_WINDOW))
+            self.assertEqual((st_sec["x"], st_sec["y"], st_sec["branch_j"], st_sec["snap_x"]),
+                             (ref_sec[0], ref_sec[1], ref_sec[4], ref_sec[5]))
+
+        # Non-multiple max_len falls back cleanly from split-fast to unified WarpSpec
+        with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12,
+                                    max_len=period + 5, init_walks=False) as s_nm:
+            s_nm.set_slot_raw(0, x_nb, y_nb, seed_t=42, steps=0, active=1)
+            s_nm.step(period + 5, auto_replace=False)
+            self.assertEqual(s_nm.abandoned, 1)
+            st_nm = s_nm.get_walk_state(0)
+            ref_nm = s131.replay_walk_fast(42, period + 5, table, w=32)
+            self.assertEqual((st_nm["active"], st_nm["steps"]), (0, period + 5))
+            self.assertEqual((st_nm["x"], st_nm["y"], st_nm["branch_j"]), (ref_nm[0], ref_nm[1], ref_nm[4]))
+
+        # 7) Pre-flush is_phase_aligned transitions, deactivation reset, and mixed-phase import_slots
+        with tempfile.TemporaryDirectory(prefix="eccp131_align_") as td_al:
+            mixed_ck = Path(td_al) / "mixed.ckpt"
+            with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12,
+                                        init_walks=False) as s_al:
+                self.assertFalse(s_al.is_phase_aligned)
+                s_al.set_slot_raw(0, x_nb, y_nb, seed_t=42, steps=0, active=1)
+                self.assertTrue(s_al.is_phase_aligned)
+                # Queuing conflicting phase immediately reflects False BEFORE flush
+                s_al.set_slot_raw(1, x_nb, y_nb, seed_t=43, steps=5, active=1)
+                self.assertFalse(s_al.is_phase_aligned)
+                # Fixing slot 1 in pending queue restores True BEFORE flush
+                s_al.set_slot_raw(1, x_nb, y_nb, seed_t=43, steps=0, active=1)
+                self.assertTrue(s_al.is_phase_aligned)
+                s_al.step(1, auto_replace=False)
+                self.assertTrue(s_al.is_phase_aligned)
+                # Deactivating slot 0 keeps slot 1 aligned; deactivating slot 1 resets to False
+                s_al.set_slot_raw(0, x_nb, y_nb, seed_t=42, steps=0, active=0)
+                self.assertTrue(s_al.is_phase_aligned)
+                s_al.set_slot_raw(1, x_nb, y_nb, seed_t=43, steps=0, active=0)
+                self.assertFalse(s_al.is_phase_aligned)
+                # Activating slot 2 at phase 7 aligns cleanly at new phase BEFORE flush
+                s_al.set_slot_raw(2, x_nb, y_nb, seed_t=44, steps=7, active=1)
+                self.assertTrue(s_al.is_phase_aligned)
+                s_al.step(1, auto_replace=False)
+                self.assertTrue(s_al.is_phase_aligned)
+                # Create a mixed-phase checkpoint and verify import_slots marks aligned=False
+                s_al.set_slot_raw(3, x_nb, y_nb, seed_t=45, steps=3, active=1)
+                self.assertFalse(s_al.is_phase_aligned)
+                s_al.save_slot_checkpoint(mixed_ck)
+            with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=12,
+                                        init_walks=False) as s_al2:
+                s_al2.load_slot_checkpoint(mixed_ck)
+                self.assertFalse(s_al2.is_phase_aligned)
 
 
 if __name__ == "__main__":

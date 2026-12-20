@@ -52,6 +52,7 @@ import weakref
 import eccp131_solver as solver_mod
 from eccp131_solver import (
     DEFAULT_DP_WIDTH,
+    DEFAULT_STEPS_PER_CALL,
     ECCP131_CURVE,
     ECCP131_N,
     ECCP131_P,
@@ -4003,7 +4004,7 @@ class DistributedLeaseWorker:
         device_id: int = 0,
         batch_per_thread: int = 12,
         num_threads: int | None = None,
-        steps_per_call: int = SNAP_MASK + 1,
+        steps_per_call: int = DEFAULT_STEPS_PER_CALL,
         lease_seeds: int | None = None,
         checkpoint_interval_sec: float = 300.0,
         heartbeat_interval_sec: float = 60.0,
@@ -4883,7 +4884,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_w.add_argument("--auth-token", default=None, help="Bearer token for private fleet authentication (or set ECCP131_AUTH_TOKEN)")
     ap_w.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
     ap_w.add_argument("--num-threads", type=int, default=None, help="Override GPU walker thread count")
-    ap_w.add_argument("--steps-per-call", type=int, default=SNAP_MASK + 1, help=f"Steps per GPU launch batch (default: {SNAP_MASK + 1})")
+    ap_w.add_argument("--steps-per-call", type=int, default=DEFAULT_STEPS_PER_CALL, help=f"Steps per GPU launch batch (default: {DEFAULT_STEPS_PER_CALL})")
     ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")
     ap_w.add_argument("--checkpoint-interval-sec", type=float, default=300.0, help="Rolling GPU slot checkpoint interval in seconds (default: 300)")
     ap_w.add_argument("--heartbeat-interval-sec", type=float, default=60.0, help="Coordinator lease heartbeat interval in seconds (default: 60)")

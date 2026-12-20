@@ -4,7 +4,9 @@
  * Prime field:
  *   p = 0x04_8E1D43F2_93469E33_194C4318_6B3ABC0B  (131 bits, R = 2^140 in 5x28-bit)
  *
- * Architecture (ABI v10; w=28/32 hot walk kernel unchanged from ABI v9 — 30.37 B raw / 42.95 B equiv sustained 5m pre-warm + 5m timed soak @ 600 W; 30.48 B w=28 / 30.53 B w=32 in 30 s bench, CUDA 13.3 on RTX 5090):
+ * Architecture (ABI v11; phase-locked split Fast/Snap WarpSpec + unpacked 5-reg FastPrefHiRegs +
+ * PTX sub.cc/subc.cc reductions — 31.56 B raw / 44.63 B equiv sustained 10m soak @ 600 W, B=14;
+ * 31.38 B w=28 / 31.86 B w=32 (45.05 B equiv) in 30 s bench, CUDA 13.3.73 on RTX 5090):
  *   1. PTX mad.wide.u32 + funnelshift shr28_u32 + add.cc/addc 5x28-bit Montgomery arithmetic
  *      (R = 2^140, literal immediates for p/2p/3p, fused mont_sqr_sub2_p3_28 + mont_mul_sub_p_28
  *      via excess-borrow decomposition into free high columns, compile-time W_MODE in {28, 30, 32}
@@ -27,8 +29,9 @@
  *          of global prefix L2 traffic at B = 12 (39.2 MB L2-resident working set on RTX 5090).
  *   4. General fallback kernel for arbitrary small/custom grids or GPUs with < 99 KB SMEM,
  *      sharing the exact same device state layout and 100% bit-identical walk semantics.
- *   5. On-GPU canonical-vertex doubling escape kernel (eccp131_escape_cycles_kernel) for
- *      short cycles (zero host stalls, preserving walk coalescence across walk ages).
+ *   5. On-GPU canonical-vertex doubling escape kernels (eccp131_escape_cycles_kernel and
+ *      phase-locked eccp131_escape_cycles_catchup_kernel) for short cycles (zero host stalls,
+ *      preserving walk coalescence across walk ages).
  */
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -37,7 +40,7 @@
 #include <string.h>
 #include <limits.h>
 
-#define ECCP131_CUDA_ABI_VERSION 10u
+#define ECCP131_CUDA_ABI_VERSION 11u
 
 static constexpr uint32_t EVENT_DP          = 2u;
 static constexpr uint32_t EVENT_ABANDONED   = 3u;
@@ -45,8 +48,8 @@ static constexpr uint32_t MASK28            = 0x0fffffffu;
 static constexpr uint32_t MASK30            = 0x3fffffffu;
 static constexpr uint32_t TABLE_LEN         = 256u;
 static constexpr uint32_t TABLE_MASK        = 255u;
-static constexpr uint64_t SNAP_MASK         = 4095ULL;
-static constexpr uint32_t SNAP_WINDOW       = 16u;
+static constexpr uint64_t SNAP_MASK         = 1023ULL;
+static constexpr uint32_t SNAP_WINDOW       = 8u;
 static constexpr size_t   PATCH_CHUNK_MAX   = 65536u;
 static constexpr uint32_t WALK_BLOCK_SIZE   = 128u;
 static constexpr size_t   SHMEM_GEN_CAP     = 30720u;
@@ -298,7 +301,32 @@ __device__ __forceinline__ u140m u150_sub(u140m a, u140m b) {
     return r;
 }
 
+/* Compile-time tuning knobs (all defaults tuned for RTX 5090 sm_120) */
+#ifndef ECCP131_WS_SPLIT_FAST
+#define ECCP131_WS_SPLIT_FAST 1
+#endif
+#ifndef ECCP131_WS_UNPACKED_PREF
+#define ECCP131_WS_UNPACKED_PREF 1
+#endif
+#ifndef ECCP131_PTX_SUB_OPT
+#define ECCP131_PTX_SUB_OPT 1
+#endif
+
 __device__ __forceinline__ u140m sub_pre_28(u140m ap, u140m b) {
+#if ECCP131_PTX_SUB_OPT && defined(__CUDA_ARCH__)
+    uint32_t d0, d1, d2, d3, d4;
+    asm(
+        "sub.cc.u32  %0, %5, %10;\n\t"
+        "subc.cc.u32 %1, %6, %11;\n\t"
+        "subc.cc.u32 %2, %7, %12;\n\t"
+        "subc.cc.u32 %3, %8, %13;\n\t"
+        "subc.u32    %4, %9, %14;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=r"(d4)
+        : "r"(ap.v[0]), "r"(ap.v[1]), "r"(ap.v[2]), "r"(ap.v[3]), "r"(ap.v[4]),
+          "r"(b.v[0]),  "r"(b.v[1]),  "r"(b.v[2]),  "r"(b.v[3]),  "r"(b.v[4])
+    );
+    return {{d0 & MASK28, d1 & MASK28, d2 & MASK28, d3 & MASK28, d4}};
+#else
     u140m r;
     uint32_t bw = 0u, t;
     t = ap.v[0] - b.v[0];      r.v[0] = t & MASK28; bw = t >> 31;
@@ -307,6 +335,7 @@ __device__ __forceinline__ u140m sub_pre_28(u140m ap, u140m b) {
     t = ap.v[3] - b.v[3] - bw; r.v[3] = t & MASK28; bw = t >> 31;
     r.v[4] = ap.v[4] - b.v[4] - bw;
     return r;
+#endif
 }
 
 __device__ __forceinline__ u140m sub_p_28(u140m a, u140m b) {
@@ -332,25 +361,59 @@ __device__ __forceinline__ u140m sub2_p2_28(u140m a, u140m b, u140m c_in) {
 }
 
 __device__ __forceinline__ u140m sub_if_ge_p2(u140m a) {
+#if ECCP131_PTX_SUB_OPT && defined(__CUDA_ARCH__)
+    uint32_t d0, d1, d2, d3, d4, bw;
+    asm(
+        "sub.cc.u32  %0, %6,  %11;\n\t"
+        "subc.cc.u32 %1, %7,  %12;\n\t"
+        "subc.cc.u32 %2, %8,  %13;\n\t"
+        "subc.cc.u32 %3, %9,  %14;\n\t"
+        "subc.cc.u32 %4, %10, %15;\n\t"
+        "subc.u32    %5, 0,   0;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=&r"(d4), "=r"(bw)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(a.v[4]),
+          "r"(P2_0),   "r"(P2_1),   "r"(P2_2),   "r"(P2_3),   "r"(P2_4)
+    );
+    d0 &= MASK28; d1 &= MASK28; d2 &= MASK28; d3 &= MASK28;
+    return {{bw ? a.v[0] : d0, bw ? a.v[1] : d1, bw ? a.v[2] : d2, bw ? a.v[3] : d3, bw ? a.v[4] : d4}};
+#else
     uint32_t d0, d1, d2, d3, d4, bw = 0u, t;
     t = a.v[0] - P2_0;      d0 = t & MASK28; bw = t >> 31;
     t = a.v[1] - P2_1 - bw; d1 = t & MASK28; bw = t >> 31;
     t = a.v[2] - P2_2 - bw; d2 = t & MASK28; bw = t >> 31;
     t = a.v[3] - P2_3 - bw; d3 = t & MASK28; bw = t >> 31;
-    t = a.v[4] - P2_4 - bw; d4 = t & MASK28; bw = t >> 31;
+    t = a.v[4] - P2_4 - bw; d4 = t;          bw = t >> 31;
     u140m r = {{bw ? a.v[0] : d0, bw ? a.v[1] : d1, bw ? a.v[2] : d2, bw ? a.v[3] : d3, bw ? a.v[4] : d4}};
     return r;
+#endif
 }
 
 __device__ __forceinline__ u140m sub_if_ge_p(u140m a) {
+#if ECCP131_PTX_SUB_OPT && defined(__CUDA_ARCH__)
+    uint32_t d0, d1, d2, d3, d4, bw;
+    asm(
+        "sub.cc.u32  %0, %6,  %11;\n\t"
+        "subc.cc.u32 %1, %7,  %12;\n\t"
+        "subc.cc.u32 %2, %8,  %13;\n\t"
+        "subc.cc.u32 %3, %9,  %14;\n\t"
+        "subc.cc.u32 %4, %10, %15;\n\t"
+        "subc.u32    %5, 0,   0;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=&r"(d4), "=r"(bw)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(a.v[4]),
+          "r"(P0),     "r"(P1),     "r"(P2),     "r"(P3),     "r"(P4)
+    );
+    d0 &= MASK28; d1 &= MASK28; d2 &= MASK28; d3 &= MASK28;
+    return {{bw ? a.v[0] : d0, bw ? a.v[1] : d1, bw ? a.v[2] : d2, bw ? a.v[3] : d3, bw ? a.v[4] : d4}};
+#else
     uint32_t d0, d1, d2, d3, d4, bw = 0u, t;
     t = a.v[0] - P0;      d0 = t & MASK28; bw = t >> 31;
     t = a.v[1] - P1 - bw; d1 = t & MASK28; bw = t >> 31;
     t = a.v[2] - P2 - bw; d2 = t & MASK28; bw = t >> 31;
     t = a.v[3] - P3 - bw; d3 = t & MASK28; bw = t >> 31;
-    t = a.v[4] - P4 - bw; d4 = t & MASK28; bw = t >> 31;
+    t = a.v[4] - P4 - bw; d4 = t;          bw = t >> 31;
     u140m r = {{bw ? a.v[0] : d0, bw ? a.v[1] : d1, bw ? a.v[2] : d2, bw ? a.v[3] : d3, bw ? a.v[4] : d4}};
     return r;
+#endif
 }
 
 __device__ __forceinline__ u140m add_mod_p_28(u140m a, u140m b) {
@@ -366,6 +429,20 @@ __device__ __forceinline__ u140m add_mod_p_28(u140m a, u140m b) {
 
 /* Negate canonical odd (hence guaranteed non-zero) value in (0, p) */
 __device__ __forceinline__ u140m mod_neg28_nz(u140m a) {
+#if ECCP131_PTX_SUB_OPT && defined(__CUDA_ARCH__)
+    uint32_t d0, d1, d2, d3, d4;
+    asm(
+        "sub.cc.u32  %0, %5, %10;\n\t"
+        "subc.cc.u32 %1, %6, %11;\n\t"
+        "subc.cc.u32 %2, %7, %12;\n\t"
+        "subc.cc.u32 %3, %8, %13;\n\t"
+        "subc.u32    %4, %9, %14;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=r"(d4)
+        : "r"(P0),     "r"(P1),     "r"(P2),     "r"(P3),     "r"(P4),
+          "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(a.v[4])
+    );
+    return {{d0 & MASK28, d1 & MASK28, d2 & MASK28, d3 & MASK28, d4}};
+#else
     u140m r;
     uint32_t bw = 0u, t;
     t = P0 - a.v[0];      r.v[0] = t & MASK28; bw = t >> 31;
@@ -374,6 +451,7 @@ __device__ __forceinline__ u140m mod_neg28_nz(u140m a) {
     t = P3 - a.v[3] - bw; r.v[3] = t & MASK28; bw = t >> 31;
     r.v[4] = P4 - a.v[4] - bw;
     return r;
+#endif
 }
 
 __device__ __forceinline__ u140m mont_mul28(u140m a, u140m b) {
@@ -1020,6 +1098,132 @@ __device__ __forceinline__ void ws_store_pref(
     }
 }
 
+/* Unpacked 5-register prefix high-limb cache for the Pure-Fast WarpSpec kernel:
+ * eliminates 100% of pack_u140_lo16 / unpack_u140_lo16 bit-packing ALU ops on
+ * SMEM prefix slots 0..4 while keeping B=14's global slot 5 packed in h4[24..27]
+ * (0 pref_hi_buf traffic, optimal 124/126-reg scheduling with 0 spills). */
+#if ECCP131_WS_UNPACKED_PREF
+struct FastPrefHiRegs {
+    uint32_t h0, h1, h2, h3, h4;
+};
+
+template <int B_BANK>
+__device__ __forceinline__ u140m ws_load_pref_fast(
+    uint32_t bank, uint32_t p_off, uint32_t slot,
+    uint32_t wid, uint32_t lane, uint32_t nthreads, uint32_t wtid,
+    const uint4 *sh_pref_lo,
+    const uint4 * __restrict__ pref_lo_buf, const uint32_t * __restrict__ pref_hi_buf,
+    FastPrefHiRegs phr
+) {
+    (void)p_off; (void)nthreads; (void)wtid; (void)pref_lo_buf; (void)pref_hi_buf;
+    if constexpr (B_BANK - 1 <= (int)WS_SH_PREF) {
+        uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
+        uint4 lo = sh_pref_lo[lidx];
+        uint32_t hi;
+        if constexpr (B_BANK == 5) {
+            hi = (slot == 0u) ? phr.h0 : (slot == 1u) ? phr.h1 : (slot == 2u) ? phr.h2 : phr.h3;
+        } else {
+            hi = (slot == 0u) ? phr.h0 : (slot == 1u) ? phr.h1
+               : (slot == 2u) ? phr.h2 : (slot == 3u) ? phr.h3 : phr.h4;
+        }
+        return {{lo.x, lo.y, lo.z, lo.w, hi}};
+    } else {
+        if (slot < WS_SH_PREF) {
+            uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
+            uint4 lo = sh_pref_lo[lidx];
+            uint32_t hi = (slot == 0u) ? phr.h0 : (slot == 1u) ? phr.h1
+                        : (slot == 2u) ? phr.h2 : (slot == 3u) ? phr.h3 : (phr.h4 & 0xfffffu);
+            return {{lo.x, lo.y, lo.z, lo.w, hi}};
+        }
+        uint32_t pidx = p_off + (slot - WS_SH_PREF) * nthreads + wtid;
+        uint4 lo = ws_ldg_stream_v4(pref_lo_buf + pidx);
+        if constexpr (B_BANK == 7) {
+            return unpack_u140_lo16(lo, (phr.h4 >> 24) & 0xfu);
+        } else {
+            if (slot == 5u) return unpack_u140_lo16(lo, (phr.h4 >> 24) & 0xfu);
+            return {{lo.x, lo.y, lo.z, lo.w, ws_ldg_stream_u32(pref_hi_buf + pidx)}};
+        }
+    }
+}
+
+template <int B_BANK>
+__device__ __forceinline__ void ws_store_pref_fast(
+    uint32_t bank, uint32_t p_off, uint32_t slot,
+    uint32_t wid, uint32_t lane, uint32_t nthreads, uint32_t wtid,
+    uint4 *sh_pref_lo,
+    uint4 * __restrict__ pref_lo_buf, uint32_t * __restrict__ pref_hi_buf,
+    FastPrefHiRegs &phr, u140m val
+) {
+    (void)p_off; (void)nthreads; (void)wtid; (void)pref_lo_buf; (void)pref_hi_buf;
+    if constexpr (B_BANK - 1 <= (int)WS_SH_PREF) {
+        uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
+        sh_pref_lo[lidx] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+        if constexpr (B_BANK == 5) {
+            if (slot == 0u)      phr.h0 = val.v[4];
+            else if (slot == 1u) phr.h1 = val.v[4];
+            else if (slot == 2u) phr.h2 = val.v[4];
+            else                 phr.h3 = val.v[4];
+        } else {
+            if (slot == 0u)      phr.h0 = val.v[4];
+            else if (slot == 1u) phr.h1 = val.v[4];
+            else if (slot == 2u) phr.h2 = val.v[4];
+            else if (slot == 3u) phr.h3 = val.v[4];
+            else                 phr.h4 = val.v[4];
+        }
+    } else {
+        if (slot < WS_SH_PREF) {
+            uint32_t lidx = (((bank * WS_SH_PREF + slot) * WS_W_WALK + wid) << 5) + lane;
+            sh_pref_lo[lidx] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+            if (slot == 0u)      phr.h0 = val.v[4];
+            else if (slot == 1u) phr.h1 = val.v[4];
+            else if (slot == 2u) phr.h2 = val.v[4];
+            else if (slot == 3u) phr.h3 = val.v[4];
+            else                 phr.h4 = (phr.h4 & 0xfff00000u) | (val.v[4] & 0xfffffu);
+            return;
+        }
+        uint32_t pidx = p_off + (slot - WS_SH_PREF) * nthreads + wtid;
+        if constexpr (B_BANK == 7) {
+            pref_lo_buf[pidx] = pack_u140_lo16(val);
+            uint32_t top4 = (val.v[4] >> 16) & 0xfu;
+            phr.h4 = (phr.h4 & ~(0xfu << 24)) | (top4 << 24);
+        } else {
+            if (slot == 5u) {
+                pref_lo_buf[pidx] = pack_u140_lo16(val);
+                uint32_t top4 = (val.v[4] >> 16) & 0xfu;
+                phr.h4 = (phr.h4 & ~(0xfu << 24)) | (top4 << 24);
+            } else {
+                pref_lo_buf[pidx] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+                pref_hi_buf[pidx] = val.v[4];
+            }
+        }
+    }
+}
+#else
+using FastPrefHiRegs = BankPrefHiRegs;
+template <int B_BANK>
+__device__ __forceinline__ u140m ws_load_pref_fast(
+    uint32_t bank, uint32_t p_off, uint32_t slot,
+    uint32_t wid, uint32_t lane, uint32_t nthreads, uint32_t wtid,
+    const uint4 *sh_pref_lo,
+    const uint4 * __restrict__ pref_lo_buf, const uint32_t * __restrict__ pref_hi_buf,
+    FastPrefHiRegs phr
+) {
+    return ws_load_pref<B_BANK>(bank, p_off, slot, wid, lane, nthreads, wtid,
+                                sh_pref_lo, pref_lo_buf, pref_hi_buf, phr);
+}
+template <int B_BANK>
+__device__ __forceinline__ void ws_store_pref_fast(
+    uint32_t bank, uint32_t p_off, uint32_t slot,
+    uint32_t wid, uint32_t lane, uint32_t nthreads, uint32_t wtid,
+    uint4 *sh_pref_lo,
+    uint4 * __restrict__ pref_lo_buf, uint32_t * __restrict__ pref_hi_buf,
+    FastPrefHiRegs &phr, u140m val
+) {
+    ws_store_pref<B_BANK>(bank, p_off, slot, wid, lane, nthreads, wtid,
+                          sh_pref_lo, pref_lo_buf, pref_hi_buf, phr, val);
+}
+#endif
+
 template <int B_BANK>
 __device__ __noinline__ uint32_t warpspec_compute_fast_rem(
     uint32_t am, uint32_t b_off, uint32_t nthreads, uint32_t wtid,
@@ -1057,7 +1261,7 @@ __device__ __noinline__ void warpspec_flush_dp_events(
     uint32_t ds_cur, uint32_t max_events,
     const uint4 * __restrict__ x_lo_buf, const uint4 * __restrict__ y_lo_buf,
     uint2 * __restrict__ xy4_buf, const uint64_t * __restrict__ t_buf,
-    uint64_t * __restrict__ steps_buf,
+    uint64_t * __restrict__ steps_buf, uint64_t * __restrict__ snap_buf,
     EccP131Event * __restrict__ events, RunCounters * __restrict__ counters
 ) {
     #pragma unroll 1
@@ -1071,6 +1275,9 @@ __device__ __noinline__ void warpspec_flush_dp_events(
             u140m y3 = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
             uint64_t st_new = steps_buf[idx] + (uint64_t)ds_cur + 1ULL;
             steps_buf[idx] = st_new;
+            if ((st_new & SNAP_MASK) == 0ULL) {
+                snap_buf[idx] = snap_tag28(x3, xy4.x >> 24);
+            }
             emit_event(idx, EVENT_DP, t_buf[idx], st_new, x3, y3, max_events, events, counters);
         }
     }
@@ -1503,7 +1710,7 @@ void eccp131_walk_warpspec_kernel(
                     warpspec_flush_dp_events<B_BANK>(
                         dp_mask_ev, b_off, nthreads, wtid,
                         ds_cur, max_events, x_lo_buf, y_lo_buf, xy4_buf,
-                        t_buf, steps_buf, events, counters
+                        t_buf, steps_buf, snap_buf, events, counters
                     );
                 }
                 local_steps += (unsigned long long)B_BANK;
@@ -1552,6 +1759,461 @@ void eccp131_walk_warpspec_kernel(
             #pragma unroll 1
             for (int i = 0; i < B_BANK; i++) {
                 if ((act1 >> i) & 1u) steps_buf[bank_stride + (uint32_t)i * nthreads + wtid] += ds;
+            }
+        }
+        if (local_steps > 0ULL) {
+            atomicAdd(&counters->steps_total, local_steps);
+        }
+    }
+}
+
+/* ==========================================================================
+ * KERNEL 1B: PHASE-LOCKED PURE-FAST WARPSPEC KERNEL (ZERO SNAP/CYCLE LOGIC)
+ *
+ * Precondition (enforced by host phase tracker in eccp131_cuda_run):
+ *   - All active slots start at a common phase ph >= SNAP_WINDOW (mod SNAP_MASK+1)
+ *   - (max_len & SNAP_MASK) == 0 so no active slot can reach max_len before m == 0
+ *   - params.num_steps <= (SNAP_MASK + 1) - ph (no interior snap boundary crossed)
+ * Benefits vs unified kernel:
+ *   - Eliminates warpspec_slow_bank / warpspec_compute_fast_rem / fast0/1 / def0/1 /
+ *     cycles / snap_buf from the hot loop, freeing ~25-30 registers under the 128-reg
+ *     CTA cap and keeping >99.4% of warp-banks on the uniform fast path in multi-hour
+ *     production runs (0% cycle-escape phase desync!).
+ *   - Uses unpacked 5-register FastPrefHiRegs (0 pack/unpack ALU ops on SMEM slots 2..4).
+ *   - Writes snap_buf and checks max_len ONCE in the epilogue when save_snap_on_exit == 1.
+ * ========================================================================== */
+
+struct FastPartialBankResult {
+    u140m acc;
+    uint32_t am;
+    uint32_t steps_added;
+    FastPrefHiRegs phr;
+};
+
+template <int B_BANK, int W_MODE>
+__device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
+    uint32_t cur, uint32_t dir, uint32_t wid, uint32_t lane,
+    uint32_t b_off, uint32_t p_off, uint32_t nthreads, uint32_t wtid,
+    uint32_t step_idx, uint32_t am, u140m inv, FastPrefHiRegs phr,
+    uint32_t w, uint64_t dp_mask, uint32_t max_events,
+    const uint4 *sh_rxp_lo, const uint4 *sh_ryp_lo, const uint2 *sh_rxy_hi,
+    uint4 *sh_pref_lo,
+    uint4 * __restrict__ x_lo_buf, uint4 * __restrict__ y_lo_buf, uint2 * __restrict__ xy4_buf,
+    const uint64_t * __restrict__ t_buf, uint64_t * __restrict__ steps_buf, uint64_t * __restrict__ snap_buf,
+    uint4 * __restrict__ pref_lo_buf, uint32_t * __restrict__ pref_hi_buf,
+    EccP131Event * __restrict__ events, RunCounters * __restrict__ counters
+) {
+    const u140m one_m = {{ONE0, ONE1, ONE2, ONE3, ONE4}};
+    constexpr uint32_t FULL_MASK = (1u << B_BANK) - 1u;
+    am &= FULL_MASK;
+    uint32_t next_degen = 0u;
+    u140m acc = one_m;
+    uint32_t steps_added = 0u;
+
+    auto load_pref = [&](uint32_t slot) -> u140m {
+        return ws_load_pref_fast<B_BANK>(cur, p_off, slot, wid, lane, nthreads, wtid,
+                                         sh_pref_lo, pref_lo_buf, pref_hi_buf, phr);
+    };
+    auto store_pref = [&](uint32_t slot, u140m val) {
+        ws_store_pref_fast<B_BANK>(cur, p_off, slot, wid, lane, nthreads, wtid,
+                                   sh_pref_lo, pref_lo_buf, pref_hi_buf, phr, val);
+    };
+
+    if (am == 0u) {
+        #pragma unroll 1
+        for (int k = 0; k < B_BANK - 1; k++) {
+            uint32_t slot = dir ? (uint32_t)k : (uint32_t)(B_BANK - 2 - k);
+            store_pref(slot, one_m);
+        }
+        return {one_m, 0u, 0u, phr};
+    }
+
+    #pragma unroll 1
+    for (int k = 0; k < B_BANK; k++) {
+        uint32_t i = dir ? (uint32_t)k : (uint32_t)(B_BANK - 1 - k);
+        uint32_t slot = dir ? (uint32_t)k : (uint32_t)(B_BANK - 2 - k);
+        u140m d_new = one_m;
+
+        if ((am >> i) & 1u) {
+            uint32_t idx = b_off + i * nthreads + wtid;
+            uint2 xy4 = ws_ldg_stream_v2(xy4_buf + idx);
+            uint4 xlo = ws_ldg_stream_v4(x_lo_buf + idx);
+            uint4 ylo = ws_ldg_stream_v4(y_lo_buf + idx);
+            u140m di = (k + 1 < B_BANK) ? mont_mul28(inv, load_pref(slot)) : inv;
+
+            uint32_t j = xy4.x >> 24;
+            u140m x1 = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
+            u140m y1 = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
+            uint4 rxl = sh_rxp_lo[j], ryl = sh_ryp_lo[j];
+            uint2 rhi = sh_rxy_hi[j];
+            u140m rxp = {{rxl.x, rxl.y, rxl.z, rxl.w, rhi.x}};
+            u140m ryp = {{ryl.x, ryl.y, ryl.z, ryl.w, rhi.y}};
+            bool is_degen = is_degen_rxp(rxp, x1);
+            if (k + 1 < B_BANK && !is_degen) {
+                inv = mont_mul28(inv, sub_pre_28(rxp, x1));
+            }
+
+            if (is_degen) {
+                am &= ~(1u << i);
+                xy4_buf[idx] = make_uint2(xy4.x, y1.v[4]);
+                uint64_t cur_st = steps_buf[idx] + (uint64_t)step_idx;
+                steps_buf[idx] = cur_st;
+                emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, x1, y1, max_events, events, counters);
+            } else {
+                u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
+                u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
+                u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
+                y3 = sub_if_ge_p(y3);
+                if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+                bool neg = (y3.v[0] & 1u) != 0u;
+                if (neg) y3 = mod_neg28_nz(y3);
+
+                uint32_t jn = branch_index28_t<W_MODE>(x3, w);
+                if (neg && jn == j) {
+                    if (!u140_lt(x3, x1)) { x3 = x1; y3 = y1; }
+                    jn = (j + 1u) & TABLE_MASK;
+                }
+
+                steps_added++;
+                x_lo_buf[idx] = make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]);
+                y_lo_buf[idx] = make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]);
+
+                if (__builtin_expect(is_dp28_t<W_MODE>(x3, dp_mask), 0)) {
+                    am &= ~(1u << i);
+                    xy4_buf[idx] = make_uint2(x3.v[4] | (jn << 24), y3.v[4]);
+                    uint64_t st_new = steps_buf[idx] + (uint64_t)step_idx + 1ULL;
+                    steps_buf[idx] = st_new;
+                    if ((st_new & SNAP_MASK) == 0ULL) {
+                        snap_buf[idx] = snap_tag28(x3, jn);
+                    }
+                    emit_event(idx, EVENT_DP, t_buf[idx], st_new, x3, y3, max_events, events, counters);
+                } else {
+                    xy4_buf[idx] = make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24));
+                    uint4 lo = sh_rxp_lo[jn];
+                    u140m rxp_n = {{lo.x, lo.y, lo.z, lo.w, sh_rxy_hi[jn].x}};
+                    d_new = sub_pre_28(rxp_n, x3);
+                    if (u140_eq_p(d_new)) {
+                        next_degen = WS_DEGEN_FLAG;
+                        d_new = one_m;
+                    }
+                }
+            }
+        }
+        acc = (k == 0) ? d_new : mont_mul28(acc, d_new);
+        if (k + 1 < B_BANK) store_pref(slot, acc);
+    }
+    return {acc, am | next_degen, steps_added, phr};
+}
+
+template <int B_BANK, int W_MODE>
+__global__ __launch_bounds__(WS_CTA_THREADS, 1)
+void eccp131_walk_warpspec_fast_kernel(
+    EccP131Params params,
+    uint32_t save_snap_on_exit,
+    const DeviceTable131 * __restrict__ g_tbl,
+    uint4 * __restrict__ x_lo_buf,
+    uint4 * __restrict__ y_lo_buf,
+    uint2 * __restrict__ xy4_buf,
+    const uint64_t * __restrict__ t_buf,
+    uint64_t * __restrict__ steps_buf,
+    uint64_t * __restrict__ snap_buf,
+    uint4 * __restrict__ pref_lo_buf,
+    uint32_t * __restrict__ pref_hi_buf,
+    EccP131Event * __restrict__ events,
+    RunCounters * __restrict__ counters
+) {
+    extern __shared__ uint32_t smem[];
+    constexpr uint32_t N_GRP      = 5u;
+    constexpr uint32_t COMM_SLOTS = 10u;
+    constexpr uint32_t TBL_WORDS  = TABLE_LEN * 10u;
+
+    uint32_t *sh_tbl_raw = smem;
+    uint4    *sh_comm_lo = reinterpret_cast<uint4 *>(sh_tbl_raw + TBL_WORDS);
+    uint4    *sh_grp_lo  = sh_comm_lo + COMM_SLOTS * 32u;
+    uint4    *sh_pref_lo = sh_grp_lo  + (2u * N_GRP) * 32u;
+    uint32_t *sh_comm_hi = reinterpret_cast<uint32_t *>(sh_pref_lo + (2u * WS_SH_PREF * WS_W_WALK) * 32u);
+    uint32_t *sh_grp_hi  = sh_comm_hi + COMM_SLOTS * 32u;
+
+    uint4 *sh_rxp_lo = reinterpret_cast<uint4 *>(sh_tbl_raw);
+    uint4 *sh_ryp_lo = sh_rxp_lo + TABLE_LEN;
+    uint2 *sh_rxy_hi = reinterpret_cast<uint2 *>(sh_ryp_lo + TABLE_LEN);
+
+    if (threadIdx.x < TABLE_LEN) {
+        sh_rxp_lo[threadIdx.x] = g_tbl->rxp_lo[threadIdx.x];
+        sh_ryp_lo[threadIdx.x] = g_tbl->ryp_lo[threadIdx.x];
+        sh_rxy_hi[threadIdx.x] = g_tbl->rxy_hi[threadIdx.x];
+    }
+    __syncthreads();
+
+    const uint32_t wid = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t total_half_steps = params.num_steps * 2u;
+
+    const uint32_t nthreads = params.num_threads;
+    const uint32_t wtid = blockIdx.x * WS_WALKER_THREADS + wid * 32u + lane;
+    const uint32_t bank_stride = (uint32_t)B_BANK * nthreads;
+    constexpr uint32_t G_PREF_SLOTS = (B_BANK - 1 > (int)WS_SH_PREF) ? (uint32_t)(B_BANK - 1 - WS_SH_PREF) : 1u;
+    const uint32_t pref_bank_stride = G_PREF_SLOTS * nthreads;
+
+    const u140m one_m = {{ONE0, ONE1, ONE2, ONE3, ONE4}};
+    const uint32_t w = params.w;
+    const uint64_t dp_mask = params.dp_mask;
+    const uint32_t max_events = params.max_events;
+    constexpr uint32_t FULL_MASK = (1u << B_BANK) - 1u;
+
+    const uint32_t grp = wid / 3u;
+    const uint32_t gr = wid - grp * 3u;
+
+    auto load_rxp_only = [&](uint32_t j) -> u140m {
+        uint4 lo = sh_rxp_lo[j];
+        uint32_t hi = sh_rxy_hi[j].x;
+        return {{lo.x, lo.y, lo.z, lo.w, hi}};
+    };
+    auto load_rxp_ryp = [&](uint32_t j, u140m &rxp, u140m &ryp) {
+        uint4 rxl = sh_rxp_lo[j], ryl = sh_ryp_lo[j];
+        uint2 hi = sh_rxy_hi[j];
+        rxp = {{rxl.x, rxl.y, rxl.z, rxl.w, hi.x}};
+        ryp = {{ryl.x, ryl.y, ryl.z, ryl.w, hi.y}};
+    };
+    FastPrefHiRegs phr0 = {}, phr1 = {};
+    u140m pp0 = one_m, pp1 = one_m;
+
+    auto load_pref = [&](uint32_t bank, uint32_t p_off, uint32_t slot, FastPrefHiRegs phr) -> u140m {
+        return ws_load_pref_fast<B_BANK>(bank, p_off, slot, wid, lane, nthreads, wtid,
+                                         sh_pref_lo, pref_lo_buf, pref_hi_buf, phr);
+    };
+    auto store_pref = [&](uint32_t bank, uint32_t p_off, uint32_t slot, FastPrefHiRegs &phr, u140m val) {
+        ws_store_pref_fast<B_BANK>(bank, p_off, slot, wid, lane, nthreads, wtid,
+                                   sh_pref_lo, pref_lo_buf, pref_hi_buf, phr, val);
+    };
+    auto publish_acc = [&](uint32_t bank, u140m acc) {
+        const uint32_t gslot = bank * N_GRP + grp;
+        const uint32_t c0 = grp * 2u;
+        if (gr == 0u)      sh_store5_vec(sh_grp_lo, sh_grp_hi, gslot, lane, acc);
+        else if (gr == 1u) sh_store5_vec(sh_comm_lo, sh_comm_hi, c0, lane, acc);
+        else               sh_store5_vec(sh_comm_lo, sh_comm_hi, c0 + 1u, lane, acc);
+        bar_sync_named(grp + 1u, 96u);
+        u140m o1 = (gr == 0u) ? sh_load5_vec(sh_comm_lo, sh_comm_hi, c0, lane)
+                              : sh_load5_vec(sh_grp_lo, sh_grp_hi, gslot, lane);
+        u140m o2 = (gr == 2u) ? sh_load5_vec(sh_comm_lo, sh_comm_hi, c0, lane)
+                              : sh_load5_vec(sh_comm_lo, sh_comm_hi, c0 + 1u, lane);
+        u140m pp = mont_mul28(o1, o2);
+        bar_sync_named(grp + 1u, 96u);
+        if (gr == 0u) {
+            sh_store5_vec(sh_grp_lo, sh_grp_hi, gslot, lane, mont_mul28(acc, pp));
+        }
+        if (bank) pp1 = pp; else pp0 = pp;
+    };
+    auto acquire_inv = [&](uint32_t bank) -> u140m {
+        u140m ginv = sh_load5_vec(sh_grp_lo, sh_grp_hi, bank * N_GRP + grp, lane);
+        bar_sync_named(grp + 1u, 96u);
+        return mont_mul28(ginv, bank ? pp1 : pp0);
+    };
+    auto invert_bank = [&](uint32_t bank) {
+        const uint32_t ab = bank * N_GRP;
+        u140m a0 = sh_load5_vec(sh_grp_lo, sh_grp_hi, ab + 0u, lane);
+        u140m a1 = sh_load5_vec(sh_grp_lo, sh_grp_hi, ab + 1u, lane);
+        u140m a2 = sh_load5_vec(sh_grp_lo, sh_grp_hi, ab + 2u, lane);
+        u140m a3 = sh_load5_vec(sh_grp_lo, sh_grp_hi, ab + 3u, lane);
+        u140m a4 = sh_load5_vec(sh_grp_lo, sh_grp_hi, ab + 4u, lane);
+        u140m p1 = mont_mul28(a0, a1);
+        u140m p2 = mont_mul28(p1, a2);
+        u140m p3 = mont_mul28(p2, a3);
+        u140m rinv = mont_inv28_divsteps_ee(mont_mul28(p3, a4));
+        sh_store5_vec(sh_grp_lo, sh_grp_hi, ab + 4u, lane, mont_mul28(rinv, p3)); rinv = mont_mul28(rinv, a4);
+        sh_store5_vec(sh_grp_lo, sh_grp_hi, ab + 3u, lane, mont_mul28(rinv, p2)); rinv = mont_mul28(rinv, a3);
+        sh_store5_vec(sh_grp_lo, sh_grp_hi, ab + 2u, lane, mont_mul28(rinv, p1)); rinv = mont_mul28(rinv, a2);
+        sh_store5_vec(sh_grp_lo, sh_grp_hi, ab + 1u, lane, mont_mul28(rinv, a0)); rinv = mont_mul28(rinv, a1);
+        sh_store5_vec(sh_grp_lo, sh_grp_hi, ab + 0u, lane, rinv);
+    };
+
+    uint32_t act0 = 0u, act1 = 0u;
+    unsigned long long local_steps = 0ULL;
+
+    /* Prologue: load active masks & initial forward prefix products for BOTH banks */
+    if (wid < WS_W_WALK) {
+        for (uint32_t bank = 0u; bank < 2u; bank++) {
+            uint32_t b_off = bank * bank_stride;
+            uint32_t p_off = bank * pref_bank_stride;
+            uint32_t bm = 0u;
+            u140m acc = one_m;
+            bool has_acc = false;
+            #pragma unroll 1
+            for (int i = 0; i < B_BANK; i++) {
+                uint32_t idx = b_off + (uint32_t)i * nthreads + wtid;
+                uint2 xy4 = ws_ldg_stream_v2(xy4_buf + idx);
+                if ((xy4.y >> 24) & 1u) {
+                    bm |= (1u << i);
+                    uint4 xlo = ws_ldg_stream_v4(x_lo_buf + idx);
+                    u140m x1 = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
+                    u140m d = sub_pre_28(load_rxp_only(xy4.x >> 24), x1);
+                    if (u140_eq_p(d)) {
+                        bm |= WS_DEGEN_FLAG;
+                    } else {
+                        acc = has_acc ? mont_mul28(acc, d) : d;
+                        has_acc = true;
+                    }
+                }
+                if (i + 1 < B_BANK) store_pref(bank, p_off, (uint32_t)i, bank ? phr1 : phr0, acc);
+            }
+            if (bank == 0u) act0 = bm; else act1 = bm;
+            publish_acc(bank, acc);
+        }
+    }
+    __syncthreads();
+    if (wid == WS_W_WALK) {
+        invert_bank(0u);
+    }
+    __syncthreads();
+
+    for (uint32_t s = 0u; s < total_half_steps; s++) {
+        if (wid < WS_W_WALK) {
+            const uint32_t cur = s & 1u;
+            const uint32_t dir = (s >> 1) & 1u;
+            const uint32_t b_off = cur * bank_stride;
+            const uint32_t p_off = cur * pref_bank_stride;
+
+            u140m inv = acquire_inv(cur);
+            uint32_t am = cur ? act1 : act0;
+            FastPrefHiRegs phr = cur ? phr1 : phr0;
+            u140m acc;
+
+            if (__builtin_expect(__all_sync(0xffffffffu, am == FULL_MASK), 1)) {
+                uint32_t dp_mask_ev = 0u;
+                uint32_t i = dir ? 0u : (uint32_t)(B_BANK - 1);
+                const uint32_t di_step = dir ? 1u : 0xffffffffu;
+                uint32_t idx = b_off + i * nthreads + wtid;
+                const uint32_t idx_step = dir ? nthreads : (0u - nthreads);
+                #pragma unroll 1
+                for (int k = 0; k < B_BANK; k++) {
+                    const uint32_t slot = dir ? i : (i - 1u);
+                    const bool has_pref = (k + 1 < B_BANK);
+
+                    uint2 xy4 = ws_ldg_stream_v2(xy4_buf + idx);
+                    uint4 xlo = ws_ldg_stream_v4(x_lo_buf + idx);
+                    uint4 ylo = ws_ldg_stream_v4(y_lo_buf + idx);
+
+                    u140m di;
+                    if (has_pref) {
+                        u140m prev = load_pref(cur, p_off, slot, phr);
+                        di = mont_mul28(inv, prev);
+                    } else {
+                        di = inv;
+                    }
+
+                    uint32_t j = xy4.x >> 24;
+                    u140m rxp, ryp;
+                    load_rxp_ryp(j, rxp, ryp);
+                    u140m x1 = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
+                    u140m y1 = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
+                    if (has_pref) {
+                        inv = mont_mul28(inv, sub_pre_28(rxp, x1));
+                    }
+
+                    u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
+                    u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
+                    u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
+                    y3 = sub_if_ge_p(y3);
+                    if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+
+                    bool neg = (y3.v[0] & 1u) != 0u;
+                    if (neg) y3 = mod_neg28_nz(y3);
+
+                    uint32_t jn = branch_index28_t<W_MODE>(x3, w);
+                    if (__builtin_expect(neg && jn == j, 0)) {
+                        if (!u140_lt(x3, x1)) { x3 = x1; y3 = y1; }
+                        jn = (j + 1u) & TABLE_MASK;
+                    }
+
+                    x_lo_buf[idx] = make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]);
+                    y_lo_buf[idx] = make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]);
+                    xy4_buf[idx]  = make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24));
+
+                    u140m d_new = sub_pre_28(load_rxp_only(jn), x3);
+                    bool maybe_rare = ((W_MODE == 28 || W_MODE == 30 || W_MODE == 32)
+                                           ? (x3.v[0] == 0u)
+                                           : is_dp28_t<W_MODE>(x3, dp_mask))
+                                      || (d_new.v[0] == P0);
+                    if (__builtin_expect(maybe_rare, 0)) {
+                        if (is_dp28_t<W_MODE>(x3, dp_mask)) {
+                            am &= ~(1u << i);
+                            dp_mask_ev |= (1u << i);
+                            d_new = one_m;
+                        } else if (u140_eq_p(d_new)) {
+                            am |= WS_DEGEN_FLAG;
+                            d_new = one_m;
+                        }
+                    }
+
+                    acc = (k == 0) ? d_new : mont_mul28(acc, d_new);
+                    if (has_pref) store_pref(cur, p_off, slot, phr, acc);
+                    i += di_step;
+                    idx += idx_step;
+                }
+                if (__builtin_expect(dp_mask_ev != 0u, 0)) {
+                    warpspec_flush_dp_events<B_BANK>(
+                        dp_mask_ev, b_off, nthreads, wtid,
+                        s >> 1, max_events, x_lo_buf, y_lo_buf, xy4_buf,
+                        t_buf, steps_buf, snap_buf, events, counters
+                    );
+                }
+                local_steps += (unsigned long long)B_BANK;
+            } else {
+                FastPartialBankResult fpr = warpspec_fast_partial_bank<B_BANK, W_MODE>(
+                    cur, dir, wid, lane, b_off, p_off, nthreads, wtid,
+                    s >> 1, am, inv, phr,
+                    w, dp_mask, max_events,
+                    sh_rxp_lo, sh_ryp_lo, sh_rxy_hi, sh_pref_lo,
+                    x_lo_buf, y_lo_buf, xy4_buf, t_buf, steps_buf, snap_buf,
+                    pref_lo_buf, pref_hi_buf, events, counters
+                );
+                acc = fpr.acc;
+                am = fpr.am;
+                phr = fpr.phr;
+                local_steps += (unsigned long long)fpr.steps_added;
+            }
+
+            if (cur) { act1 = am; phr1 = phr; }
+            else     { act0 = am; phr0 = phr; }
+
+            publish_acc(cur, acc);
+        } else {
+            if (s + 1u < total_half_steps) {
+                invert_bank((s & 1u) ^ 1u);
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Epilogue: flush steps_buf (+ snap_buf & max_len abandon ONCE when landing on m == 0) */
+    if (wid < WS_W_WALK) {
+        const uint64_t ds = (uint64_t)params.num_steps;
+        const uint64_t max_len = params.max_len;
+        const uint32_t act_masks[2] = {act0 & FULL_MASK, act1 & FULL_MASK};
+        #pragma unroll
+        for (uint32_t bank = 0u; bank < 2u; bank++) {
+            uint32_t bm = act_masks[bank];
+            uint32_t b_off = bank * bank_stride;
+            #pragma unroll 1
+            for (int i = 0; i < B_BANK; i++) {
+                if ((bm >> i) & 1u) {
+                    uint32_t idx = b_off + (uint32_t)i * nthreads + wtid;
+                    uint64_t st_new = steps_buf[idx] + ds;
+                    steps_buf[idx] = st_new;
+                    if (save_snap_on_exit != 0u) {
+                        uint4 xlo = x_lo_buf[idx];
+                        uint2 xy4 = xy4_buf[idx];
+                        u140m x3 = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
+                        uint32_t jn = xy4.x >> 24;
+                        snap_buf[idx] = snap_tag28(x3, jn);
+                        if (__builtin_expect(st_new >= max_len, 0)) {
+                            uint4 ylo = y_lo_buf[idx];
+                            u140m y3 = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
+                            xy4_buf[idx] = make_uint2(xy4.x, xy4.y & 0x00ffffffu);
+                            emit_event(idx, EVENT_ABANDONED, t_buf[idx], st_new, x3, y3, max_events, events, counters);
+                        }
+                    }
+                }
             }
         }
         if (local_steps > 0ULL) {
@@ -1852,8 +2514,87 @@ void eccp131_walk_general_kernel(
 }
 
 /* ==========================================================================
- * ON-GPU CANONICAL-VERTEX SHORT-CYCLE ESCAPE KERNEL (ZERO HOST STALLS!)
+ * ON-GPU CANONICAL-VERTEX SHORT-CYCLE ESCAPE KERNELS (ZERO HOST STALLS!)
  * ========================================================================== */
+
+__device__ __forceinline__ bool eccp131_step_one_point_dev(
+    u140m &cur_x, u140m &cur_y, uint32_t &cur_j,
+    uint32_t w, const DeviceTable131 * __restrict__ g_tbl
+) {
+    uint4 rxl = g_tbl->rxp_lo[cur_j], ryl = g_tbl->ryp_lo[cur_j];
+    uint2 hi = g_tbl->rxy_hi[cur_j];
+    u140m rxp = {{rxl.x, rxl.y, rxl.z, rxl.w, hi.x}};
+    u140m ryp = {{ryl.x, ryl.y, ryl.z, ryl.w, hi.y}};
+    u140m dx_m = sub_pre_28(rxp, cur_x);
+    if (u140_eq_p(dx_m)) return false;
+
+    u140m inv_dx = mont_inv28_divsteps_ee(dx_m);
+    u140m lam_m = mont_mul28(sub_pre_28(ryp, cur_y), inv_dx);
+
+    u140m x3_m = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam_m, cur_x, rxp)));
+    u140m y3_m = mont_mul_sub_p_28(lam_m, sub_p_28(cur_x, x3_m), cur_y);
+    y3_m = sub_if_ge_p(y3_m);
+    if (y3_m.v[4] >= P4) y3_m = sub_if_ge_p(y3_m);
+
+    bool negated = (y3_m.v[0] & 1u) != 0u;
+    if (negated) y3_m = mod_neg28_nz(y3_m);
+
+    uint32_t j_new = branch_index28(x3_m, w);
+    if (negated && j_new == cur_j) {
+        if (u140_lt(x3_m, cur_x)) { cur_x = x3_m; cur_y = y3_m; }
+        cur_j = (cur_j + 1u) & TABLE_MASK;
+    } else {
+        cur_x = x3_m; cur_y = y3_m; cur_j = j_new;
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool eccp131_escape_one_cycle_dev(
+    u140m cur_x, u140m cur_y, uint32_t cur_j,
+    uint32_t cycle_len, uint32_t w,
+    const DeviceTable131 * __restrict__ g_tbl,
+    u140m &out_x, u140m &out_y, uint32_t &out_j, uint64_t &out_snap,
+    u140m &fail_x, u140m &fail_y
+) {
+    u140m best_x = cur_x;
+    u140m best_y = cur_y;
+
+    for (uint32_t k = 0u; k < cycle_len; k++) {
+        if (!eccp131_step_one_point_dev(cur_x, cur_y, cur_j, w, g_tbl)) {
+            fail_x = cur_x; fail_y = cur_y;
+            return false;
+        }
+        if (u140_lt(cur_x, best_x)) { best_x = cur_x; best_y = cur_y; }
+    }
+
+    /* Deterministic, age-independent escape: canon(2 * best_pt) */
+    u140m den_m = add_mod_p_28(best_y, best_y);
+    if ((den_m.v[0] | den_m.v[1] | den_m.v[2] | den_m.v[3] | den_m.v[4]) == 0u) {
+        fail_x = best_x; fail_y = best_y;
+        return false;
+    }
+
+    const u140m a_m = {{A_M0, A_M1, A_M2, A_M3, A_M4}};
+    u140m x2_m = sub_if_ge_p(mont_sqr28(best_x));
+    u140m x2_2 = add_mod_p_28(x2_m, x2_m);
+    u140m x2_3 = add_mod_p_28(x2_2, x2_m);
+    u140m num_m = add_mod_p_28(x2_3, a_m);
+    u140m lam_m = mont_mul28(num_m, mont_inv28_divsteps_ee(den_m));
+    u140m lam2_m = mont_sqr28(lam_m);
+
+    u140m esc_x = sub_if_ge_p(sub_if_ge_p2(sub2_p2_28(lam2_m, best_x, best_x)));
+    u140m esc_y = mont_mul_sub_p_28(lam_m, sub_p_28(best_x, esc_x), best_y);
+    esc_y = sub_if_ge_p(esc_y);
+    if (esc_y.v[4] >= P4) esc_y = sub_if_ge_p(esc_y);
+    if (esc_y.v[0] & 1u) esc_y = mod_neg28_nz(esc_y);
+
+    uint32_t esc_j = branch_index28(esc_x, w);
+    out_x = esc_x;
+    out_y = esc_y;
+    out_j = esc_j;
+    out_snap = snap_tag28(esc_x, esc_j);
+    return true;
+}
 
 __global__ void eccp131_escape_cycles_kernel(
     EccP131Params params,
@@ -1884,64 +2625,14 @@ __global__ void eccp131_escape_cycles_kernel(
     u140m cur_y = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
     uint32_t cur_j = xy4.x >> 24;
 
-    u140m best_x = cur_x;
-    u140m best_y = cur_y;
-
-    for (uint32_t k = 0u; k < cycle_len; k++) {
-        uint4 rxl = g_tbl->rxp_lo[cur_j], ryl = g_tbl->ryp_lo[cur_j];
-        uint2 hi = g_tbl->rxy_hi[cur_j];
-        u140m rxp = {{rxl.x, rxl.y, rxl.z, rxl.w, hi.x}};
-        u140m ryp = {{ryl.x, ryl.y, ryl.z, ryl.w, hi.y}};
-        u140m dx_m = sub_pre_28(rxp, cur_x);
-        if (u140_eq_p(dx_m)) {
-            emit_event(idx, EVENT_ABANDONED, t_buf[idx], steps_buf[idx], cur_x, cur_y, max_events, events, counters);
-            return;
-        }
-        u140m inv_dx = mont_inv28_divsteps_ee(dx_m);
-        u140m lam_m = mont_mul28(sub_pre_28(ryp, cur_y), inv_dx);
-
-        u140m x3_m = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam_m, cur_x, rxp)));
-        u140m y3_m = mont_mul_sub_p_28(lam_m, sub_p_28(cur_x, x3_m), cur_y);
-        y3_m = sub_if_ge_p(y3_m);
-        if (y3_m.v[4] >= P4) y3_m = sub_if_ge_p(y3_m);
-
-        bool negated = (y3_m.v[0] & 1u) != 0u;
-        if (negated) y3_m = mod_neg28_nz(y3_m);
-
-        uint32_t j_new = branch_index28(x3_m, w);
-        if (negated && j_new == cur_j) {
-            if (u140_lt(x3_m, cur_x)) { cur_x = x3_m; cur_y = y3_m; }
-            cur_j = (cur_j + 1u) & TABLE_MASK;
-        } else {
-            cur_x = x3_m; cur_y = y3_m; cur_j = j_new;
-        }
-
-        if (u140_lt(cur_x, best_x)) { best_x = cur_x; best_y = cur_y; }
-    }
-
-    /* Deterministic, age-independent escape: canon(2 * best_pt) */
-    u140m den_m = add_mod_p_28(best_y, best_y);
-    if ((den_m.v[0] | den_m.v[1] | den_m.v[2] | den_m.v[3] | den_m.v[4]) == 0u) {
-        emit_event(idx, EVENT_ABANDONED, t_buf[idx], steps_buf[idx], best_x, best_y, max_events, events, counters);
+    u140m esc_x, esc_y, fail_x, fail_y;
+    uint32_t esc_j = 0u;
+    uint64_t esc_snap = 0ULL;
+    if (!eccp131_escape_one_cycle_dev(cur_x, cur_y, cur_j, cycle_len, w, g_tbl,
+                                      esc_x, esc_y, esc_j, esc_snap, fail_x, fail_y)) {
+        emit_event(idx, EVENT_ABANDONED, t_buf[idx], steps_buf[idx], fail_x, fail_y, max_events, events, counters);
         return;
     }
-
-    const u140m a_m = {{A_M0, A_M1, A_M2, A_M3, A_M4}};
-    u140m x2_m = sub_if_ge_p(mont_sqr28(best_x));
-    u140m x2_2 = add_mod_p_28(x2_m, x2_m);
-    u140m x2_3 = add_mod_p_28(x2_2, x2_m);
-    u140m num_m = add_mod_p_28(x2_3, a_m);
-    u140m lam_m = mont_mul28(num_m, mont_inv28_divsteps_ee(den_m));
-    u140m lam2_m = mont_sqr28(lam_m);
-
-    u140m esc_x = sub_if_ge_p(sub_if_ge_p2(sub2_p2_28(lam2_m, best_x, best_x)));
-    u140m esc_y = mont_mul_sub_p_28(lam_m, sub_p_28(best_x, esc_x), best_y);
-    esc_y = sub_if_ge_p(esc_y);
-    if (esc_y.v[4] >= P4) esc_y = sub_if_ge_p(esc_y);
-    if (esc_y.v[0] & 1u) esc_y = mod_neg28_nz(esc_y);
-
-    uint32_t esc_j = branch_index28(esc_x, w);
-    uint64_t esc_snap = snap_tag28(esc_x, esc_j);
 
     x_lo_buf[idx] = make_uint4(esc_x.v[0], esc_x.v[1], esc_x.v[2], esc_x.v[3]);
     y_lo_buf[idx] = make_uint4(esc_y.v[0], esc_y.v[1], esc_y.v[2], esc_y.v[3]);
@@ -1957,6 +2648,121 @@ __global__ void eccp131_escape_cycles_kernel(
         emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, esc_x, esc_y, max_events, events, counters);
     } else {
         xy4_buf[idx] = make_uint2(esc_x.v[4] | (esc_j << 24), esc_y.v[4] | (1u << 24)); /* active = 1 */
+    }
+}
+
+/* Phase-locked cycle escape + micro-catchup kernel (grid-stride, zero host sync):
+ * Escapes every short cycle detected during [ph..target_phase] and advances each
+ * surviving escaped walk by (target_phase - m) <= SNAP_WINDOW - 1 steps so 100% of
+ * active GPU slots exit phase-aligned at target_phase while remaining bit-identical
+ * to deterministic age-based CPU replay_walk(). */
+__global__ void eccp131_escape_cycles_catchup_kernel(
+    EccP131Params params,
+    uint32_t target_phase,
+    const CycleItem131 * __restrict__ cycles,
+    const DeviceTable131 * __restrict__ g_tbl,
+    uint4 * __restrict__ x_lo_buf,
+    uint4 * __restrict__ y_lo_buf,
+    uint2 * __restrict__ xy4_buf,
+    const uint64_t * __restrict__ t_buf,
+    uint64_t * __restrict__ steps_buf,
+    uint64_t * __restrict__ snap_buf,
+    EccP131Event * __restrict__ events,
+    RunCounters * __restrict__ counters
+) {
+    uint32_t cycle_count = (uint32_t)counters->cycle_count;
+    if (cycle_count == 0u) return;
+
+    const uint32_t w = params.w;
+    const uint64_t dp_mask = params.dp_mask;
+    const uint32_t max_events = params.max_events;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    unsigned long long local_extra_steps = 0ULL;
+
+    for (uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x; tid < cycle_count; tid += stride) {
+        uint32_t idx = cycles[tid].walk_idx;
+        uint32_t cycle_len = cycles[tid].cycle_len;
+
+        uint4 xlo = x_lo_buf[idx], ylo = y_lo_buf[idx];
+        uint2 xy4 = xy4_buf[idx];
+        u140m cur_x = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
+        u140m cur_y = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
+        uint32_t cur_j = xy4.x >> 24;
+        uint64_t cur_st = steps_buf[idx];
+
+        u140m esc_x, esc_y, fail_x, fail_y;
+        uint32_t esc_j = 0u;
+        uint64_t cur_snap = 0ULL;
+        if (!eccp131_escape_one_cycle_dev(cur_x, cur_y, cur_j, cycle_len, w, g_tbl,
+                                          esc_x, esc_y, esc_j, cur_snap, fail_x, fail_y)) {
+            emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, fail_x, fail_y, max_events, events, counters);
+            continue;
+        }
+        cur_x = esc_x; cur_y = esc_y; cur_j = esc_j;
+        atomicAdd(&counters->escaped_count, 1ULL);
+
+        bool still_active = true;
+        if (is_dp28(cur_x, w, dp_mask)) {
+            still_active = false;
+            emit_event(idx, EVENT_DP, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+        } else if (cur_st >= params.max_len) {
+            still_active = false;
+            emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+        }
+
+        if (still_active) {
+            uint32_t m_cur = (uint32_t)(cur_st & SNAP_MASK);
+            uint32_t catchup = (m_cur < target_phase) ? (target_phase - m_cur) : 0u;
+            for (uint32_t c = 0u; c < catchup; c++) {
+                if (!eccp131_step_one_point_dev(cur_x, cur_y, cur_j, w, g_tbl)) {
+                    still_active = false;
+                    emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+                    break;
+                }
+                cur_st++;
+                local_extra_steps++;
+                /* 1 <= m_cur < target_phase <= SNAP_WINDOW guarantees m_step in [2, SNAP_WINDOW]. */
+                uint32_t m_step = (uint32_t)(cur_st & SNAP_MASK);
+                uint64_t stag = snap_tag28(cur_x, cur_j);
+                if (is_dp28(cur_x, w, dp_mask)) {
+                    still_active = false;
+                    emit_event(idx, EVENT_DP, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+                    break;
+                } else if (m_step <= SNAP_WINDOW && stag == cur_snap) {
+                    if (!eccp131_escape_one_cycle_dev(cur_x, cur_y, cur_j, m_step, w, g_tbl,
+                                                      esc_x, esc_y, esc_j, cur_snap, fail_x, fail_y)) {
+                        still_active = false;
+                        emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, fail_x, fail_y, max_events, events, counters);
+                        break;
+                    }
+                    cur_x = esc_x; cur_y = esc_y; cur_j = esc_j;
+                    atomicAdd(&counters->escaped_count, 1ULL);
+                    if (is_dp28(cur_x, w, dp_mask)) {
+                        still_active = false;
+                        emit_event(idx, EVENT_DP, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+                        break;
+                    } else if (cur_st >= params.max_len) {
+                        still_active = false;
+                        emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+                        break;
+                    }
+                } else if (cur_st >= params.max_len) {
+                    still_active = false;
+                    emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, cur_x, cur_y, max_events, events, counters);
+                    break;
+                }
+            }
+        }
+
+        x_lo_buf[idx]  = make_uint4(cur_x.v[0], cur_x.v[1], cur_x.v[2], cur_x.v[3]);
+        y_lo_buf[idx]  = make_uint4(cur_y.v[0], cur_y.v[1], cur_y.v[2], cur_y.v[3]);
+        xy4_buf[idx]   = make_uint2(cur_x.v[4] | (cur_j << 24), cur_y.v[4] | (still_active ? (1u << 24) : 0u));
+        steps_buf[idx] = cur_st;
+        snap_buf[idx]  = cur_snap;
+    }
+
+    if (local_extra_steps > 0ULL) {
+        atomicAdd(&counters->steps_total, local_extra_steps);
     }
 }
 
@@ -2185,12 +2991,18 @@ typedef struct {
     SlotPatch131 *d_read_slot;
     SlotPatch131 *h_patches;
     int32_t *patch_pos;
+    uint8_t *slot_active;
+    size_t active_count;
+    int slot_active_valid;
     size_t d_patch_cap;
     size_t h_patch_cap;
     size_t patch_count;
     EccP131Params params;
     size_t total_walks;
     int use_warpspec;
+    int slots_aligned;
+    int has_active_slots;
+    uint32_t aligned_phase;
     uint32_t sh_pref_slots;
     size_t shmem_bytes;
     uint64_t total_cycle_escapes;
@@ -2288,8 +3100,74 @@ static int eccp131_flush_patches(EccP131Context *ctx) {
         }
         offset += chunk;
     }
-    for (size_t k = 0; k < ctx->patch_count; k++) {
-        ctx->patch_pos[ctx->h_patches[k].idx] = -1;
+    if (ctx->patch_count == ctx->total_walks) {
+        ctx->slots_aligned = 1;
+        ctx->has_active_slots = 0;
+        ctx->aligned_phase = 0u;
+        ctx->active_count = 0;
+        ctx->slot_active_valid = 1;
+        for (size_t k = 0; k < ctx->patch_count; k++) {
+            const SlotPatch131 &hp = ctx->h_patches[k];
+            uint8_t act = (hp.active != 0u) ? 1u : 0u;
+            ctx->slot_active[hp.idx] = act;
+            if (act) {
+                ctx->active_count++;
+                if (ctx->slots_aligned) {
+                    uint32_t ph = (uint32_t)(hp.steps & SNAP_MASK);
+                    if (!ctx->has_active_slots) {
+                        ctx->aligned_phase = ph;
+                        ctx->has_active_slots = 1;
+                    } else if (ph != ctx->aligned_phase) {
+                        ctx->slots_aligned = 0;
+                    }
+                }
+            }
+            ctx->patch_pos[hp.idx] = -1;
+        }
+    } else if (ctx->slot_active_valid) {
+        for (size_t k = 0; k < ctx->patch_count; k++) {
+            uint32_t sidx = ctx->h_patches[k].idx;
+            if (ctx->slot_active[sidx]) {
+                ctx->slot_active[sidx] = 0;
+                ctx->active_count--;
+            }
+        }
+        if (ctx->active_count == 0) {
+            ctx->slots_aligned = 1;
+            ctx->has_active_slots = 0;
+            ctx->aligned_phase = 0u;
+        }
+        for (size_t k = 0; k < ctx->patch_count; k++) {
+            const SlotPatch131 &hp = ctx->h_patches[k];
+            if (hp.active != 0u) {
+                ctx->slot_active[hp.idx] = 1;
+                ctx->active_count++;
+                if (ctx->slots_aligned) {
+                    uint32_t ph = (uint32_t)(hp.steps & SNAP_MASK);
+                    if (!ctx->has_active_slots) {
+                        ctx->aligned_phase = ph;
+                        ctx->has_active_slots = 1;
+                    } else if (ph != ctx->aligned_phase) {
+                        ctx->slots_aligned = 0;
+                    }
+                }
+            }
+            ctx->patch_pos[hp.idx] = -1;
+        }
+    } else {
+        for (size_t k = 0; k < ctx->patch_count; k++) {
+            const SlotPatch131 &hp = ctx->h_patches[k];
+            if (ctx->slots_aligned && hp.active != 0u) {
+                uint32_t ph = (uint32_t)(hp.steps & SNAP_MASK);
+                if (!ctx->has_active_slots) {
+                    ctx->aligned_phase = ph;
+                    ctx->has_active_slots = 1;
+                } else if (ph != ctx->aligned_phase) {
+                    ctx->slots_aligned = 0;
+                }
+            }
+            ctx->patch_pos[hp.idx] = -1;
+        }
     }
     ctx->patch_count = 0;
     return 0;
@@ -2374,6 +3252,21 @@ static bool configure_warpspec_smem(void) {
             100) != cudaSuccess) {
         (void)cudaGetLastError();
     }
+    err = cudaFuncSetAttribute(
+        eccp131_walk_warpspec_fast_kernel<B_BANK, W_MODE>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (int)WS_SMEM_BYTES
+    );
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaFuncSetAttribute(
+            eccp131_walk_warpspec_fast_kernel<B_BANK, W_MODE>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
     return true;
 }
 
@@ -2414,6 +3307,72 @@ static void launch_warpspec_for_b(
             ctx->d_t, ctx->d_steps, ctx->d_snap,
             ctx->d_pref_lo, ctx->d_pref_hi,
             ctx->d_events, ctx->d_cycles, ctx->d_counters);
+    }
+}
+
+template <int B_BANK>
+static void launch_warpspec_fast_for_b(
+    uint32_t grid, size_t shmem_bytes, cudaStream_t stream,
+    const EccP131Params &p, uint32_t save_snap_on_exit, EccP131Context *ctx
+) {
+    if (p.w == 28u) {
+        eccp131_walk_warpspec_fast_kernel<B_BANK, 28><<<grid, WS_CTA_THREADS, shmem_bytes, stream>>>(
+            p, save_snap_on_exit, ctx->d_table, ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+            ctx->d_t, ctx->d_steps, ctx->d_snap,
+            ctx->d_pref_lo, ctx->d_pref_hi,
+            ctx->d_events, ctx->d_counters);
+    } else if (p.w == 30u) {
+        eccp131_walk_warpspec_fast_kernel<B_BANK, 30><<<grid, WS_CTA_THREADS, shmem_bytes, stream>>>(
+            p, save_snap_on_exit, ctx->d_table, ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+            ctx->d_t, ctx->d_steps, ctx->d_snap,
+            ctx->d_pref_lo, ctx->d_pref_hi,
+            ctx->d_events, ctx->d_counters);
+    } else if (p.w == 32u) {
+        eccp131_walk_warpspec_fast_kernel<B_BANK, 32><<<grid, WS_CTA_THREADS, shmem_bytes, stream>>>(
+            p, save_snap_on_exit, ctx->d_table, ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+            ctx->d_t, ctx->d_steps, ctx->d_snap,
+            ctx->d_pref_lo, ctx->d_pref_hi,
+            ctx->d_events, ctx->d_counters);
+    } else {
+        eccp131_walk_warpspec_fast_kernel<B_BANK, 0><<<grid, WS_CTA_THREADS, shmem_bytes, stream>>>(
+            p, save_snap_on_exit, ctx->d_table, ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+            ctx->d_t, ctx->d_steps, ctx->d_snap,
+            ctx->d_pref_lo, ctx->d_pref_hi,
+            ctx->d_events, ctx->d_counters);
+    }
+}
+
+static void launch_warpspec_dispatch(
+    uint32_t grid, size_t shmem_bytes, cudaStream_t stream,
+    const EccP131Params &p, EccP131Context *ctx
+) {
+    if (p.batch_per_thread == 10u) {
+        launch_warpspec_for_b<5>(grid, shmem_bytes, stream, p, ctx);
+    } else if (p.batch_per_thread == 12u) {
+        launch_warpspec_for_b<6>(grid, shmem_bytes, stream, p, ctx);
+    } else if (p.batch_per_thread == 14u) {
+        launch_warpspec_for_b<7>(grid, shmem_bytes, stream, p, ctx);
+    } else if (p.batch_per_thread == 16u) {
+        launch_warpspec_for_b<8>(grid, shmem_bytes, stream, p, ctx);
+    } else {
+        launch_warpspec_for_b<9>(grid, shmem_bytes, stream, p, ctx);
+    }
+}
+
+static void launch_warpspec_fast_dispatch(
+    uint32_t grid, size_t shmem_bytes, cudaStream_t stream,
+    const EccP131Params &p, uint32_t save_snap_on_exit, EccP131Context *ctx
+) {
+    if (p.batch_per_thread == 10u) {
+        launch_warpspec_fast_for_b<5>(grid, shmem_bytes, stream, p, save_snap_on_exit, ctx);
+    } else if (p.batch_per_thread == 12u) {
+        launch_warpspec_fast_for_b<6>(grid, shmem_bytes, stream, p, save_snap_on_exit, ctx);
+    } else if (p.batch_per_thread == 14u) {
+        launch_warpspec_fast_for_b<7>(grid, shmem_bytes, stream, p, save_snap_on_exit, ctx);
+    } else if (p.batch_per_thread == 16u) {
+        launch_warpspec_fast_for_b<8>(grid, shmem_bytes, stream, p, save_snap_on_exit, ctx);
+    } else {
+        launch_warpspec_fast_for_b<9>(grid, shmem_bytes, stream, p, save_snap_on_exit, ctx);
     }
 }
 
@@ -2549,6 +3508,9 @@ void *eccp131_cuda_create_on_device(
     ctx->device_id = dev;
     ctx->params = *params;
     ctx->total_walks = total_walks;
+    ctx->slots_aligned = 1;
+    ctx->has_active_slots = 0;
+    ctx->aligned_phase = 0u;
     size_t nlen = strlen(prop.name);
     if (nlen >= sizeof(ctx->device_name)) nlen = sizeof(ctx->device_name) - 1;
     memcpy(ctx->device_name, prop.name, nlen);
@@ -2642,10 +3604,13 @@ void *eccp131_cuda_create_on_device(
 
     ctx->h_patches = (SlotPatch131 *)malloc(ctx->h_patch_cap * sizeof(SlotPatch131));
     ctx->patch_pos = (int32_t *)malloc(total_walks * sizeof(int32_t));
-    if (!ctx->h_patches || !ctx->patch_pos) {
+    ctx->slot_active = (uint8_t *)calloc(total_walks, sizeof(uint8_t));
+    if (!ctx->h_patches || !ctx->patch_pos || !ctx->slot_active) {
         eccp131_cuda_destroy(ctx);
         return NULL;
     }
+    ctx->active_count = 0;
+    ctx->slot_active_valid = 1;
     for (size_t i = 0; i < total_walks; i++) ctx->patch_pos[i] = -1;
 
     /* Pre-add p to table entries on host -> zero runtime +p in hot loop */
@@ -2692,6 +3657,49 @@ int eccp131_cuda_context_device_id(void *vctx) {
 int eccp131_cuda_is_warpspec(void *vctx) {
     if (!vctx) return 0;
     return ((EccP131Context *)vctx)->use_warpspec;
+}
+
+int eccp131_cuda_is_phase_aligned(void *vctx) {
+    if (!vctx) return 0;
+    EccP131Context *ctx = (EccP131Context *)vctx;
+    if (ctx->poisoned) return 0;
+    if (ctx->patch_count == 0) {
+        return (ctx->slots_aligned && ctx->has_active_slots) ? 1 : 0;
+    }
+    /* Read-only simulation of eccp131_flush_patches() so queued patches are reflected immediately. */
+    int sim_aligned = ctx->slots_aligned;
+    int sim_has_active = ctx->has_active_slots;
+    uint32_t sim_phase = ctx->aligned_phase;
+    if (ctx->patch_count == ctx->total_walks) {
+        sim_aligned = 1;
+        sim_has_active = 0;
+        sim_phase = 0u;
+    } else if (ctx->slot_active_valid) {
+        size_t rem_active = ctx->active_count;
+        for (size_t k = 0; k < ctx->patch_count; k++) {
+            if (ctx->slot_active[ctx->h_patches[k].idx]) {
+                rem_active--;
+            }
+        }
+        if (rem_active == 0) {
+            sim_aligned = 1;
+            sim_has_active = 0;
+            sim_phase = 0u;
+        }
+    }
+    for (size_t k = 0; k < ctx->patch_count; k++) {
+        const SlotPatch131 &hp = ctx->h_patches[k];
+        if (sim_aligned && hp.active != 0u) {
+            uint32_t ph = (uint32_t)(hp.steps & SNAP_MASK);
+            if (!sim_has_active) {
+                sim_phase = ph;
+                sim_has_active = 1;
+            } else if (ph != sim_phase) {
+                sim_aligned = 0;
+            }
+        }
+    }
+    return (sim_aligned && sim_has_active) ? 1 : 0;
 }
 
 uint64_t eccp131_cuda_cycle_escapes(void *vctx) {
@@ -2765,6 +3773,9 @@ int eccp131_cuda_import_slots(
     const uint8_t *p_y_lo = (const uint8_t *)in_y_lo;
     const uint8_t *p_xy4 = (const uint8_t *)in_xy4;
     const uint8_t *p_steps = (const uint8_t *)in_steps;
+    int imp_aligned = 1;
+    int imp_has_active = 0;
+    uint32_t imp_phase = 0u;
     for (size_t i = 0; i < n; i++) {
         uint4 xlo, ylo;
         uint2 xy4;
@@ -2782,6 +3793,13 @@ int eccp131_cuda_import_slots(
             if (steps_i >= max_len) return -2;
             if ((ym.v[0] & 1u) != 0u) return -2; /* active negation-map points have canonical even y_m */
             if (!host_u140_on_curve(&xm, &ym)) return -2;
+            uint32_t ph = (uint32_t)(steps_i & SNAP_MASK);
+            if (!imp_has_active) {
+                imp_phase = ph;
+                imp_has_active = 1;
+            } else if (ph != imp_phase) {
+                imp_aligned = 0;
+            }
         }
     }
 
@@ -2805,6 +3823,19 @@ int eccp131_cuda_import_slots(
         ctx->poisoned = 1;
         return -1;
     }
+    size_t imp_active_cnt = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint2 xy4;
+        memcpy(&xy4, p_xy4 + i * sizeof(uint2), sizeof(uint2));
+        uint8_t act = (uint8_t)((xy4.y >> 24) & 1u);
+        ctx->slot_active[i] = act;
+        imp_active_cnt += act;
+    }
+    ctx->active_count = imp_active_cnt;
+    ctx->slot_active_valid = 1;
+    ctx->slots_aligned = imp_aligned;
+    ctx->has_active_slots = imp_has_active;
+    ctx->aligned_phase = imp_phase;
     return 0;
 }
 
@@ -2995,6 +4026,89 @@ int eccp131_cuda_init_slots_batch(
         return -1;
     }
     if (out_inf_count) *out_inf_count = inf_cnt;
+    if (inf_cnt == 0u) {
+        if ((size_t)count == ctx->total_walks) {
+            memset(ctx->slot_active, 1, ctx->total_walks);
+            ctx->active_count = ctx->total_walks;
+            ctx->slot_active_valid = 1;
+            ctx->slots_aligned = 1;
+            ctx->aligned_phase = 0u;
+            ctx->has_active_slots = 1;
+        } else if (ctx->slot_active_valid) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t sidx = reqs[i].idx;
+                if (ctx->slot_active[sidx]) {
+                    ctx->slot_active[sidx] = 0;
+                    ctx->active_count--;
+                }
+            }
+            if (ctx->active_count == 0) {
+                ctx->slots_aligned = 1;
+                ctx->has_active_slots = 0;
+                ctx->aligned_phase = 0u;
+            }
+            for (uint32_t i = 0; i < count; i++) {
+                ctx->slot_active[reqs[i].idx] = 1;
+            }
+            ctx->active_count += (size_t)count;
+            if (ctx->slots_aligned) {
+                if (!ctx->has_active_slots) {
+                    ctx->aligned_phase = 0u;
+                    ctx->has_active_slots = 1;
+                } else if (ctx->aligned_phase != 0u) {
+                    ctx->slots_aligned = 0;
+                }
+            }
+        } else {
+            if (ctx->slots_aligned) {
+                if (!ctx->has_active_slots) {
+                    ctx->aligned_phase = 0u;
+                    ctx->has_active_slots = 1;
+                } else if (ctx->aligned_phase != 0u) {
+                    ctx->slots_aligned = 0;
+                }
+            }
+        }
+    } else if (inf_cnt == count) {
+        if ((size_t)count == ctx->total_walks) {
+            memset(ctx->slot_active, 0, ctx->total_walks);
+            ctx->active_count = 0;
+            ctx->slot_active_valid = 1;
+            ctx->slots_aligned = 1;
+            ctx->aligned_phase = 0u;
+            ctx->has_active_slots = 0;
+        } else if (ctx->slot_active_valid) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t sidx = reqs[i].idx;
+                if (ctx->slot_active[sidx]) {
+                    ctx->slot_active[sidx] = 0;
+                    ctx->active_count--;
+                }
+            }
+            if (ctx->active_count == 0) {
+                ctx->slots_aligned = 1;
+                ctx->has_active_slots = 0;
+                ctx->aligned_phase = 0u;
+            }
+        }
+    } else {
+        /* Rare partial-infinity init (~2^-131): fall back conservatively on slot_active tracking. */
+        ctx->slot_active_valid = 0;
+        if ((size_t)count == ctx->total_walks) {
+            ctx->slots_aligned = 1;
+            ctx->aligned_phase = 0u;
+            ctx->has_active_slots = 1;
+        } else {
+            if (ctx->slots_aligned) {
+                if (!ctx->has_active_slots) {
+                    ctx->aligned_phase = 0u;
+                    ctx->has_active_slots = 1;
+                } else if (ctx->aligned_phase != 0u) {
+                    ctx->slots_aligned = 0;
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -3047,77 +4161,155 @@ uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
     EccP131Params p = ctx->params;
     p.num_steps = num_steps;
 
+    const bool use_split_fast = (ECCP131_WS_SPLIT_FAST != 0) &&
+                                ctx->use_warpspec &&
+                                ctx->slots_aligned &&
+                                ctx->has_active_slots &&
+                                ((p.max_len & SNAP_MASK) == 0ULL);
+
     (void)cudaGetLastError();
-    if (ctx->use_warpspec) {
+    cudaError_t err = cudaSuccess;
+    if (use_split_fast) {
         uint32_t grid = p.num_threads / WS_WALKER_THREADS;
-        if (p.batch_per_thread == 10u) {
-            launch_warpspec_for_b<5>(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
-        } else if (p.batch_per_thread == 12u) {
-            launch_warpspec_for_b<6>(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
-        } else if (p.batch_per_thread == 14u) {
-            launch_warpspec_for_b<7>(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
-        } else if (p.batch_per_thread == 16u) {
-            launch_warpspec_for_b<8>(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
-        } else {
-            launch_warpspec_for_b<9>(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
+        uint32_t ph = ctx->aligned_phase;
+        uint32_t rem = num_steps;
+        uint32_t queued_ops = 0u;
+        bool counters_synced = false;
+        while (rem > 0u) {
+            if (ph < SNAP_WINDOW) {
+                uint32_t snap_n = SNAP_WINDOW - ph;
+                if (snap_n > rem) snap_n = rem;
+                uint32_t target_ph = ph + snap_n;
+                p.num_steps = snap_n;
+                launch_warpspec_dispatch(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
+                err = cudaGetLastError();
+                if (err != cudaSuccess) break;
+                eccp131_escape_cycles_catchup_kernel<<<64u, 128u, 0, ctx->stream>>>(
+                    p, target_ph, ctx->d_cycles, ctx->d_table,
+                    ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+                    ctx->d_t, ctx->d_steps, ctx->d_snap,
+                    ctx->d_events, ctx->d_counters
+                );
+                err = cudaGetLastError();
+                if (err != cudaSuccess) break;
+                err = cudaMemsetAsync(&ctx->d_counters->cycle_count, 0,
+                                      sizeof(unsigned long long), ctx->stream);
+                if (err != cudaSuccess) break;
+                ph = target_ph;
+                rem -= snap_n;
+                queued_ops += 3u;
+            } else {
+                uint32_t fast_max = (uint32_t)(SNAP_MASK + 1ULL) - ph;
+                uint32_t fast_n = (rem < fast_max) ? rem : fast_max;
+                uint32_t save_snap = (ph + fast_n == (uint32_t)(SNAP_MASK + 1ULL)) ? 1u : 0u;
+                p.num_steps = fast_n;
+                launch_warpspec_fast_dispatch(grid, ctx->shmem_bytes, ctx->stream, p, save_snap, ctx);
+                err = cudaGetLastError();
+                if (err != cudaSuccess) break;
+                ph = (ph + fast_n) & (uint32_t)SNAP_MASK;
+                rem -= fast_n;
+                queued_ops += 1u;
+            }
+            /* Bound in-flight stream queue depth (every 64 macro-cycles = 65,536 steps) and stop early on overflow. */
+            if (rem > 0u && queued_ops >= 256u) {
+                err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
+                                      cudaMemcpyDeviceToHost, ctx->stream);
+                if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+                if (err != cudaSuccess) break;
+                queued_ops = 0u;
+                if (ctx->h_counters->overflow != 0u ||
+                    (uint64_t)ctx->h_counters->ev_count > (uint64_t)ctx->params.max_events) {
+                    counters_synced = true;
+                    break;
+                }
+            }
         }
-    } else {
-        uint32_t nthreads = p.num_threads;
-        uint32_t block = nthreads < WALK_BLOCK_SIZE ? nthreads : WALK_BLOCK_SIZE;
-        uint32_t grid = (nthreads + block - 1u) / block;
-        eccp131_walk_general_kernel<<<grid, block, ctx->shmem_bytes, ctx->stream>>>(
-            p, ctx->sh_pref_slots, ctx->d_table,
-            ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
-            ctx->d_t, ctx->d_steps, ctx->d_snap,
-            ctx->d_pref_lo, ctx->d_pref_hi,
-            ctx->d_events, ctx->d_cycles, ctx->d_counters
-        );
-    }
-
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        ctx->poisoned = 1;
-        fprintf(stderr, "[eccp131_cuda] kernel launch failed: %s\n", cudaGetErrorString(err));
-        if (out_err) *out_err = -1;
-        return 0;
-    }
-    err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
-                          cudaMemcpyDeviceToHost, ctx->stream);
-    if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        ctx->poisoned = 1;
-        fprintf(stderr, "[eccp131_cuda] kernel execution failed: %s\n", cudaGetErrorString(err));
-        if (out_err) *out_err = -1;
-        return 0;
-    }
-
-    uint64_t cycle_cnt = (uint64_t)ctx->h_counters->cycle_count;
-    if (cycle_cnt > 0ULL) {
-        uint32_t c_n = (uint32_t)cycle_cnt;
-        uint32_t c_block = c_n < 128u ? c_n : 128u;
-        uint32_t c_grid = (c_n + c_block - 1u) / c_block;
-        (void)cudaGetLastError();
-        eccp131_escape_cycles_kernel<<<c_grid, c_block, 0, ctx->stream>>>(
-            p, c_n, ctx->d_cycles, ctx->d_table,
-            ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
-            ctx->d_t, ctx->d_steps, ctx->d_snap,
-            ctx->d_events, ctx->d_counters
-        );
-        err = cudaGetLastError();
-        if (err == cudaSuccess) {
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            ctx->poisoned = 1;
+            fprintf(stderr, "[eccp131_cuda] split fast/snap launch/sync failed: %s\n", cudaGetErrorString(err));
+            if (out_err) *out_err = -1;
+            return 0;
+        }
+        if (!counters_synced) {
             err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
                                   cudaMemcpyDeviceToHost, ctx->stream);
+            if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                ctx->poisoned = 1;
+                fprintf(stderr, "[eccp131_cuda] split fast/snap execution failed: %s\n", cudaGetErrorString(err));
+                if (out_err) *out_err = -1;
+                return 0;
+            }
         }
+        ctx->aligned_phase = ph;
+        ctx->total_cycle_escapes += (uint64_t)ctx->h_counters->escaped_count;
+    } else {
+        if (ctx->use_warpspec) {
+            uint32_t grid = p.num_threads / WS_WALKER_THREADS;
+            launch_warpspec_dispatch(grid, ctx->shmem_bytes, ctx->stream, p, ctx);
+        } else {
+            uint32_t nthreads = p.num_threads;
+            uint32_t block = nthreads < WALK_BLOCK_SIZE ? nthreads : WALK_BLOCK_SIZE;
+            uint32_t grid = (nthreads + block - 1u) / block;
+            eccp131_walk_general_kernel<<<grid, block, ctx->shmem_bytes, ctx->stream>>>(
+                p, ctx->sh_pref_slots, ctx->d_table,
+                ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+                ctx->d_t, ctx->d_steps, ctx->d_snap,
+                ctx->d_pref_lo, ctx->d_pref_hi,
+                ctx->d_events, ctx->d_cycles, ctx->d_counters
+            );
+        }
+
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            ctx->poisoned = 1;
+            fprintf(stderr, "[eccp131_cuda] kernel launch failed: %s\n", cudaGetErrorString(err));
+            if (out_err) *out_err = -1;
+            return 0;
+        }
+        err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
+                              cudaMemcpyDeviceToHost, ctx->stream);
         if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
         if (err != cudaSuccess) {
             (void)cudaGetLastError();
             ctx->poisoned = 1;
-            fprintf(stderr, "[eccp131_cuda] cycle-escape kernel failed: %s\n", cudaGetErrorString(err));
+            fprintf(stderr, "[eccp131_cuda] kernel execution failed: %s\n", cudaGetErrorString(err));
             if (out_err) *out_err = -1;
             return 0;
         }
-        ctx->total_cycle_escapes += (uint64_t)ctx->h_counters->escaped_count;
+
+        uint64_t cycle_cnt = (uint64_t)ctx->h_counters->cycle_count;
+        if (cycle_cnt > 0ULL) {
+            uint32_t c_n = (uint32_t)cycle_cnt;
+            uint32_t c_block = c_n < 128u ? c_n : 128u;
+            uint32_t c_grid = (c_n + c_block - 1u) / c_block;
+            (void)cudaGetLastError();
+            eccp131_escape_cycles_kernel<<<c_grid, c_block, 0, ctx->stream>>>(
+                p, c_n, ctx->d_cycles, ctx->d_table,
+                ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+                ctx->d_t, ctx->d_steps, ctx->d_snap,
+                ctx->d_events, ctx->d_counters
+            );
+            err = cudaGetLastError();
+            if (err == cudaSuccess) {
+                err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
+                                      cudaMemcpyDeviceToHost, ctx->stream);
+            }
+            if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                ctx->poisoned = 1;
+                fprintf(stderr, "[eccp131_cuda] cycle-escape kernel failed: %s\n", cudaGetErrorString(err));
+                if (out_err) *out_err = -1;
+                return 0;
+            }
+            ctx->total_cycle_escapes += (uint64_t)ctx->h_counters->escaped_count;
+            ctx->slots_aligned = 0; /* unaligned escape pauses leave slots at mixed phases */
+        } else if (ctx->slots_aligned && ctx->has_active_slots) {
+            ctx->aligned_phase = (uint32_t)(((uint64_t)ctx->aligned_phase + (uint64_t)num_steps) & SNAP_MASK);
+        }
     }
 
     uint64_t ev = (uint64_t)ctx->h_counters->ev_count;
@@ -3144,6 +4336,20 @@ uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
             if (out_events) *out_events = 0;
             if (out_err) *out_err = -1;
             return 0;
+        }
+        if (ctx->slot_active_valid) {
+            for (uint64_t i = 0; i < ev; i++) {
+                uint32_t widx = ctx->h_events[i].walk_idx;
+                if ((size_t)widx < ctx->total_walks && ctx->slot_active[widx]) {
+                    ctx->slot_active[widx] = 0;
+                    ctx->active_count--;
+                }
+            }
+            if (ctx->active_count == 0) {
+                ctx->has_active_slots = 0;
+                ctx->slots_aligned = 1;
+                ctx->aligned_phase = 0u;
+            }
         }
     }
     if (out_events) *out_events = (uint32_t)ev;
@@ -3181,6 +4387,7 @@ void eccp131_cuda_destroy(void *vctx) {
     }
     free(ctx->h_patches);
     free(ctx->patch_pos);
+    free(ctx->slot_active);
     free(ctx);
 }
 

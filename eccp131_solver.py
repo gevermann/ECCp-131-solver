@@ -10,16 +10,18 @@ Architecture highlights:
   - Negation map ({P, -P} canonicalized to even y_m) for sqrt(2) fewer steps,
     with stateless 2-cycle escape + canonical-vertex cycle escape (preserving
     walk coalescence across walk ages)
-  - Double-buffered warp-specialized producer-consumer kernel (15 walker warps + 1
-    inverter warp per CTA, Ping-Pong fused single-pass, 3-warp symmetric
-    barrier.sync pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee,
+  - Phase-locked split Fast/Snap double-buffered warp-specialized kernel (15 walker
+    warps + 1 inverter warp per CTA, Ping-Pong fused single-pass, unpacked 5-reg
+    FastPrefHiRegs, PTX sub.cc/subc.cc reductions, 3-warp symmetric barrier.sync
+    pre-merge, IADD.64 early-exit Bernstein-Yang mont_inv28_divsteps_ee,
     mont_sqr_sub2_p3_28 + mont_mul_sub_p_28 + L1::no_allocate / L2::evict_last
-    streaming loads + compile-time w in {28, 30, 32} specialization) delivering 30.37 B raw /
-    42.95 B equiv plain steps/s sustained (5m pre-warm + 5m timed soak @ 600 W, CUDA 13.3;
-    30.48 B w=28 / 30.53 B w=32 in 30 s bench) on NVIDIA RTX 5090
+    streaming loads + compile-time w in {28, 30, 32} specialization) delivering
+    31.56 B raw / 44.63 B equiv plain steps/s sustained (10m soak @ 600 W, B=14,
+    CUDA 13.3.73; 31.86 B / 45.05 B equiv at w=32 in 30 s bench) on NVIDIA RTX 5090
   - Per-context 256-entry SMEM walk table (10 KiB) + 5 vectorized uint4 SMEM prefix
-    slots/bank with register high-limb packing (97.5 KiB SMEM <= 99 KiB, 0 global
-    prefix traffic at B = 12); DP-only emission
+    slots/bank (unpacked 5-reg FastPrefHiRegs on the pure-fast kernel, retaining
+    high-limb packing for B >= 14 global slot 5 and the Snap/unified kernel; 97.5 KiB
+    SMEM <= 99 KiB, 0 global prefix traffic at B = 12); DP-only emission
 """
 from __future__ import annotations
 
@@ -144,8 +146,9 @@ ECCP131_R_INV = pow(1 << ECCP131_R_BITS, -1, ECCP131_P)
 DEFAULT_DP_WIDTH = 28
 TABLE_LEN = 256
 TABLE_MASK = 255
-SNAP_MASK = 4095
-SNAP_WINDOW = 16
+SNAP_MASK = 1023
+SNAP_WINDOW = 8
+DEFAULT_STEPS_PER_CALL = 4 * (SNAP_MASK + 1)
 WALK_CONFIG_MAGIC = (TABLE_LEN << 32) | (SNAP_MASK << 8) | SNAP_WINDOW
 
 EVENT_DP = 2
@@ -1638,10 +1641,10 @@ def load_eccp131_cuda_lib():
             abi = lib.eccp131_cuda_abi_version()
             wcfg = lib.eccp131_cuda_walk_config()
             psz = lib.eccp131_cuda_params_size()
-            if abi != 10 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
+            if abi != 11 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
                 raise RuntimeError(
                     f"libeccp131_cuda.so ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
-                    f"params_size={psz}; expected abi=10, walk_config={WALK_CONFIG_MAGIC:#x}, "
+                    f"params_size={psz}; expected abi=11, walk_config={WALK_CONFIG_MAGIC:#x}, "
                     f"params_size={ctypes.sizeof(EccP131Params)})"
                 )
             lib.eccp131_cuda_device_count.argtypes = []
@@ -1656,6 +1659,8 @@ def load_eccp131_cuda_lib():
             lib.eccp131_cuda_context_device_id.restype = ctypes.c_int
             lib.eccp131_cuda_is_warpspec.argtypes = [ctypes.c_void_p]
             lib.eccp131_cuda_is_warpspec.restype = ctypes.c_int
+            lib.eccp131_cuda_is_phase_aligned.argtypes = [ctypes.c_void_p]
+            lib.eccp131_cuda_is_phase_aligned.restype = ctypes.c_int
             lib.eccp131_cuda_cycle_escapes.argtypes = [ctypes.c_void_p]
             lib.eccp131_cuda_cycle_escapes.restype = ctypes.c_uint64
             lib.eccp131_cuda_set_cycle_escapes.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
@@ -1864,6 +1869,13 @@ class EccP131CudaSolver:
         except BaseException:
             self._close_unlocked()
             raise
+
+    @property
+    def is_phase_aligned(self) -> bool:
+        with self._lock:
+            if not self.ctx:
+                return False
+            return bool(self.lib.eccp131_cuda_is_phase_aligned(self.ctx))
 
     @property
     def solution(self) -> int | None:
@@ -2508,14 +2520,14 @@ class EccP131CudaSolver:
                     seeds[idx] = struct.unpack_from("<Q", slot_buf, t_off + 8 * idx)[0]
                     act[idx] = slot_buf[xy4_off + 8 * idx + 7] & 1
 
-    def step(self, num_steps: int = SNAP_MASK + 1, auto_replace: bool = True,
+    def step(self, num_steps: int = DEFAULT_STEPS_PER_CALL, auto_replace: bool = True,
              start_overrides: dict | None = None) -> list[dict]:
         """Advance every active walk slot by up to ``num_steps`` steps.
 
-        Slots that detect a short cycle pause until end-of-call on-GPU canonical
-        doubling escape reactivates them (their exact ``steps`` counter is preserved
-        for deterministic CPU replay). Default ``num_steps = SNAP_MASK + 1`` keeps
-        all slots phase-aligned for peak sustained WarpSpec hot-path residency.
+        When slots are phase-aligned under WarpSpec and ``max_len`` is a multiple of
+        ``SNAP_MASK + 1``, short-cycle escapes catch up on-GPU to keep 100% of slots
+        phase-locked across the split Fast/Snap kernels. Default ``num_steps = 4 * (SNAP_MASK + 1)``
+        chains 4 on-GPU macro-cycles per host sync for peak sustained throughput.
         """
         max_steps = (UINT32_MAX // 2) if self.is_warpspec else UINT32_MAX
         if type(num_steps) is not int or not (0 <= num_steps <= max_steps):
@@ -2684,11 +2696,11 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
     print(f"PASS [ECCP131-CUDA {mode_tag}] sampled {len(sample_ids)}/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference")
 
     rec_thr = int(load_eccp131_cuda_lib().eccp131_cuda_recommended_threads())
-    snap_period = SNAP_MASK + 1
+    k_default = DEFAULT_STEPS_PER_CALL
     configs = [
-        (rec_thr, 12, snap_period),
-        (rec_thr, 14, snap_period),
-        (rec_thr, 16, snap_period),
+        (rec_thr, 12, k_default),
+        (rec_thr, 14, k_default),
+        (rec_thr, 16, k_default),
     ]
     for (n_thr, b_thr, k_steps) in configs:
         with tempfile.TemporaryDirectory(prefix="eccp131_bench_") as tmpdir:
@@ -2698,9 +2710,8 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
                 with EccP131CudaSolver(w=W_VAL, num_threads=n_thr, batch_per_thread=b_thr,
                                        init_walks=True, dp_sink=sink) as s:
                     init_dt = time.perf_counter() - t_init0
-                    # Warmup past SNAP_WINDOW (16) so each snap_period batch finishes right after
-                    # SNAP_WINDOW and immediately runs on-GPU cycle escapes.
-                    s.step(SNAP_WINDOW, auto_replace=True)
+                    # Start directly at phase 0 so split Fast/Snap + catch-up escapes + DP refills
+                    # keep 100% of active slots phase-locked at steps % (SNAP_MASK + 1) == 0.
                     if warmup_seconds > 0.0:
                         t_w0 = time.perf_counter()
                         while (time.perf_counter() - t_w0) < warmup_seconds:
@@ -2740,7 +2751,7 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA solver")
     ap.add_argument("--bench", action="store_true", help="Run validation and end-to-end throughput sweep (default)")
-    ap.add_argument("--iters", type=int, default=16, help="Minimum (SNAP_MASK+1)-step benchmark iterations per config (default: 16)")
+    ap.add_argument("--iters", type=int, default=16, help=f"Minimum {DEFAULT_STEPS_PER_CALL}-step benchmark iterations per config (default: 16)")
     ap.add_argument("--seconds", type=float, default=0.0, help="Minimum measured wall-clock seconds per config")
     ap.add_argument("--warmup-seconds", type=float, default=0.0, help="Thermal pre-warm seconds per config before timing")
     ap.add_argument("--w", type=int, default=DEFAULT_DP_WIDTH, help=f"Distinguished-point bit width (default: {DEFAULT_DP_WIDTH})")

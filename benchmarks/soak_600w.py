@@ -2,7 +2,7 @@
 """10-minute sustained production soak harness for ECCp-131 on CUDA GPUs.
 
 Runs 5 minutes of thermal pre-warm followed by 5 minutes of timed steady-state
-production walking (default: 81,600 x B=12 = 979,200 distinct derive_start walks
+production walking (default: 81,600 x B=14 = 1,142,400 distinct derive_start walks
 on RTX 5090) with live on-GPU Shamir DP refills, on-GPU canonical cycle escapes,
 and AsyncDpSink binary .dpbin (or JSONL) checkpointing plus live GPU walk-slot
 checkpoint round-trip verification, while streaming continuous in-flight
@@ -42,7 +42,11 @@ def _parse_smi_csv_row(row: str) -> tuple[float, int, int, str]:
     pwr = float(parts[0])
     if not math.isfinite(pwr) or pwr < 0.0:
         raise ValueError(f"Non-finite or negative GPU power reading: {parts[0]!r}")
-    return pwr, int(parts[1]), int(parts[2]), parts[3]
+    temp_f = float(parts[1])
+    clk_f = float(parts[2])
+    if not math.isfinite(temp_f) or not math.isfinite(clk_f) or temp_f < -273.15 or clk_f < 0.0:
+        raise ValueError(f"Non-finite or out-of-range GPU telemetry reading: {row!r}")
+    return pwr, int(round(temp_f)), int(round(clk_f)), parts[3]
 
 
 def sample_smi_once(gpu_target: str | None = None) -> tuple[float, int, int, str]:
@@ -137,7 +141,7 @@ def _format_window_label(sec: float, upper: bool = False) -> str:
 
 
 def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
-             batch_per_thread: int = 12, w: int = m.DEFAULT_DP_WIDTH,
+             batch_per_thread: int = 14, w: int = m.DEFAULT_DP_WIDTH,
              dp_format: str = "binary", gpu_target: str | None = None) -> None:
     if (isinstance(prewarm_sec, bool) or not isinstance(prewarm_sec, (int, float)) or
             isinstance(measure_sec, bool) or not isinstance(measure_sec, (int, float))):
@@ -154,7 +158,7 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
     if dp_format not in ("binary", "jsonl"):
         raise ValueError("dp_format must be 'binary' or 'jsonl'")
     table = m.build_eccp131_table()
-    k_steps = m.SNAP_MASK + 1
+    k_steps = m.DEFAULT_STEPS_PER_CALL
     ext = "dpbin" if dp_format == "binary" else "jsonl"
     total_label = _format_window_label(prewarm_sec + measure_sec, upper=False)
     meas_label = _format_window_label(measure_sec, upper=True)
@@ -176,7 +180,8 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                     f"Init: {init_dt:.2f}s | Pre-run: {p0:.1f}W, {temp0}C, {clk0}MHz ({pst0})",
                     flush=True,
                 )
-                warmup_dps = len(s.step(m.SNAP_WINDOW, auto_replace=True))
+                # Start directly at phase 0 so split Fast/Snap + catch-up escapes + DP refills
+                # keep 100% of active slots phase-locked at steps % (SNAP_MASK + 1) == 0.
                 mon = SmiMonitor(interval_sec=2, gpu_target=gpu_target)
                 try:
                     def run_phase(phase_name: str, total_sec: float) -> dict:
@@ -305,7 +310,7 @@ def run_soak(prewarm_sec: float = 300.0, measure_sec: float = 300.0,
                         if s.get_walk_state(idx) != st_probes[idx]:
                             raise RuntimeError(f"Slot checkpoint round-trip mismatch on slot {idx}")
                     slot_ckpt_mb = os.path.getsize(slot_ckpt_path) / (1024.0 * 1024.0)
-                    total_produced_dps = warmup_dps + pre["dps"] + meas["dps"]
+                    total_produced_dps = pre["dps"] + meas["dps"]
                 finally:
                     mon.close()
 
@@ -377,7 +382,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="10-minute sustained production soak harness for ECCp-131")
     ap.add_argument("--prewarm-seconds", type=float, default=300.0, help="Thermal pre-warm duration (default: 300s)")
     ap.add_argument("--seconds", type=float, default=300.0, help="Steady-state timed measurement duration (default: 300s)")
-    ap.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
+    ap.add_argument("--batch-per-thread", type=int, default=14, help="Walks per GPU walker thread (default: 14)")
     ap.add_argument("--w", type=int, default=m.DEFAULT_DP_WIDTH, help=f"Distinguished-point width (default: {m.DEFAULT_DP_WIDTH})")
     ap.add_argument("--dp-format", choices=("binary", "jsonl"), default="binary", help="DP sink checkpoint format (default: binary)")
     ap.add_argument("--smi-gpu", type=str, default=None, help="Explicit nvidia-smi -i target index or UUID (default: first CUDA_VISIBLE_DEVICES entry or 0)")
