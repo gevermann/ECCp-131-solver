@@ -2379,7 +2379,7 @@ class EccP131ClusterTests(unittest.TestCase):
                     hdrs_p_lc = {k.lower(): v for k, v in hdrs_p.items()}
                     self.assertNotIn("access-control-allow-origin", hdrs_p_lc)
 
-                    # Static dashboard HTML served cleanly on GET / with strict security headers including frame-ancestors
+                    # Static dashboard HTML served cleanly on GET /, /math, /gpu with strict security headers
                     code_h, hdrs_h, body_h = raw_tx("GET", "/", None, {}, 5.0)
                     hdrs_h_lc = {k.lower(): v for k, v in hdrs_h.items()}
                     self.assertEqual(code_h, 200)
@@ -2389,6 +2389,38 @@ class EccP131ClusterTests(unittest.TestCase):
                     self.assertIn("default-src 'none'", hdrs_h_lc.get("content-security-policy", ""))
                     self.assertIn("frame-ancestors 'none'", hdrs_h_lc.get("content-security-policy", ""))
                     self.assertIn(b"Certicom ECCp-131 Distributed Search", body_h)
+
+                    for sub_path, expected_marker in (
+                        ("/math", b"The Math Behind ECCp-131"),
+                        ("/math/", b"The Math Behind ECCp-131"),
+                        ("/math.html", f"0x{s131.ECCP131_P:034X}".encode("ascii")),
+                        ("/gpu", b"GPU Solver Architecture"),
+                        ("/gpu/", b"GPU Solver Architecture"),
+                        ("/gpu.html", b"34.21 B/s"),
+                    ):
+                        c_sub, h_sub, b_sub = raw_tx("GET", sub_path, None, {}, 5.0)
+                        h_sub_lc = {k.lower(): v for k, v in h_sub.items()}
+                        self.assertEqual(c_sub, 200)
+                        self.assertIn("text/html", h_sub_lc.get("content-type", ""))
+                        self.assertEqual(h_sub_lc.get("x-frame-options"), "DENY")
+                        self.assertIn("default-src 'none'", h_sub_lc.get("content-security-policy", ""))
+                        self.assertIn(expected_marker, b_sub)
+                        low_sub = b_sub.lower()
+                        for forbidden in (b"mac mini", b"cloudflared", b"launchagent"):
+                            self.assertNotIn(forbidden, low_sub)
+                    # Also verify exact curve parameters on /math match eccp131_solver.py
+                    _, _, body_math = raw_tx("GET", "/math", None, {}, 5.0)
+                    for hex_const in (
+                        s131.ECCP131_P,
+                        s131.ECCP131_A,
+                        s131.ECCP131_B,
+                        s131.ECCP131_N,
+                        s131.ECCP131_P_POINT[0],
+                        s131.ECCP131_P_POINT[1],
+                        s131.ECCP131_Q_POINT[0],
+                        s131.ECCP131_Q_POINT[1],
+                    ):
+                        self.assertIn(f"0x{hex_const:034X}".encode("ascii"), body_math)
 
                     # End-to-end DistributedLeaseWorker with team="TeamRun"
                     w_team = c131.DistributedLeaseWorker(
@@ -2429,6 +2461,8 @@ class EccP131ClusterTests(unittest.TestCase):
                     tx2_wire = _build_wire_transport_if_tcp_sandboxed(srv_nodash)
                     if tx2_wire is not None:
                         c_root, _ = tx2_wire("GET", "/", None, {}, 5.0)
+                        c_math2, _ = tx2_wire("GET", "/math", None, {}, 5.0)
+                        c_gpu2, _ = tx2_wire("GET", "/gpu", None, {}, 5.0)
                         c_opt2, _ = tx2_wire("OPTIONS", "/api/v1/leaderboard", None, {}, 5.0)
                     else:
                         def _req2(m, p):
@@ -2439,8 +2473,12 @@ class EccP131ClusterTests(unittest.TestCase):
                             except urllib.error.HTTPError as exc:
                                 return int(exc.code)
                         c_root = _req2("GET", "/")
+                        c_math2 = _req2("GET", "/math")
+                        c_gpu2 = _req2("GET", "/gpu")
                         c_opt2 = _req2("OPTIONS", "/api/v1/leaderboard")
                     self.assertEqual(c_root, 404)
+                    self.assertEqual(c_math2, 404)
+                    self.assertEqual(c_gpu2, 404)
                     self.assertEqual(c_opt2, 405)
                 finally:
                     srv_nodash.shutdown()

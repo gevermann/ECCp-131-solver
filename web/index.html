@@ -31,19 +31,74 @@
       color: var(--text);
       line-height: 1.5;
     }
-    .wrap { max-width: 1140px; margin: 0 auto; padding: 28px 20px 64px; }
+    .wrap { max-width: 1140px; margin: 0 auto; padding: 20px 20px 64px; }
+
+    nav.topnav {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 0 0 16px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.02rem;
+      letter-spacing: -0.01em;
+    }
+    .brand-mark {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+    .brand-tag {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.86rem;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+    .nav-links a:hover { color: var(--text); background: var(--bg2); border-color: var(--border); }
+    .nav-links a.active {
+      color: var(--accent);
+      background: var(--accent-dim);
+      border-color: rgba(52, 211, 153, 0.35);
+    }
+
     header {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: flex-start;
       gap: 16px;
-      margin-bottom: 24px;
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 20px;
+      margin-bottom: 22px;
     }
     h1 { margin: 0 0 6px; font-size: 1.75rem; letter-spacing: -0.02em; }
-    .subtitle { margin: 0; color: var(--muted); font-size: 0.95rem; max-width: 700px; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 0.95rem; max-width: 720px; }
     .status-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
     .pill {
       display: inline-flex;
@@ -70,7 +125,13 @@
 
     .grid-4 {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 14px;
       margin-bottom: 18px;
     }
@@ -80,17 +141,44 @@
       border-radius: 12px;
       padding: 18px 20px;
     }
-    .k-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
+    .k-label { font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
     .k-val {
       font-family: var(--mono);
-      font-size: 1.65rem;
+      font-size: 1.5rem;
       font-weight: 700;
-      margin: 6px 0 4px;
+      margin: 6px 0 6px;
       color: var(--text);
+      line-height: 1.2;
     }
-    .k-sub { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); }
+    .k-sub { font-size: 0.81rem; color: var(--muted); line-height: 1.45; }
+    .k-sub .mono { font-family: var(--mono); color: var(--text); }
+    .k-sub + .k-sub { margin-top: 2px; }
     .k-val.accent { color: var(--accent); }
     .k-val.cyan { color: var(--cyan); }
+
+    .explainer-card {
+      background: linear-gradient(180deg, rgba(18, 27, 43, 0.95), rgba(15, 22, 34, 0.9));
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .explainer-card h2 {
+      margin: 0 0 6px;
+      font-size: 0.94rem;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+    .explainer-card p {
+      margin: 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .explainer-card strong { color: var(--text); }
 
     .grid-2 {
       display: grid;
@@ -111,6 +199,12 @@
       flex-wrap: wrap;
     }
     .curve-box svg { width: 100%; height: auto; display: block; }
+    .curve-caption {
+      margin: 10px 0 0;
+      font-size: 0.82rem;
+      color: var(--muted);
+      line-height: 1.45;
+    }
     .sponsor-box {
       display: flex;
       flex-direction: column;
@@ -168,7 +262,7 @@
       transition: background 0.15s ease, border-color 0.15s ease;
     }
     a.badge.cta:hover { background: rgba(52, 211, 153, 0.24); border-color: var(--accent); }
-    a.inline-link { color: var(--cyan); text-decoration: none; font-family: var(--mono); font-size: 0.84rem; }
+    a.inline-link { color: var(--cyan); text-decoration: none; font-size: 0.84rem; font-weight: 600; }
     a.inline-link:hover { text-decoration: underline; }
     .live-dot {
       display: inline-block;
@@ -267,13 +361,27 @@
 </head>
 <body>
   <div class="wrap">
+    <nav class="topnav" aria-label="Primary navigation">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>ECCp-131</span>
+        <span class="brand-tag">Open Search</span>
+      </a>
+      <div class="nav-links">
+        <a href="/" class="active" aria-current="page">Live Search</a>
+        <a href="/math">The Math</a>
+        <a href="/gpu">GPU Solver</a>
+        <a href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
+      </div>
+    </nav>
+
     <header>
       <div>
         <h1>Certicom ECCp-131 Distributed Search</h1>
         <p class="subtitle">
-          Open-source NVIDIA CUDA &amp; Apple Silicon Metal Pollard&rsquo;s rho effort targeting the unsolved 1997
-          Certicom 131-bit prime elliptic curve (<code>n &asymp; 1.550 &times; 10<sup>39</sup></code>).
-          Every submitted distinguished point is cryptographically curve-verified &amp; spot-audited in C11.
+          An open-source GPU crowdsourcing effort to solve a 29-year-old cryptographic puzzle from 1997 &mdash;
+          recovering one hidden 131-bit secret number on a prime elliptic curve. Volunteers donate NVIDIA CUDA
+          or Apple Silicon GPU time, and every submitted checkpoint is independently verified in C11.
         </p>
       </div>
       <div class="status-wrap">
@@ -283,35 +391,75 @@
     </header>
 
     <section class="grid-4">
-      <div class="card" title="Total work completed so far, inferred cryptographically from verified distinguished points (Verified DPs × 2^w)">
-        <div class="k-label">Steps Completed (DP-Verified)</div>
+      <div class="card" title="Total work completed so far, inferred cryptographically from verified checkpoints (Verified DPs × 2^w)">
+        <div class="k-label">Steps Completed So Far</div>
         <div id="k-steps" class="k-val accent">&mdash;</div>
-        <div id="k-steps-sub" class="k-sub">&mdash;</div>
+        <div id="k-steps-sub" class="k-sub">Avg. target: <span class="mono">34.9 quintillion</span> steps</div>
+        <div id="k-steps-gpu" class="k-sub">&mdash;</div>
       </div>
-      <div class="card">
-        <div class="k-label">Collision Probability P(&le; S)</div>
+      <div class="card" title="Birthday collision probability P(<= S) = 1 - exp(-S^2 / n)">
+        <div class="k-label">Chance Solved So Far</div>
         <div id="k-prob" class="k-val cyan">&mdash;</div>
-        <div id="k-prob-sub" class="k-sub">1 &minus; exp(&minus;S&sup2; / n)</div>
+        <div id="k-prob-sub" class="k-sub">50/50 odds at <span class="mono">32.8 quintillion</span> steps</div>
+        <div id="k-prob-exact" class="k-sub">Starts near 0%, climbs steeply near the goal</div>
       </div>
-      <div class="card">
-        <div class="k-label">Live Fleet Rate (15m Verified)</div>
+      <div class="card" title="Verified network throughput over the last 15 minutes, based on submitted checkpoints">
+        <div class="k-label">Live Search Speed (15m)</div>
         <div id="k-rate" class="k-val">&mdash;</div>
         <div id="k-rate-sub" class="k-sub">&mdash;</div>
+        <div id="k-rate-gpu" class="k-sub">&mdash;</div>
       </div>
-      <div class="card">
-        <div class="k-label">Verified Distinguished Points</div>
+      <div class="card" title="Rare verifiable landmarks found by volunteers (1 per 2^w steps on average)">
+        <div class="k-label">Verified Checkpoints (DPs)</div>
         <div id="k-dps" class="k-val">&mdash;</div>
         <div id="k-dps-sub" class="k-sub">&mdash;</div>
+        <div id="k-dps-audit" class="k-sub">&mdash;</div>
+      </div>
+    </section>
+
+    <section class="grid-3" aria-label="Plain-English overview">
+      <div class="explainer-card">
+        <div>
+          <h2>How big is the target?</h2>
+          <p>
+            Solving ECCp-131 takes about <strong>34.9 quintillion steps</strong> (34.9 million trillion) on average
+            &mdash; roughly <strong>284,000 hours on one RTX 5090</strong>, or <strong>~12 days across 1,000 RTX 5090s</strong>.
+            Early trillions prove the network end-to-end; reaching the finish line takes a community fleet.
+          </p>
+        </div>
+        <a class="inline-link" href="/math">Why 34.9 quintillion? Read the Math &rarr;</a>
+      </div>
+      <div class="explainer-card">
+        <div>
+          <h2>What is a &ldquo;step&rdquo; or &ldquo;checkpoint&rdquo;?</h2>
+          <p>
+            Each GPU runs hundreds of thousands of random walks across the curve at once. Whenever a walk lands on
+            a rare landmark (<strong>1 in ~1.07 billion steps</strong> at <code>w=30</code>), it sends a tiny 52-byte
+            checkpoint. When any two walks hit the same landmark, the secret key falls out instantly.
+          </p>
+        </div>
+        <a class="inline-link" href="/gpu">How our GPUs hit 34.2B steps/s &rarr;</a>
+      </div>
+      <div class="explainer-card">
+        <div>
+          <h2>Does this threaten Bitcoin or HTTPS?</h2>
+          <p>
+            <strong>No.</strong> Every +2 bits doubles the difficulty. Modern 256-bit curves (Bitcoin, HTTPS, Signal)
+            are <strong>~8.6 quintillion times harder</strong> than this 131-bit puzzle &mdash; completely out of reach.
+            ECCp-131 is a pure 1997 research benchmark for open GPU math.
+          </p>
+        </div>
+        <a class="inline-link" href="/math#security">131-bit vs. 256-bit scale breakdown &rarr;</a>
       </div>
     </section>
 
     <section class="grid-2">
       <div class="card curve-box">
         <div class="section-title">
-          <span>Birthday Collision Probability Curve</span>
-          <span id="curve-eta" class="meta-note">Expected: 3.49e19 raw steps</span>
+          <span>Probability of Finding the Solution</span>
+          <span id="curve-eta" class="meta-note">Avg. target: 34.9 quintillion steps</span>
         </div>
-        <svg id="prob-svg" viewBox="0 0 600 215" role="img" aria-label="Birthday collision probability curve">
+        <svg id="prob-svg" viewBox="0 0 600 225" role="img" aria-label="Birthday collision probability curve">
           <defs>
             <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stop-color="#34d399" stop-opacity="0.32" />
@@ -326,6 +474,11 @@
           <circle id="svg-marker" r="5.5" fill="#34d399" stroke="#080c12" stroke-width="2" cx="48" cy="180" />
           <g id="svg-labels" fill="#8b9bb4" font-family="ui-monospace, monospace" font-size="10"></g>
         </svg>
+        <p class="curve-caption">
+          Because we hunt for two walks to <em>collide</em> (the <a class="inline-link" href="/math#birthday">birthday paradox</a>),
+          odds grow with the <strong>square</strong> of steps completed: the first 10% of the target gives only ~0.8% chance,
+          while climbing from 20Q to 45Q pushes odds from 23% to 73%. (<code>Q = quintillion = 10<sup>18</sup></code> steps.)
+        </p>
       </div>
 
       <div class="card sponsor-box">
@@ -401,7 +554,7 @@
     <footer>
       <div>
         <strong>Verification &amp; Fair Accounting:</strong> Leaderboard rankings count only cryptographically verified,
-        curve-valid distinguished points (never self-reported step counters). Each verified <code>w</code>-bit DP
+        curve-valid distinguished points (never self-reported step counters). Each verified <code>w</code>-bit checkpoint
         represents <code>2<sup>w</sup></code> expected negation-map walk steps on average, so
         <em>Steps Completed</em> reflects each team&rsquo;s or contributor&rsquo;s verified work done so far
         (<code>Verified DPs &times; 2<sup>w</sup></code>). Untrusted public batches undergo C11 first-DP walk-replay
@@ -414,8 +567,10 @@
         credited in the final archival report and IACR ePrint submission.
       </div>
       <div>
-        <strong>Open Source (MIT):</strong> Source code, CUDA &amp; Apple Silicon Metal kernels, benchmarks, and issue tracker on
-        <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">github.com/gevermann/ECCp-131-solver</a>.
+        <strong>Explore:</strong>
+        <a class="inline-link" href="/math">The Math Behind ECCp-131</a> &middot;
+        <a class="inline-link" href="/gpu">GPU Solver &amp; Speed Curve</a> &middot;
+        <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">Open Source on GitHub (MIT)</a>
       </div>
     </footer>
   </div>
@@ -427,6 +582,8 @@
       const ECCP131_N = 1.5500317978343477e39;
       const DEFAULT_EXP_STEPS = Math.sqrt((Math.PI * ECCP131_N) / 4);
       const DEFAULT_MED_STEPS = Math.sqrt(Math.LN2 * ECCP131_N);
+      const RTX5090_RAW_SPS = 34.135e9; // Author-measured RTX 5090 600 W sustained soak raw steps/sec
+      const RTX5090_STEPS_PER_HR = RTX5090_RAW_SPS * 3600;
       const BASE_MAX_X = 7.5e19;
       const POLL_INTERVAL_MS = 10000;
       const POLL_TIMEOUT_MS = 8000;
@@ -445,6 +602,9 @@
       const el = (id) => document.getElementById(id);
 
       function finiteNum(val, fallback) {
+        if (val === null || val === undefined || val === "" || typeof val === "boolean") {
+          return fallback;
+        }
         const n = Number(val);
         return Number.isFinite(n) ? n : fallback;
       }
@@ -506,58 +666,101 @@
         }
       }
 
-      function fmtSteps(v) {
+      function fmtStepsHuman(v) {
         const n = finiteNum(v, 0);
         if (n <= 0) return "0";
-        if (n >= 1e18) return (n / 1e18).toFixed(3) + " E";
-        if (n >= 1e15) return (n / 1e15).toFixed(2) + " P";
+        if (n >= 1e18) return (n / 1e18).toFixed(2) + " quintillion";
+        if (n >= 1e15) return (n / 1e15).toFixed(2) + " quadrillion";
+        if (n >= 1e12) return (n / 1e12).toFixed(2) + " trillion";
+        if (n >= 1e9) return (n / 1e9).toFixed(2) + " billion";
+        if (n >= 1e6) return (n / 1e6).toFixed(2) + " million";
+        return Math.round(n).toLocaleString();
+      }
+
+      function fmtStepsCompact(v) {
+        const n = finiteNum(v, 0);
+        if (n <= 0) return "0";
+        if (n >= 1e18) return (n / 1e18).toFixed(2) + " Q";
+        if (n >= 1e15) return (n / 1e15).toFixed(2) + " quad";
         if (n >= 1e12) return (n / 1e12).toFixed(2) + " T";
         if (n >= 1e9) return (n / 1e9).toFixed(2) + " B";
         if (n >= 1e6) return (n / 1e6).toFixed(2) + " M";
         return Math.round(n).toLocaleString();
       }
 
-      function fmtRate(sps) {
+      function fmtRateHuman(sps) {
         const n = finiteNum(sps, 0);
         if (n <= 0) return "0 /s";
-        if (n >= 1e12) return (n / 1e12).toFixed(2) + " T/s";
-        if (n >= 1e9) return (n / 1e9).toFixed(2) + " B/s";
-        if (n >= 1e6) return (n / 1e6).toFixed(1) + " M/s";
-        if (n >= 1000) return (n / 1e3).toFixed(1) + " K/s";
+        if (n >= 1e12) return (n / 1e12).toFixed(2) + " trillion /s";
+        if (n >= 1e9) return (n / 1e9).toFixed(2) + " billion /s";
+        if (n >= 1e6) return (n / 1e6).toFixed(1) + " million /s";
+        if (n >= 1000) return (n / 1e3).toFixed(1) + "K /s";
         if (n < 1) return n.toFixed(2) + " /s";
         return Math.round(n) + " /s";
       }
 
-      function fmtProb(p, solved) {
-        if (solved) return "100% (Solved)";
+      function fmtGpuEquiv(val) {
+        if (!Number.isFinite(val) || val <= 0) return "0";
+        if (val < 0.001) return "<0.001";
+        if (val >= 100) return Math.round(val).toLocaleString();
+        if (val >= 10) return val.toFixed(1);
+        if (val >= 0.1) return val.toFixed(2);
+        return val.toFixed(3);
+      }
+
+      function fmtRatioProgress(estSteps, expSteps) {
+        if (!Number.isFinite(estSteps) || estSteps <= 0 || !Number.isFinite(expSteps) || expSteps <= 0) {
+          return "0% of avg. target";
+        }
+        const pct = (100 * estSteps) / expSteps;
+        if (pct >= 1) return pct.toFixed(2) + "% of avg. target";
+        if (pct >= 0.01) return pct.toFixed(3) + "% of avg. target";
+        const denom = expSteps / estSteps;
+        if (denom >= 1e9) return `1 in ${(denom / 1e9).toFixed(1)}B of avg. target`;
+        if (denom >= 1e6) return `1 in ${(denom / 1e6).toFixed(1)}M of avg. target`;
+        if (denom >= 1e3) return `1 in ${(denom / 1e3).toFixed(1)}K of avg. target`;
+        return pct.toFixed(4) + "% of avg. target";
+      }
+
+      function fmtProbHeadline(p, solved) {
+        if (solved) return "100% (Solved!)";
         const n = finiteNum(p, 0);
-        if (n <= 0) return "0.000%";
-        if (n > 0.9999) return ">99.99%";
+        if (n <= 0) return "0%";
+        if (n >= 0.99995) return ">99.99%";
         const pct = n * 100;
-        if (pct >= 10) return pct.toFixed(2) + "%";
-        if (pct >= 0.1) return pct.toFixed(3) + "%";
-        if (pct >= 1e-4) return pct.toFixed(5) + "%";
-        return pct.toExponential(2) + "%";
+        if (pct < 0.001) return "< 0.001%";
+        if (pct >= 99.9) return pct.toFixed(2) + "%";
+        if (pct >= 10) return pct.toFixed(1) + "%";
+        if (pct >= 1) return pct.toFixed(2) + "%";
+        return pct.toFixed(3) + "%";
       }
 
-      function fmtProgressPct(pct) {
-        const n = finiteNum(pct, 0);
-        if (n <= 0) return "0.0000%";
-        if (n >= 0.001) return n.toFixed(4) + "%";
-        return n.toExponential(2) + "%";
+      function fmtProbExact(p, solved) {
+        if (solved) return "Collision recovered!";
+        const n = finiteNum(p, 0);
+        if (n <= 0) return "Starts near 0%, climbs steeply near the goal";
+        const pct = n * 100;
+        if (pct < 0.001) return `Exact: ${pct.toExponential(2)}% (early phase — birthday curve)`;
+        return "Quadratic birthday curve (1 - exp(-S^2 / n))";
       }
 
-      function fmtDurationDays(days) {
-        if (!Number.isFinite(days) || days <= 0) return "0.0 days";
-        if (days >= 730) return (days / 365.25).toFixed(1) + " years";
+      function fmtDuration(days) {
+        if (!Number.isFinite(days) || days <= 0 || days * 24 < 1) return "< 1 hour";
+        if (days >= 365250) return ">1,000 years";
+        if (days >= 730) return Math.round(days / 365.25).toLocaleString() + " years";
+        if (days >= 90) return (days / 30.44).toFixed(1) + " months";
         if (days >= 10) return days.toFixed(1) + " days";
-        return days.toFixed(2) + " days";
+        if (days >= 1) return days.toFixed(2) + " days";
+        const h = Math.round(days * 24);
+        return h + (h === 1 ? " hour" : " hours");
       }
 
       function renderCurve(currentSteps, expSteps, medSteps) {
         const curS = Math.max(0, finiteNum(currentSteps, 0));
-        const expS = finiteNum(expSteps, DEFAULT_EXP_STEPS);
-        const medS = finiteNum(medSteps, DEFAULT_MED_STEPS);
+        const rawExp = finiteNum(expSteps, DEFAULT_EXP_STEPS);
+        const rawMed = finiteNum(medSteps, DEFAULT_MED_STEPS);
+        const expS = rawExp > 0 ? rawExp : DEFAULT_EXP_STEPS;
+        const medS = rawMed > 0 ? rawMed : DEFAULT_MED_STEPS;
         const axisMax = Math.max(BASE_MAX_X, curS * 1.1);
         const x0 = 48, x1 = 572, y0 = 180, y1 = 18;
         const sx = (s) => x0 + (Math.min(axisMax, Math.max(0, s)) / axisMax) * (x1 - x0);
@@ -585,8 +788,13 @@
           const s = (axisMax * i) / 5;
           const x = sx(s);
           const anchor = i === 5 ? "end" : "middle";
-          labels.appendChild(mk("text", { x: x, y: y0 + 16, "text-anchor": anchor }, (s / 1e19).toFixed(1) + "e19"));
+          const qVal = s / 1e18;
+          const tickLbl = i === 0 ? "0" : (qVal >= 100 ? Math.round(qVal) + "Q" : qVal.toFixed(0) + "Q");
+          labels.appendChild(mk("text", { x: x, y: y0 + 16, "text-anchor": anchor }, tickLbl));
         }
+        labels.appendChild(
+          mk("text", { x: (x0 + x1) / 2, y: y0 + 34, "text-anchor": "middle", fill: "#6f82a0" }, "Verified Steps Completed (Q = quintillion = 10^18)")
+        );
 
         let curveD = "";
         const N = 120;
@@ -613,14 +821,14 @@
         el("svg-med-line").setAttribute("x2", xm.toFixed(2));
         el("svg-med-line").setAttribute("y1", y1);
         el("svg-med-line").setAttribute("y2", y0);
-        labels.appendChild(mk("text", { x: (xm - 4).toFixed(2), y: y1 + 10, "text-anchor": "end", fill: "#fbbf24" }, "Median 50%"));
+        labels.appendChild(mk("text", { x: (xm - 5).toFixed(2), y: y1 + 10, "text-anchor": "end", fill: "#fbbf24" }, "50/50 odds (32.8Q)"));
 
         const xe = sx(expS);
         el("svg-exp-line").setAttribute("x1", xe.toFixed(2));
         el("svg-exp-line").setAttribute("x2", xe.toFixed(2));
         el("svg-exp-line").setAttribute("y1", y1);
         el("svg-exp-line").setAttribute("y2", y0);
-        labels.appendChild(mk("text", { x: (xe + 4).toFixed(2), y: y1 + 10, "text-anchor": "start", fill: "#34d399" }, "Expected 3.49e19"));
+        labels.appendChild(mk("text", { x: (xe + 5).toFixed(2), y: y1 + 10, "text-anchor": "start", fill: "#34d399" }, "Avg. target (34.9Q)"));
 
         const curP = birthdayCdf(curS);
         el("svg-marker").setAttribute("cx", sx(curS).toFixed(2));
@@ -635,8 +843,22 @@
 
         const trH = document.createElement("tr");
         const cols = state.lbTab === "teams"
-          ? [["#", "", ""], ["Team / Sponsor", "", ""], ["Members (Live/All)", "num", ""], ["Verified DPs", "num", "Cryptographically verified distinguished points submitted so far"], ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w, not a target or self-reported count)"], ["Share", "num", "Percentage of total verified DPs completed so far"]]
-          : [["#", "", ""], ["Contributor", "", ""], ["Team", "", ""], ["Verified DPs", "num", "Cryptographically verified distinguished points submitted so far"], ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w, not a target or self-reported count)"], ["Share", "num", "Percentage of total verified DPs completed so far"]];
+          ? [
+              ["#", "", ""],
+              ["Team / Sponsor", "", ""],
+              ["Members (Live/All)", "num", ""],
+              ["Verified Checkpoints", "num", "Cryptographically verified distinguished points (DPs) submitted so far"],
+              ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w; avg. campaign target is 34.9 quintillion)"],
+              ["Share", "num", "Percentage of total verified work completed so far"]
+            ]
+          : [
+              ["#", "", ""],
+              ["Contributor", "", ""],
+              ["Team", "", ""],
+              ["Verified Checkpoints", "num", "Cryptographically verified distinguished points (DPs) submitted so far"],
+              ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w; avg. campaign target is 34.9 quintillion)"],
+              ["Share", "num", "Percentage of total verified work completed so far"]
+            ];
         cols.forEach(([label, cls, tip]) => {
           const th = document.createElement("th");
           th.textContent = label;
@@ -653,8 +875,8 @@
           td.colSpan = cols.length;
           td.className = "empty";
           td.textContent = state.lbTab === "teams"
-            ? "No verified team distinguished points yet — claim the #1 Team slot!"
-            : "No verified distinguished points submitted yet — be the first contributor!";
+            ? "No verified team checkpoints yet — claim the #1 Team slot!"
+            : "No verified checkpoints submitted yet — be the first contributor!";
           tr.appendChild(td);
           body.appendChild(tr);
           return;
@@ -706,7 +928,10 @@
 
           const tdSteps = document.createElement("td");
           tdSteps.className = "num";
-          tdSteps.textContent = fmtSteps(r.estimated_steps);
+          const rowSteps = finiteNum(r.estimated_steps, 0);
+          const rowGpuHrs = rowSteps / RTX5090_STEPS_PER_HR;
+          tdSteps.textContent = fmtStepsCompact(rowSteps);
+          tdSteps.title = `${fmtStepsHuman(rowSteps)} verified steps (~${fmtGpuEquiv(rowGpuHrs)} RTX 5090-hrs)`;
           tr.appendChild(tdSteps);
 
           const tdShare = document.createElement("td");
@@ -730,11 +955,14 @@
         state.data = d;
         const solved = Boolean(d.solved);
         const estSteps = Math.max(0, finiteNum(d.estimated_unique_steps, 0));
-        const expSteps = finiteNum(d.expected_steps, DEFAULT_EXP_STEPS);
-        const medSteps = finiteNum(d.median_steps, DEFAULT_MED_STEPS);
+        const rawExpSteps = finiteNum(d.expected_steps, DEFAULT_EXP_STEPS);
+        const expSteps = rawExpSteps > 0 ? rawExpSteps : DEFAULT_EXP_STEPS;
+        const rawMedSteps = finiteNum(d.median_steps, DEFAULT_MED_STEPS);
+        const medSteps = rawMedSteps > 0 ? rawMedSteps : DEFAULT_MED_STEPS;
         const rateRaw = Math.max(0, finiteNum(d.rolling_raw_steps_per_sec, 0));
-        const rateEquiv = Math.max(0, finiteNum(d.rolling_equiv_steps_per_sec, rateRaw * Math.SQRT2));
-        const wBits = finiteNum(d.w, 30);
+        const rawW = finiteNum(d.w, 30);
+        const wBits = rawW > 0 ? rawW : 30;
+        const dpStride = Math.pow(2, wBits);
         const activeWorkers = Math.round(finiteNum(d.active_workers, 0));
         const activeLeases = Math.round(finiteNum(d.active_leases, 0));
         const totalContribs = Math.round(finiteNum(d.total_contributors, 0));
@@ -743,29 +971,40 @@
         const auditsPass = Math.round(finiteNum(d.audits_passed, 0));
         const auditsFail = Math.round(finiteNum(d.audits_failed, 0));
 
+        const gpuHrsDone = estSteps / RTX5090_STEPS_PER_HR;
+        const gpuHrsTarget = Math.round(expSteps / RTX5090_STEPS_PER_HR);
+        const rtx5090Equiv = rateRaw / RTX5090_RAW_SPS;
+
         const pill = el("status-pill");
         const stTxt = el("status-text");
         pill.className = "pill" + (state.demo ? " demo" : "");
         stTxt.textContent = state.demo ? "DEMO PREVIEW" : (solved ? "SOLVED!" : "LIVE SEARCH");
 
-        el("k-steps").textContent = fmtSteps(estSteps);
-        el("k-steps-sub").textContent = `${fmtProgressPct(d.expected_progress_pct)} of ${(expSteps / 1e19).toFixed(2)}e19 expected total`;
-        el("k-prob").textContent = fmtProb(d.collision_probability, solved);
-        el("k-prob-sub").textContent = `Median (50%): ${(medSteps / 1e19).toFixed(2)}e19 | w=${wBits}`;
-        el("k-rate").textContent = fmtRate(rateRaw);
-        el("k-rate-sub").textContent = `${fmtRate(rateEquiv)} equiv | ${activeWorkers} active workers (${activeLeases} leases)`;
+        el("k-steps").textContent = fmtStepsHuman(estSteps);
+        el("k-steps-sub").textContent = `${fmtRatioProgress(estSteps, expSteps)} (${fmtStepsHuman(expSteps)})`;
+        el("k-steps-gpu").textContent = `~${fmtGpuEquiv(gpuHrsDone)} of ~${gpuHrsTarget.toLocaleString()} RTX 5090-hrs`;
+
+        el("k-prob").textContent = fmtProbHeadline(d.collision_probability, solved);
+        el("k-prob-sub").textContent = `50/50 odds at ${fmtStepsHuman(medSteps)} steps`;
+        el("k-prob-exact").textContent = fmtProbExact(d.collision_probability, solved);
+
+        el("k-rate").textContent = fmtRateHuman(rateRaw);
+        el("k-rate-sub").textContent = `~${fmtGpuEquiv(rtx5090Equiv)} RTX 5090 equiv. speed`;
+        el("k-rate-gpu").textContent = `${activeWorkers} active worker${activeWorkers === 1 ? "" : "s"} (${activeLeases} lease${activeLeases === 1 ? "" : "s"})`;
+
         el("k-dps").textContent = totalDps.toLocaleString();
-        el("k-dps-sub").textContent = `Audits: ${auditsPass.toLocaleString()} pass / ${auditsFail.toLocaleString()} fail`;
+        el("k-dps-sub").textContent = `1 checkpoint per ~${fmtStepsHuman(dpStride)} steps (w=${wBits})`;
+        el("k-dps-audit").textContent = `C11 spot audits: ${auditsPass.toLocaleString()} passed / ${auditsFail.toLocaleString()} failed`;
 
         if (solved) {
           el("curve-eta").textContent = "Collision found — search complete!";
         } else if (estSteps >= expSteps) {
-          el("curve-eta").textContent = "Past expected effort — collision imminent";
+          el("curve-eta").textContent = "Past expected target — collision imminent";
         } else if (rateRaw > 0) {
           const days = (expSteps - estSteps) / (rateRaw * 86400);
-          el("curve-eta").textContent = `Est. remaining @ current rate: ${fmtDurationDays(days)}`;
+          el("curve-eta").textContent = `At current speed: ${fmtDuration(days)} (1,000 RTX 5090s ≈ 12 days)`;
         } else {
-          el("curve-eta").textContent = `Expected: ${(expSteps / 1e19).toFixed(2)}e19 raw steps`;
+          el("curve-eta").textContent = `Avg. target: ${fmtStepsHuman(expSteps)} steps (~12 days on 1,000 RTX 5090s)`;
         }
         el("meta-note").textContent = `Updated ${new Date().toLocaleTimeString()} · ${totalContribs} contributors · ${totalTeams} teams`;
 
