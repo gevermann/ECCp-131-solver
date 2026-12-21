@@ -1864,6 +1864,7 @@ class EccP131ClusterTests(unittest.TestCase):
                     ]
                     sig_handlers = {}
                     with mock.patch.object(signal, "signal", side_effect=lambda s, h: sig_handlers.setdefault(s, h)), \
+                         mock.patch.object(s131, "eccp131_cuda_device_count", return_value=2), \
                          mock.patch.object(subprocess, "Popen", side_effect=[p0, p1]), \
                          mock.patch.object(c131, "CoordinatorClient") as m_cli, \
                          mock.patch.object(time, "sleep", side_effect=lambda _: sig_handlers[signal.SIGTERM](signal.SIGTERM, None)):
@@ -1876,6 +1877,333 @@ class EccP131ClusterTests(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
                     thr.join(timeout=5)
+
+    def test_throughput_watchdog_auto_batch_and_spot_bid_calculator(self):
+        """Verify --min-raw-bps startup throughput watchdog (pass & SpotGpuHealthError fail),
+        supervisor exit-78 fail-fast & argv forwarding, auto batch_per_thread=None, and
+        benchmarks/spot_bid_calculator.py deduplication + bid-ceiling math."""
+        import argparse as _ap
+        import importlib.util
+
+        # 1. Input validation on DistributedLeaseWorker & check_spot_gpu_health (incl. OverflowError & bad device_id)
+        with tempfile.TemporaryDirectory() as td:
+            # batch_per_thread=None is valid (auto by GPU arch), while 0/bool are rejected
+            w_auto = c131.DistributedLeaseWorker("https://coord.example.com", td, batch_per_thread=None)
+            self.assertIsNone(w_auto.batch_per_thread)
+            for bad_bps in (0, -5.0, float("nan"), float("inf"), True, 10**400):
+                with self.assertRaises(ValueError):
+                    c131.DistributedLeaseWorker("https://coord.example.com", td, min_raw_bps=bad_bps)
+                with self.assertRaises(ValueError):
+                    c131.check_spot_gpu_health(0, min_raw_bps=bad_bps)
+            for bad_probe in (0.0, 0.1, 121.0, float("nan"), True, 10**400):
+                with self.assertRaises(ValueError):
+                    c131.DistributedLeaseWorker("https://coord.example.com", td, throughput_probe_sec=bad_probe)
+                with self.assertRaises(ValueError):
+                    c131.check_spot_gpu_health(0, throughput_probe_sec=bad_probe)
+            for bad_dev in (-1, True, "0"):
+                with self.assertRaises(ValueError):
+                    c131.check_spot_gpu_health(bad_dev, min_power_limit_watts=100.0)
+            with self.assertRaises(ValueError):
+                c131.check_spot_gpu_health(0, w=0)
+
+            # CUDA_VISIBLE_DEVICES="" or out-of-range ordinal raises SpotGpuHealthError without probing GPU 0
+            for bad_cvd, dev_i in (("", 0), ("   ", 0), ("-1", 0), ("0,,2", 1), ("2", 1)):
+                with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": bad_cvd}, clear=False):
+                    with mock.patch.object(c131.subprocess, "check_output") as m_hidden_smi:
+                        with self.assertRaises(c131.SpotGpuHealthError):
+                            c131.check_spot_gpu_health(dev_i, min_power_limit_watts=100.0)
+                        self.assertEqual(m_hidden_smi.call_count, 0)
+
+            # nvidia-smi failure / unparseable power.limit raises SpotGpuHealthError
+            with mock.patch.object(c131.subprocess, "check_output", return_value="[N/A]\n"):
+                with self.assertRaises(c131.SpotGpuHealthError):
+                    c131.check_spot_gpu_health(0, min_power_limit_watts=580.0)
+
+            # CUDA init/step failures inside self-test or probe raise SpotGpuHealthError (not raw RuntimeError/ValueError)
+            with mock.patch.object(s131, "EccP131CudaSolver", side_effect=RuntimeError("CUDA ECC fault")):
+                with self.assertRaises(c131.SpotGpuHealthError):
+                    c131.check_spot_gpu_health(0, w=28)
+
+            # 1b. P0-1 regression: DistributedLeaseWorker(batch_per_thread=None) acquires lease & runs end-to-end!
+            w_e2e = 6
+            with c131.CoordinatorState(Path(td) / "coord_auto", w=w_e2e, auth_token="auto-tok", allow_public_workers=False) as coord_auto:
+                srv_a = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord_auto)
+                port_a = srv_a.server_address[1]
+                thr_a = threading.Thread(target=srv_a.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr_a.start()
+                try:
+                    url_a = f"http://127.0.0.1:{port_a}"
+                    transport_a = _build_wire_transport_if_tcp_sandboxed(srv_a)
+                    w_run = c131.DistributedLeaseWorker(
+                        coordinator_url=url_a,
+                        work_dir=Path(td) / "wd_auto",
+                        auth_token="auto-tok",
+                        batch_per_thread=None,
+                        num_threads=2,
+                        steps_per_call=16,
+                        engine_factory=c131.CpuSimulatedWalkEngine,
+                        transport=transport_a,
+                        allow_insecure_http=True,
+                    )
+                    res_run = w_run.run(max_batches=1, release_on_stop=True)
+                    self.assertEqual(res_run["batches_ran"], 1)
+
+                    # Also verify SIGTERM / stop_event during health check exits cleanly WITHOUT acquiring a lease!
+                    leases_before = len(coord_auto.leases)
+                    w_stop = c131.DistributedLeaseWorker(
+                        coordinator_url=url_a,
+                        work_dir=Path(td) / "wd_stop",
+                        auth_token="auto-tok",
+                        batch_per_thread=None,
+                        min_raw_bps=15.0,
+                        throughput_probe_sec=10.0,
+                        transport=transport_a,
+                        allow_insecure_http=True,
+                    )
+                    def _stop_mid_health(**kwargs):
+                        ev = kwargs["stop_event"]
+                        ev.set()
+                        return {"stopped": True, "batch_per_thread": 16, "num_threads": 61440}
+
+                    with mock.patch.object(c131, "check_spot_gpu_health", side_effect=_stop_mid_health):
+                        res_stop = w_stop.run(max_batches=1)
+                    self.assertTrue(res_stop["stopped"])
+                    self.assertEqual(res_stop["batches_ran"], 0)
+                    self.assertEqual(len(coord_auto.leases), leases_before)
+                finally:
+                    srv_a.shutdown()
+                    srv_a.server_close()
+                    thr_a.join(timeout=5)
+
+            # 2. Full check_spot_gpu_health throughput probe (passing + failing throttled GPU)
+            std_tbl = s131.build_eccp131_table()
+
+            def _make_fake_cuda_cls(steps_per_step_call: int, resolved_b: int = 16):
+                class _FakeCudaSolver:
+                    def __init__(
+                        self,
+                        *,
+                        w,
+                        num_threads=None,
+                        batch_per_thread=None,
+                        q_point=s131.ECCP131_Q_POINT,
+                        tag=b"eccp131-v1",
+                        rng_t=None,
+                        init_walks=True,
+                        device_id=0,
+                        track_collisions=False,
+                    ):
+                        self.w = w
+                        self.device_id = 0 if device_id is None else device_id
+                        self.device_name = "NVIDIA GeForce RTX 4090"
+                        self.is_warpspec = True
+                        self.num_threads = 61440 if num_threads is None else num_threads
+                        self.batch_per_thread = resolved_b if batch_per_thread is None else batch_per_thread
+                        self.steps_done = 0
+                        self._is_selftest = (num_threads == 480 and batch_per_thread == 12)
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a):
+                        return False
+
+                    def step(self, num_steps, auto_replace=True):
+                        if self._is_selftest:
+                            self.steps_done += 480 * 12 * num_steps
+                        else:
+                            self.steps_done += steps_per_step_call
+                        return []
+
+                    def get_walk_state(self, idx):
+                        ref = s131.replay_walk_fast(10_000 + idx, 64, std_tbl, self.w)
+                        return {"steps": 64, "x": ref[0], "y": ref[1], "branch_j": ref[4]}
+
+                return _FakeCudaSolver
+
+            # Deterministic monotonic clock: 0.0 -> warmup done at 0.3 -> timed start 0.3 -> end 1.3 (dt=1.0s)
+            clk_pass = iter([0.0, 0.3, 0.3, 1.3, 1.3])
+            with mock.patch.object(s131, "EccP131CudaSolver", _make_fake_cuda_cls(20_500_000_000, resolved_b=16)), \
+                 mock.patch.object(c131.time, "monotonic", side_effect=lambda: next(clk_pass)):
+                res_ok = c131.check_spot_gpu_health(
+                    0, w=28, min_raw_bps=18.0, throughput_probe_sec=0.5, batch_per_thread=None
+                )
+            self.assertAlmostEqual(res_ok["measured_raw_bps"], 20.5, places=3)
+            self.assertEqual(res_ok["batch_per_thread"], 16)
+            self.assertEqual(res_ok["num_threads"], 61440)
+
+            # Throttled GPU (4.1 B/s < 18.0 B/s) raises SpotGpuHealthError
+            clk_fail = iter([0.0, 0.3, 0.3, 1.3, 1.3])
+            with mock.patch.object(s131, "EccP131CudaSolver", _make_fake_cuda_cls(4_100_000_000, resolved_b=12)), \
+                 mock.patch.object(c131.time, "monotonic", side_effect=lambda: next(clk_fail)):
+                with self.assertRaises(c131.SpotGpuHealthError) as ctx_err:
+                    c131.check_spot_gpu_health(
+                        0, w=28, min_raw_bps=18.0, throughput_probe_sec=0.5, batch_per_thread=None
+                    )
+            self.assertIn("4.100 B raw steps/s", str(ctx_err.exception))
+
+            # Stop event aborts BEFORE invoking nvidia-smi or CUDA probe without raising SpotGpuHealthError
+            ev_probe = threading.Event()
+            ev_probe.set()
+            with mock.patch.object(c131.subprocess, "check_output") as m_smi_stop:
+                res_stopped = c131.check_spot_gpu_health(
+                    0, w=28, min_power_limit_watts=580.0, min_raw_bps=999.0, stop_event=ev_probe
+                )
+            self.assertTrue(res_stopped["stopped"])
+            self.assertEqual(m_smi_stop.call_count, 0)
+
+            # 3. Single-GPU supervisor maps SpotGpuHealthError -> EXIT_CODE_GPU_HEALTH_FAILED (78)
+            args_1g = _ap.Namespace(
+                gpus="0",
+                auth_token="tok",
+                coordinator="http://127.0.0.1:13100",
+                work_dir=str(Path(td) / "g1"),
+                worker_id="node1",
+                batch_per_thread=None,
+                num_threads=None,
+                steps_per_call=4096,
+                lease_seeds=None,
+                checkpoint_interval_sec=300.0,
+                heartbeat_interval_sec=60.0,
+                min_power_limit_watts=None,
+                min_raw_bps=18.0,
+                throughput_probe_sec=5.0,
+                release_on_stop=False,
+                allow_insecure_http=True,
+            )
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_cuda_device_count", return_value=1), \
+                 mock.patch.object(c131.DistributedLeaseWorker, "run", side_effect=c131.SpotGpuHealthError("throttled")):
+                self.assertEqual(c131.run_multi_gpu_supervisor(args_1g), c131.EXIT_CODE_GPU_HEALTH_FAILED)
+
+            # 4. Multi-GPU supervisor: validates all args & GPU ordinals upfront, forwards flags cleanly, polls all before respawn
+            for bad_patch in (
+                {"min_raw_bps": -1.0},
+                {"lease_seeds": 0},
+                {"checkpoint_interval_sec": -1.0},
+                {"heartbeat_interval_sec": 0.0},
+                {"worker_id": "bad worker"},
+                {"gpus": "0,3000000000"},
+                {"num_threads": 3_000_000_000},
+                {"num_threads": 200_000_000, "batch_per_thread": 16},
+            ):
+                args_bad = _ap.Namespace(**{**vars(args_1g), "gpus": "0,1", **bad_patch})
+                with mock.patch.object(subprocess, "Popen") as m_bad_popen:
+                    with self.assertRaises(ValueError):
+                        c131.run_multi_gpu_supervisor(args_bad)
+                self.assertEqual(m_bad_popen.call_count, 0)
+
+            # Out-of-range GPU ordinal on a 1-GPU CUDA host fails fast with ValueError before spawning
+            args_oor = _ap.Namespace(**{**vars(args_1g), "gpus": "0,1"})
+            with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=1), \
+                 mock.patch.object(subprocess, "Popen") as m_oor_popen:
+                with self.assertRaises(ValueError):
+                    c131.run_multi_gpu_supervisor(args_oor)
+            self.assertEqual(m_oor_popen.call_count, 0)
+
+            # Poll-all-first check: GPU 0 exits 1 AND GPU 1 exits 78 in same cycle -> GPU 0 must NOT respawn!
+            args_2g = _ap.Namespace(**{**vars(args_1g), "gpus": "0,1", "min_raw_bps": 13.0, "throughput_probe_sec": 6.0})
+            spawned_cmds = []
+            p0, p1 = mock.MagicMock(), mock.MagicMock()
+            p0.poll.return_value = 1
+            p1.poll.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p0.wait.return_value = 1
+            p1.wait.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+
+            def _fake_popen(cmd, **_kw):
+                spawned_cmds.append(list(cmd))
+                return p0 if len(spawned_cmds) == 1 else p1
+
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_cuda_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen", side_effect=_fake_popen), \
+                 mock.patch.object(c131, "CoordinatorClient") as m_cli, \
+                 mock.patch.object(time, "sleep"):
+                m_cli.return_value.status.return_value = {"solved": False}
+                rc_2g = c131.run_multi_gpu_supervisor(args_2g)
+            self.assertEqual(rc_2g, c131.EXIT_CODE_GPU_HEALTH_FAILED)
+            self.assertEqual(len(spawned_cmds), 2)  # Neither GPU 0 nor GPU 1 respawned!
+            self.assertNotIn("--batch-per-thread", spawned_cmds[0])
+            self.assertIn("--min-raw-bps", spawned_cmds[0])
+            self.assertIn("13.0", spawned_cmds[0])
+            self.assertIn("--throughput-probe-sec", spawned_cmds[0])
+            self.assertIn("6.0", spawned_cmds[0])
+
+            # 5. benchmarks/spot_bid_calculator.py deduplication, edge-case hardening, and JSON CLI
+            calc_path = Path(__file__).resolve().parent.parent / "benchmarks" / "spot_bid_calculator.py"
+            spec = importlib.util.spec_from_file_location("spot_bid_calculator", calc_path)
+            calc = importlib.util.module_from_spec(spec)
+            sys.modules["spot_bid_calculator"] = calc
+            spec.loader.exec_module(calc)
+            p5090 = calc.EMPIRICAL_GPU_PROFILES["RTX 5090"]
+            bid_85k = calc.max_bid_usd_per_hr(p5090, 85_000.0, w=28, basis="expected")
+            self.assertAlmostEqual(calc.campaign_cost_at_rate(p5090, bid_85k, w=28, basis="expected"), 85_000.0, places=2)
+            bid_med = calc.max_bid_usd_per_hr(p5090, 85_000.0, w=30, basis="median")
+            self.assertAlmostEqual(calc.campaign_cost_at_rate(p5090, bid_med, w=30, basis="median"), 85_000.0, places=2)
+            self.assertEqual(calc._format_usd_label(85000), "$85k")  # int input safe on Python 3.9+
+            self.assertNotEqual(calc._format_usd_label(1000000), calc._format_usd_label(1000001))
+            with self.assertRaises(ValueError):
+                calc.electricity_campaign_usd(p5090, basis="bogus")
+            with self.assertRaises(ValueError):
+                calc.max_bid_usd_per_hr(p5090, True)
+            with self.assertRaises(ValueError):
+                calc.evaluate_fleet_at_ceiling([], calc.EMPIRICAL_GPU_PROFILES, -100.0)
+            with self.assertRaises(ValueError):
+                calc.evaluate_fleet_at_ceiling([], calc.EMPIRICAL_GPU_PROFILES, 95_000.0, basis="bogus")
+            # Direct call with malformed offers (num_gpus=0, subnormal underflow, bool, string dph) never crashes
+            malformed = [
+                {"gpu_name": "RTX 5090", "num_gpus": 0, "dph_total": 0.2},
+                {"gpu_name": "RTX 5090", "num_gpus": 10**400, "dph_total": 1.0},
+                {"gpu_name": "RTX 5090", "num_gpus": 10**305, "dph_total": 1e300},
+                {"gpu_name": "RTX 5090", "num_gpus": 10000, "dph_total": 1e-320},
+                {"gpu_name": "RTX 5090", "num_gpus": True, "dph_total": 0.2},
+                {"gpu_name": "RTX 5090", "num_gpus": 1, "dph_total": True},
+                {"gpu_name": "RTX 5090", "num_gpus": 1, "dph_total": "N/A"},
+                {"gpu_name": "RTX 5090", "num_gpus": 1, "dph_total": 0.2, "rentable": False},
+            ]
+            self.assertEqual(calc.evaluate_fleet_at_ceiling(malformed, calc.EMPIRICAL_GPU_PROFILES, 95_000.0)["gpus"], 0)
+
+            # JSON error object with nested array must be rejected (not decoded as `[429]`)
+            err_json = Path(td) / "err.json"
+            err_json.write_text('{"error": "rate limited", "codes": [429]}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                calc.load_deduplicated_vast_offers([err_json])
+
+            offers_file = Path(td) / "offers.json"
+            # Preamble with `[]` and `[0]` must NOT hijack decoding of the trailing JSON offer list!
+            offers_file.write_text(
+                "[0] Retrying API with filters []\n"
+                + json.dumps([
+                    # Machine 0 vs missing machine_id/id=None must NOT collide!
+                    {"id": 1, "machine_id": 0, "gpu_name": "RTX 5070", "num_gpus": 1, "dph_total": 0.085, "rentable": True},
+                    {"id": 2, "machine_id": 0, "gpu_name": "RTX 5070", "num_gpus": 4, "dph_total": 0.320, "rentable": True},
+                    {"id": None, "machine_id": None, "gpu_name": "RTX 5070", "num_gpus": 1, "dph_total": 0.080, "rentable": True},
+                    # Unrentable offer ignored
+                    {"id": 3, "machine_id": 101, "gpu_name": "RTX 5090", "num_gpus": 2, "dph_total": 0.400, "rentable": False},
+                    # Partially-occupied spot host: 2x idle @ $0.11/GPU beats 4x @ $0.16/GPU
+                    {"id": 4, "machine_id": 102, "gpu_name": "RTX 5070 Ti", "num_gpus": 2, "dph_total": 0.220, "rentable": True},
+                    {"id": 5, "machine_id": 102, "gpu_name": "RTX 5070 Ti", "num_gpus": 4, "dph_total": 0.640, "rentable": True},
+                ]),
+                encoding="utf-8",
+            )
+            dedup = calc.load_deduplicated_vast_offers([offers_file])
+            self.assertEqual(len(dedup), 3)
+            fleet = calc.evaluate_fleet_at_ceiling(dedup, calc.EMPIRICAL_GPU_PROFILES, 95_000.0, w=28)
+            self.assertEqual(fleet["gpus"], 7)
+            self.assertEqual(fleet["gpu_mix"], {"RTX 5070": 5, "RTX 5070 Ti": 2})
+            self.assertLess(fleet["blended_campaign_usd"], 95_000.0)
+
+            # Sub-$1k, same-bucket, & >6-sig-fig targets (75500, 75900, 500, 1000000, 1000001) must NOT collide!
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc_cli = calc.main(["--offers-json", str(offers_file), "--targets", "75500,75900,500,1000000,1000001", "--json"])
+            self.assertEqual(rc_cli, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(len(parsed["bid_ceilings"]), len(calc.EMPIRICAL_GPU_PROFILES))
+            first_bids = parsed["bid_ceilings"][0]["max_bid_usd_hr"]
+            self.assertEqual(set(first_bids.keys()), {"$75.5k", "$75.9k", "$500", "$1000k", "$1000.001k"})
+            self.assertLess(first_bids["$75.5k"], first_bids["$75.9k"])
+            self.assertTrue(len(parsed["fleet_supply"]) > 0)
 
 
 if __name__ == "__main__":

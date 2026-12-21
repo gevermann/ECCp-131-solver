@@ -75,7 +75,6 @@ from eccp131_solver import (
     _validate_q_point,
     _write_all_unbuffered,
     build_eccp131_table,
-    eccp131_cuda_device_count,
     replay_walk,
     replay_walk_fast,
 )
@@ -3664,7 +3663,7 @@ class CpuSimulatedWalkEngine:
         self,
         w: int,
         num_threads: int | None = 8,
-        batch_per_thread: int = 4,
+        batch_per_thread: int | None = 4,
         max_len: int | None = None,
         q_point: tuple[int, int] = ECCP131_Q_POINT,
         tag: bytes = b"eccp131-v1",
@@ -3677,8 +3676,11 @@ class CpuSimulatedWalkEngine:
     ):
         self.w = w
         self.num_threads = 8 if num_threads is None else num_threads
-        self.batch_per_thread = batch_per_thread
-        self.total_walks = self.num_threads * batch_per_thread
+        resolved_b = 4 if batch_per_thread is None else batch_per_thread
+        if type(resolved_b) is not int or resolved_b < 1:
+            raise ValueError("batch_per_thread must be None or an int >= 1")
+        self.batch_per_thread = resolved_b
+        self.total_walks = self.num_threads * self.batch_per_thread
         self.max_len = min(UINT64_MAX, 20 * (1 << w)) if max_len is None else max_len
         self.q_point = q_point
         self.tag = bytes(tag)
@@ -3920,12 +3922,116 @@ class CpuSimulatedWalkEngine:
 def _resolve_nvidia_smi_target(device_id: int) -> str:
     """Map CUDA ordinal ``device_id`` through ``CUDA_VISIBLE_DEVICES`` (indices or UUIDs)
     so ``nvidia-smi -i`` queries the matching physical GPU in containerized environments."""
+    if type(device_id) is not int or not (0 <= device_id <= solver_mod.INT32_MAX):
+        raise ValueError(f"device_id must be an int in [0, {solver_mod.INT32_MAX}]")
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is not None and cvd.strip():
-        entries = [p.strip() for p in cvd.split(",") if p.strip()]
-        if 0 <= device_id < len(entries):
-            return entries[device_id]
+    if cvd is not None:
+        entries = solver_mod._parse_cuda_visible_devices(cvd)
+        if not (0 <= device_id < len(entries)):
+            raise SpotGpuHealthError(
+                f"CUDA logical device_id={device_id} is not exposed by CUDA_VISIBLE_DEVICES={cvd!r}"
+            )
+        return entries[device_id]
     return str(device_id)
+
+
+class SpotGpuHealthError(RuntimeError):
+    """Raised when a rented/local GPU fails startup power, correctness, or throughput gates."""
+
+
+EXIT_CODE_GPU_HEALTH_FAILED = 78  # EX_CONFIG: fail-fast exit code for spot fleet orchestrators
+
+
+def _validate_positive_finite(
+    name: str,
+    val: float | None,
+    *,
+    min_val: float = 0.0,
+    max_val: float | None = None,
+    allow_none: bool = True,
+    inclusive_min: bool = False,
+) -> float | None:
+    if val is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} must be finite")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be {'None or ' if allow_none else ''}a finite number")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be {'None or ' if allow_none else ''}a finite number")
+    if (fval < min_val) if inclusive_min else (fval <= min_val):
+        op = ">=" if inclusive_min else ">"
+        raise ValueError(f"{name} must be {op} {min_val}")
+    if max_val is not None and fval > max_val:
+        raise ValueError(f"{name} must be <= {max_val}")
+    return fval
+
+
+def _validate_worker_config(
+    *,
+    batch_per_thread: int | None,
+    num_threads: int | None,
+    steps_per_call: int,
+    lease_seeds: int | None,
+    checkpoint_interval_sec: float,
+    heartbeat_interval_sec: float,
+    spool_flush_dps: int = 64,
+    spool_flush_interval_sec: float = 2.0,
+    min_power_limit_watts: float | None = None,
+    min_raw_bps: float | None = None,
+    throughput_probe_sec: float = 5.0,
+    worker_id: str | None = None,
+) -> tuple[float, float, float, float | None, float | None, float]:
+    if batch_per_thread is not None and (
+        type(batch_per_thread) is not int or not (1 <= batch_per_thread <= solver_mod.INT32_MAX)
+    ):
+        raise ValueError(f"batch_per_thread must be None or an int in [1, {solver_mod.INT32_MAX}]")
+    if num_threads is not None and (
+        type(num_threads) is not int or not (1 <= num_threads <= solver_mod.INT32_MAX)
+    ):
+        raise ValueError(f"num_threads must be None or an int in [1, {solver_mod.INT32_MAX}]")
+    if (
+        num_threads is not None
+        and batch_per_thread is not None
+        and num_threads * batch_per_thread > solver_mod.INT32_MAX
+    ):
+        raise ValueError("total_walks (num_threads * batch_per_thread) exceeds 32-bit device addressing limits")
+    if type(steps_per_call) is not int or not (1 <= steps_per_call <= UINT32_MAX):
+        raise ValueError(f"steps_per_call must be an int in [1, {UINT32_MAX}]")
+    if lease_seeds is not None and (type(lease_seeds) is not int or lease_seeds < 1):
+        raise ValueError("lease_seeds must be None or an int >= 1")
+    ckpt_sec = float(
+        _validate_positive_finite("checkpoint_interval_sec", checkpoint_interval_sec, min_val=0.0, allow_none=False, inclusive_min=True)
+    )
+    hb_sec = float(
+        _validate_positive_finite("heartbeat_interval_sec", heartbeat_interval_sec, min_val=0.0, allow_none=False, inclusive_min=False)
+    )
+    if type(spool_flush_dps) is not int or spool_flush_dps < 1:
+        raise ValueError("spool_flush_dps must be an int >= 1")
+    flush_sec = float(
+        _validate_positive_finite("spool_flush_interval_sec", spool_flush_interval_sec, min_val=0.0, allow_none=False, inclusive_min=True)
+    )
+    min_pwr = _validate_positive_finite("min_power_limit_watts", min_power_limit_watts, min_val=0.0)
+    min_bps = _validate_positive_finite("min_raw_bps", min_raw_bps, min_val=0.0)
+    probe_sec = float(
+        _validate_positive_finite(
+            "throughput_probe_sec",
+            throughput_probe_sec,
+            min_val=0.25,
+            max_val=120.0,
+            allow_none=False,
+            inclusive_min=True,
+        )
+    )
+    if worker_id is not None:
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id must be None or a non-empty string")
+        CoordinatorState._validate_worker_id(worker_id.strip()[:128])
+    return ckpt_sec, hb_sec, flush_sec, min_pwr, min_bps, probe_sec
 
 
 def check_spot_gpu_health(
@@ -3934,61 +4040,221 @@ def check_spot_gpu_health(
     q_point: tuple[int, int] = ECCP131_Q_POINT,
     tag: bytes = b"eccp131-v1",
     min_power_limit_watts: float | None = None,
+    min_raw_bps: float | None = None,
+    throughput_probe_sec: float = 5.0,
+    batch_per_thread: int | None = None,
+    num_threads: int | None = None,
+    steps_per_call: int = DEFAULT_STEPS_PER_CALL,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """Validate optional board power limit (`nvidia-smi` with 10s timeout & CUDA_VISIBLE_DEVICES
-    remapping) and run a full 1-CTA WarpSpec (480x12 = 5,760 walks x 64 steps) GPU vs C11
-    bit-exact self-test on `device_id` before leasing work."""
+    remapping), run a full 1-CTA WarpSpec (480x12 = 5,760 walks x 64 steps) GPU vs C11
+    bit-exact self-test, and optionally measure sustained full-GPU raw throughput (`min_raw_bps`,
+    in billions of raw steps/sec) on `device_id` before leasing work."""
+    if type(device_id) is not int or not (0 <= device_id <= solver_mod.INT32_MAX):
+        raise ValueError(f"device_id must be an int in [0, {solver_mod.INT32_MAX}]")
+    if type(w) is not int or not (1 <= w <= 63):
+        raise ValueError("w must be an int in [1, 63]")
+    if not isinstance(tag, (bytes, bytearray)):
+        raise TypeError("tag must be bytes")
+    tag = bytes(tag)
+    solver_mod._validate_q_point(q_point)
+    min_power_limit_watts = _validate_positive_finite("min_power_limit_watts", min_power_limit_watts, min_val=0.0)
+    min_raw_bps = _validate_positive_finite("min_raw_bps", min_raw_bps, min_val=0.0)
+    throughput_probe_sec = float(
+        _validate_positive_finite(
+            "throughput_probe_sec",
+            throughput_probe_sec,
+            min_val=0.25,
+            max_val=120.0,
+            allow_none=False,
+            inclusive_min=True,
+        )
+    )
+    if batch_per_thread is not None and (
+        type(batch_per_thread) is not int or not (1 <= batch_per_thread <= solver_mod.INT32_MAX)
+    ):
+        raise ValueError(f"batch_per_thread must be None or an int in [1, {solver_mod.INT32_MAX}]")
+    if num_threads is not None and (
+        type(num_threads) is not int or not (1 <= num_threads <= solver_mod.INT32_MAX)
+    ):
+        raise ValueError(f"num_threads must be None or an int in [1, {solver_mod.INT32_MAX}]")
+    if (
+        num_threads is not None
+        and batch_per_thread is not None
+        and num_threads * batch_per_thread > solver_mod.INT32_MAX
+    ):
+        raise ValueError("total_walks (num_threads * batch_per_thread) exceeds 32-bit device addressing limits")
+    if type(steps_per_call) is not int or not (1 <= steps_per_call <= UINT32_MAX):
+        raise ValueError(f"steps_per_call must be an int in [1, {UINT32_MAX}]")
+
+    if stop_event is not None and stop_event.is_set():
+        return {
+            "device_id": device_id,
+            "device_name": "",
+            "is_warpspec": False,
+            "power_limit_watts": None,
+            "measured_raw_bps": None,
+            "batch_per_thread": batch_per_thread,
+            "num_threads": num_threads,
+            "stopped": True,
+        }
+
     pwr_limit = None
     if min_power_limit_watts is not None:
         smi_target = _resolve_nvidia_smi_target(device_id)
         smi_env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "-i",
-                smi_target,
-                "--query-gpu=power.limit",
-                "--format=csv,noheader,nounits",
-            ],
-            text=True,
-            timeout=10.0,
-            env=smi_env,
-        ).strip()
-        pwr_limit = float(out.splitlines()[0].strip())
+        try:
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "-i",
+                    smi_target,
+                    "--query-gpu=power.limit",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=10.0,
+                env=smi_env,
+            ).strip()
+            pwr_limit = float(out.splitlines()[0].strip())
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+            raise SpotGpuHealthError(
+                f"GPU {device_id} ({smi_target}) power limit query failed: {exc}"
+            ) from exc
         if not math.isfinite(pwr_limit) or pwr_limit < min_power_limit_watts:
-            raise RuntimeError(
+            raise SpotGpuHealthError(
                 f"GPU {device_id} ({smi_target}) power limit {pwr_limit} W is below required {min_power_limit_watts} W"
             )
+
+    if stop_event is not None and stop_event.is_set():
+        return {
+            "device_id": device_id,
+            "device_name": "",
+            "is_warpspec": False,
+            "power_limit_watts": pwr_limit,
+            "measured_raw_bps": None,
+            "batch_per_thread": batch_per_thread,
+            "num_threads": num_threads,
+            "stopped": True,
+        }
 
     table = build_eccp131_table(q_point=q_point, tag=tag)
     n_thr, b_thr = 480, 12  # Full 1-CTA 15+1 WarpSpec configuration (5,760 walks)
     seeds = iter(range(10_000, 10_000 + n_thr * b_thr + 64))
-    with solver_mod.EccP131CudaSolver(
-        w=w,
-        num_threads=n_thr,
-        batch_per_thread=b_thr,
-        q_point=q_point,
-        tag=tag,
-        rng_t=seeds.__next__,
-        init_walks=True,
-        device_id=device_id,
-        track_collisions=False,
-    ) as s:
-        s.step(64, auto_replace=False)
-        sample_slots = (0, 1, 31, 32, 224, 479, 480 * 5 + 17, 480 * 6, 480 * 6 + 320, 480 * 11 + 479)
-        for idx in sample_slots:
-            st = s.get_walk_state(idx)
-            if st["steps"] < 1:
-                raise RuntimeError(f"GPU {device_id} self-test made zero progress on slot {idx}")
-            ref = replay_walk_fast(10_000 + idx, st["steps"], table, w, q_point=q_point, tag=tag)
-            if ref is None or (st["x"], st["y"], st["branch_j"]) != (ref[0], ref[1], ref[4]):
-                raise RuntimeError(f"GPU {device_id} failed bit-exact boot self-test on slot {idx}")
-        return {
-            "device_id": s.device_id,
-            "device_name": s.device_name,
-            "is_warpspec": s.is_warpspec,
-            "power_limit_watts": pwr_limit,
-        }
+    try:
+        with solver_mod.EccP131CudaSolver(
+            w=w,
+            num_threads=n_thr,
+            batch_per_thread=b_thr,
+            q_point=q_point,
+            tag=tag,
+            rng_t=seeds.__next__,
+            init_walks=True,
+            device_id=device_id,
+            track_collisions=False,
+        ) as s:
+            s.step(64, auto_replace=False)
+            sample_slots = (0, 1, 31, 32, 224, 479, 480 * 5 + 17, 480 * 6, 480 * 6 + 320, 480 * 11 + 479)
+            for idx in sample_slots:
+                st = s.get_walk_state(idx)
+                if st["steps"] < 1:
+                    raise SpotGpuHealthError(f"GPU {device_id} self-test made zero progress on slot {idx}")
+                ref = replay_walk_fast(10_000 + idx, st["steps"], table, w, q_point=q_point, tag=tag)
+                if ref is None or (st["x"], st["y"], st["branch_j"]) != (ref[0], ref[1], ref[4]):
+                    raise SpotGpuHealthError(f"GPU {device_id} failed bit-exact boot self-test on slot {idx}")
+            res_batch = batch_per_thread
+            res_threads = num_threads
+            s_lib = getattr(s, "lib", None)
+            if s_lib is not None:
+                if res_batch is None:
+                    try:
+                        res_batch = solver_mod.eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=s_lib)
+                    except Exception:
+                        pass
+                if res_threads is None and hasattr(s_lib, "eccp131_cuda_recommended_threads_for_device"):
+                    try:
+                        rt = int(s_lib.eccp131_cuda_recommended_threads_for_device(device_id))
+                        if rt > 0:
+                            res_threads = rt
+                    except Exception:
+                        pass
+            info = {
+                "device_id": s.device_id,
+                "device_name": s.device_name,
+                "is_warpspec": s.is_warpspec,
+                "power_limit_watts": pwr_limit,
+                "measured_raw_bps": None,
+                "batch_per_thread": res_batch,
+                "num_threads": res_threads,
+                "stopped": False,
+            }
+    except SpotGpuHealthError:
+        raise
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise SpotGpuHealthError(f"GPU {device_id} CUDA boot self-test failed: {exc}") from exc
+
+    if min_raw_bps is not None:
+        if stop_event is not None and stop_event.is_set():
+            info["stopped"] = True
+            return info
+        try:
+            with solver_mod.EccP131CudaSolver(
+                w=w,
+                num_threads=num_threads,
+                batch_per_thread=batch_per_thread,
+                q_point=q_point,
+                tag=tag,
+                init_walks=True,
+                device_id=device_id,
+                track_collisions=False,
+            ) as probe:
+                info["batch_per_thread"] = probe.batch_per_thread
+                info["num_threads"] = probe.num_threads
+                warmup_sec = min(2.0, throughput_probe_sec * 0.4)
+                t_w0 = time.monotonic()
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        info["stopped"] = True
+                        return info
+                    probe.step(steps_per_call, auto_replace=True)
+                    if stop_event is not None and stop_event.is_set():
+                        info["stopped"] = True
+                        return info
+                    if (time.monotonic() - t_w0) >= warmup_sec:
+                        break
+                steps0 = probe.steps_done
+                t0 = time.monotonic()
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        info["stopped"] = True
+                        return info
+                    probe.step(steps_per_call, auto_replace=True)
+                    if stop_event is not None and stop_event.is_set():
+                        info["stopped"] = True
+                        return info
+                    if (time.monotonic() - t0) >= throughput_probe_sec:
+                        break
+                dt = time.monotonic() - t0
+                steps_delta = probe.steps_done - steps0
+                measured_bps = (float(steps_delta) / dt) / 1e9 if dt > 0.0 else 0.0
+                info["measured_raw_bps"] = measured_bps
+                if (
+                    steps_delta <= 0
+                    or dt <= 0.0
+                    or not math.isfinite(measured_bps)
+                    or measured_bps < min_raw_bps
+                ):
+                    raise SpotGpuHealthError(
+                        f"GPU {device_id} ({probe.device_name}, {probe.num_threads}t x B={probe.batch_per_thread}) "
+                        f"measured {measured_bps:.3f} B raw steps/s over {dt:.2f}s, "
+                        f"below required --min-raw-bps {min_raw_bps:.3f} B/s"
+                    )
+        except SpotGpuHealthError:
+            raise
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise SpotGpuHealthError(f"GPU {device_id} throughput probe failed: {exc}") from exc
+    return info
 
 
 class DistributedLeaseWorker:
@@ -4002,7 +4268,7 @@ class DistributedLeaseWorker:
         worker_id: str | None = None,
         auth_token: str | None = None,
         device_id: int = 0,
-        batch_per_thread: int = 12,
+        batch_per_thread: int | None = None,
         num_threads: int | None = None,
         steps_per_call: int = DEFAULT_STEPS_PER_CALL,
         lease_seeds: int | None = None,
@@ -4011,35 +4277,35 @@ class DistributedLeaseWorker:
         spool_flush_dps: int = 64,
         spool_flush_interval_sec: float = 2.0,
         min_power_limit_watts: float | None = None,
+        min_raw_bps: float | None = None,
+        throughput_probe_sec: float = 5.0,
         engine_factory=None,
         transport=None,
         allow_insecure_http: bool = False,
     ):
-        if type(device_id) is not int or device_id < 0:
-            raise ValueError("device_id must be an int >= 0")
-        if type(batch_per_thread) is not int or batch_per_thread < 1:
-            raise ValueError("batch_per_thread must be an int >= 1")
-        if num_threads is not None and (type(num_threads) is not int or num_threads < 1):
-            raise ValueError("num_threads must be None or an int >= 1")
-        if type(steps_per_call) is not int or steps_per_call < 1:
-            raise ValueError("steps_per_call must be an int >= 1")
-        if lease_seeds is not None and (type(lease_seeds) is not int or lease_seeds < 1):
-            raise ValueError("lease_seeds must be None or an int >= 1")
-        if isinstance(checkpoint_interval_sec, bool) or not isinstance(checkpoint_interval_sec, (int, float)) or not math.isfinite(checkpoint_interval_sec) or checkpoint_interval_sec < 0:
-            raise ValueError("checkpoint_interval_sec must be finite and >= 0")
-        if isinstance(heartbeat_interval_sec, bool) or not isinstance(heartbeat_interval_sec, (int, float)) or not math.isfinite(heartbeat_interval_sec) or heartbeat_interval_sec <= 0:
-            raise ValueError("heartbeat_interval_sec must be finite and > 0")
-        if type(spool_flush_dps) is not int or spool_flush_dps < 1:
-            raise ValueError("spool_flush_dps must be an int >= 1")
-        if isinstance(spool_flush_interval_sec, bool) or not isinstance(spool_flush_interval_sec, (int, float)) or not math.isfinite(spool_flush_interval_sec) or spool_flush_interval_sec < 0:
-            raise ValueError("spool_flush_interval_sec must be finite and >= 0")
-        if min_power_limit_watts is not None and (
-            isinstance(min_power_limit_watts, bool)
-            or not isinstance(min_power_limit_watts, (int, float))
-            or not math.isfinite(min_power_limit_watts)
-            or min_power_limit_watts <= 0
-        ):
-            raise ValueError("min_power_limit_watts must be None or finite and > 0")
+        if type(device_id) is not int or not (0 <= device_id <= solver_mod.INT32_MAX):
+            raise ValueError(f"device_id must be an int in [0, {solver_mod.INT32_MAX}]")
+        (
+            ckpt_sec,
+            hb_sec,
+            flush_sec,
+            min_power_limit_watts,
+            min_raw_bps,
+            throughput_probe_sec,
+        ) = _validate_worker_config(
+            batch_per_thread=batch_per_thread,
+            num_threads=num_threads,
+            steps_per_call=steps_per_call,
+            lease_seeds=lease_seeds,
+            checkpoint_interval_sec=checkpoint_interval_sec,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            spool_flush_dps=spool_flush_dps,
+            spool_flush_interval_sec=spool_flush_interval_sec,
+            min_power_limit_watts=min_power_limit_watts,
+            min_raw_bps=min_raw_bps,
+            throughput_probe_sec=throughput_probe_sec,
+            worker_id=worker_id,
+        )
 
         self.client = CoordinatorClient(
             coordinator_url,
@@ -4055,13 +4321,17 @@ class DistributedLeaseWorker:
         self.device_id = device_id
         self.batch_per_thread = batch_per_thread
         self.num_threads = num_threads
+        self._resolved_batch_per_thread = batch_per_thread
+        self._resolved_num_threads = num_threads
         self.steps_per_call = steps_per_call
         self.lease_seeds = lease_seeds
-        self.checkpoint_interval_sec = float(checkpoint_interval_sec)
-        self.heartbeat_interval_sec = float(heartbeat_interval_sec)
+        self.checkpoint_interval_sec = ckpt_sec
+        self.heartbeat_interval_sec = hb_sec
         self.spool_flush_dps = spool_flush_dps
-        self.spool_flush_interval_sec = float(spool_flush_interval_sec)
+        self.spool_flush_interval_sec = flush_sec
         self.min_power_limit_watts = min_power_limit_watts
+        self.min_raw_bps = min_raw_bps
+        self.throughput_probe_sec = throughput_probe_sec
         self.engine_factory = engine_factory
 
         self.spooler = StoreAndForwardSpooler(self.work_dir / f"spool_gpu{device_id}", self.client)
@@ -4099,10 +4369,20 @@ class DistributedLeaseWorker:
     def _acquire_one_lease(
         self, campaign: dict | None = None, retry_transient: bool = False
     ) -> tuple[LeaseSeedAllocator | None, dict | None]:
-        est_walks = (self.num_threads or 81600) * self.batch_per_thread
         if self.lease_seeds is not None:
             req_seeds = self.lease_seeds
         else:
+            est_thr = (
+                self._resolved_num_threads
+                if self._resolved_num_threads is not None
+                else (8 if self.engine_factory is not None else 81600)
+            )
+            est_b = (
+                self._resolved_batch_per_thread
+                if self._resolved_batch_per_thread is not None
+                else (4 if self.engine_factory is not None else solver_mod.ADA_SM89_BATCH_PER_THREAD)
+            )
+            est_walks = est_thr * est_b
             req_seeds = max(est_walks * 8, 4096)
             if campaign is not None:
                 if type(campaign.get("max_lease_seeds")) is int and campaign["max_lease_seeds"] >= 1:
@@ -4369,14 +4649,28 @@ class DistributedLeaseWorker:
         q_point = (int(campaign["q_point_x_hex"], 16), int(campaign["q_point_y_hex"], 16))
         tag = bytes.fromhex(campaign["tag_hex"])
 
+        if self._stop_event.is_set():
+            return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         if self.engine_factory is None:
-            check_spot_gpu_health(
+            health = check_spot_gpu_health(
                 device_id=self.device_id,
                 w=int(campaign["w"]),
                 q_point=q_point,
                 tag=tag,
                 min_power_limit_watts=self.min_power_limit_watts,
+                min_raw_bps=self.min_raw_bps,
+                throughput_probe_sec=self.throughput_probe_sec,
+                batch_per_thread=self.batch_per_thread,
+                num_threads=self.num_threads,
+                steps_per_call=self.steps_per_call,
+                stop_event=self._stop_event,
             )
+            if health.get("batch_per_thread") is not None:
+                self._resolved_batch_per_thread = int(health["batch_per_thread"])
+            if health.get("num_threads") is not None:
+                self._resolved_num_threads = int(health["num_threads"])
+        if self._stop_event.is_set():
+            return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
         try:
             self.spooler.flush_pending()
@@ -4615,7 +4909,7 @@ class DistributedLeaseWorker:
 def parse_gpu_targets(gpus_spec: str) -> list[int]:
     spec = gpus_spec.strip().lower()
     if spec == "all":
-        n = eccp131_cuda_device_count()
+        n = solver_mod.eccp131_cuda_device_count()
         if n <= 0:
             raise RuntimeError("No CUDA devices detected (`--gpus all`)")
         return list(range(n))
@@ -4625,8 +4919,8 @@ def parse_gpu_targets(gpus_spec: str) -> list[int]:
         if not p:
             continue
         gid = int(p)
-        if gid < 0:
-            raise ValueError(f"Negative GPU index {gid}")
+        if gid < 0 or gid > solver_mod.INT32_MAX:
+            raise ValueError(f"GPU index {gid} must be in [0, {solver_mod.INT32_MAX}]")
         if gid not in ids:
             ids.append(gid)
     if not ids:
@@ -4637,6 +4931,24 @@ def parse_gpu_targets(gpus_spec: str) -> list[int]:
 def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     gpu_ids = parse_gpu_targets(args.gpus)
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
+    # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
+    _validate_worker_config(
+        batch_per_thread=args.batch_per_thread,
+        num_threads=args.num_threads,
+        steps_per_call=args.steps_per_call,
+        lease_seeds=args.lease_seeds,
+        checkpoint_interval_sec=args.checkpoint_interval_sec,
+        heartbeat_interval_sec=args.heartbeat_interval_sec,
+        min_power_limit_watts=args.min_power_limit_watts,
+        min_raw_bps=getattr(args, "min_raw_bps", None),
+        throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
+        worker_id=args.worker_id,
+    )
+    cuda_cnt = solver_mod.eccp131_cuda_device_count()
+    if cuda_cnt > 0:
+        for gid in gpu_ids:
+            if gid >= cuda_cnt:
+                raise ValueError(f"Requested CUDA device {gid} out of range (only {cuda_cnt} visible GPU(s))")
 
     if len(gpu_ids) == 1:
         worker = DistributedLeaseWorker(
@@ -4652,6 +4964,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             checkpoint_interval_sec=args.checkpoint_interval_sec,
             heartbeat_interval_sec=args.heartbeat_interval_sec,
             min_power_limit_watts=args.min_power_limit_watts,
+            min_raw_bps=getattr(args, "min_raw_bps", None),
+            throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
             allow_insecure_http=args.allow_insecure_http,
         )
 
@@ -4660,7 +4974,11 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
 
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
-        res = worker.run(release_on_stop=args.release_on_stop)
+        try:
+            res = worker.run(release_on_stop=args.release_on_stop)
+        except SpotGpuHealthError as exc:
+            print(f"[eccp131] GPU health check failed: {exc}", file=sys.stderr, flush=True)
+            return EXIT_CODE_GPU_HEALTH_FAILED
         print(json.dumps(res), flush=True)
         return 0 if (res.get("solved") or res.get("stopped")) else 2
 
@@ -4668,6 +4986,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     procs: dict[int, subprocess.Popen] = {}
     stopping = False
     forced_kill = False
+    health_failed = False
     child_env = dict(os.environ)
     # Strip any operator admin secret before spawning worker child processes
     child_env.pop("ECCP131_ADMIN_TOKEN", None)
@@ -4695,8 +5014,6 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             str(gid),
             "--worker-id",
             wid,
-            "--batch-per-thread",
-            str(args.batch_per_thread),
             "--steps-per-call",
             str(args.steps_per_call),
             "--checkpoint-interval-sec",
@@ -4704,12 +5021,18 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             "--heartbeat-interval-sec",
             str(args.heartbeat_interval_sec),
         ]
+        if args.batch_per_thread is not None:
+            cmd.extend(["--batch-per-thread", str(args.batch_per_thread)])
         if args.num_threads is not None:
             cmd.extend(["--num-threads", str(args.num_threads)])
         if args.lease_seeds is not None:
             cmd.extend(["--lease-seeds", str(args.lease_seeds)])
         if args.min_power_limit_watts is not None:
             cmd.extend(["--min-power-limit-watts", str(args.min_power_limit_watts)])
+        min_raw_bps = getattr(args, "min_raw_bps", None)
+        if min_raw_bps is not None:
+            cmd.extend(["--min-raw-bps", str(min_raw_bps)])
+            cmd.extend(["--throughput-probe-sec", str(getattr(args, "throughput_probe_sec", 5.0))])
         if args.release_on_stop:
             cmd.append("--release-on-stop")
         if args.allow_insecure_http:
@@ -4750,8 +5073,19 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             if solved_now:
                 _forward_stop(signal.SIGTERM, None)
                 break
-            for gid, proc in list(procs.items()):
-                rc = proc.poll()
+            polled = {gid: proc.poll() for gid, proc in list(procs.items())}
+            failed_gids = [gid for gid, rc in polled.items() if rc == EXIT_CODE_GPU_HEALTH_FAILED]
+            if failed_gids and not stopping:
+                health_failed = True
+                print(
+                    f"[eccp131] GPU {failed_gids[0]} failed startup health/throughput check "
+                    f"(exit {EXIT_CODE_GPU_HEALTH_FAILED}); stopping node",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _forward_stop(signal.SIGTERM, None)
+                break
+            for gid, rc in polled.items():
                 if rc is not None and not stopping:
                     if rc == 0:
                         try:
@@ -4790,6 +5124,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
                     proc.wait(timeout=2.0)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+    if health_failed:
+        return EXIT_CODE_GPU_HEALTH_FAILED
     return 1 if forced_kill else 0
 
 
@@ -4882,13 +5218,15 @@ def main(argv: list[str] | None = None) -> int:
     ap_w.add_argument("--gpus", default="all", help="Comma-separated CUDA device IDs or 'all' (default: all)")
     ap_w.add_argument("--worker-id", default=None, help="Worker identifier prefix (default: <hostname>-gpu<id>)")
     ap_w.add_argument("--auth-token", default=None, help="Bearer token for private fleet authentication (or set ECCP131_AUTH_TOKEN)")
-    ap_w.add_argument("--batch-per-thread", type=int, default=12, help="Walks per GPU walker thread (default: 12)")
+    ap_w.add_argument("--batch-per-thread", type=int, default=None, help="Walks per GPU walker thread (default: auto by GPU arch — 12 on Blackwell sm_120, 16 on Ada sm_89, 12 otherwise)")
     ap_w.add_argument("--num-threads", type=int, default=None, help="Override GPU walker thread count")
     ap_w.add_argument("--steps-per-call", type=int, default=DEFAULT_STEPS_PER_CALL, help=f"Steps per GPU launch batch (default: {DEFAULT_STEPS_PER_CALL})")
     ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")
     ap_w.add_argument("--checkpoint-interval-sec", type=float, default=300.0, help="Rolling GPU slot checkpoint interval in seconds (default: 300)")
     ap_w.add_argument("--heartbeat-interval-sec", type=float, default=60.0, help="Coordinator lease heartbeat interval in seconds (default: 60)")
     ap_w.add_argument("--min-power-limit-watts", type=float, default=None, help="Require GPU power limit >= watts at boot (e.g. 580 for 600W RTX 5090)")
+    ap_w.add_argument("--min-raw-bps", type=float, default=None, help="Require full-GPU sustained raw throughput >= billions of steps/sec at boot (e.g. 32.0 for RTX 5090, 13.0 for RTX 5070 Ti; exits 78 on failure)")
+    ap_w.add_argument("--throughput-probe-sec", type=float, default=5.0, help="Timed full-GPU throughput probe duration in seconds when --min-raw-bps is set (default: 5.0)")
     ap_w.add_argument("--release-on-stop", action="store_true", help="Release unused lease seeds to coordinator on stop instead of saving for local resume")
     ap_w.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// coordinator URLs on trusted private WireGuard/VPC links")
 
