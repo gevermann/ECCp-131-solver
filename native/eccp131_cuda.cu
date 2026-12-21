@@ -3795,6 +3795,60 @@ uint32_t eccp131_cuda_recommended_threads(void) {
     return eccp131_cuda_recommended_threads_for_device(-1);
 }
 
+/* Compute capability encoded as major*10 + minor (e.g. 120 for sm_120, 89 for sm_89, 86 for sm_86),
+ * or 0 on invalid/unavailable device (or unsupported minor >= 10). */
+uint32_t eccp131_cuda_device_compute_cap(int device_id) {
+    if (device_id < -1) return 0u;
+    int count = eccp131_cuda_device_count();
+    if (count <= 0) return 0u;
+    int dev = device_id;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            dev = 0;
+        }
+    }
+    if (dev < 0 || dev >= count) return 0u;
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0u;
+    }
+    if (prop.major <= 0 || prop.minor < 0 || prop.minor >= 10) return 0u;
+    return (uint32_t)(prop.major * 10 + prop.minor);
+}
+
+/* Empirically optimal WarpSpec 15+1 M=3 batch size B by GPU architecture:
+ * - Blackwell (sm_120+): B=12 (native 64-bit Pornin XGCD finishes ahead of 15 walker warps)
+ * - Ada Lovelace (sm_89): B=16 (+4.7% on RTX 4090 by amortizing inverter warp across 16 walks;
+ *   working set fits comfortably in Ada's 32-72 MB L2 cache)
+ * - Other architectures / fallback: B=12
+ */
+uint32_t eccp131_cuda_recommended_batch_for_device(int device_id) {
+    if (device_id < -1) return 0u;
+    int count = eccp131_cuda_device_count();
+    if (count <= 0) return (device_id <= 0) ? 12u : 0u;
+    int dev = device_id;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            dev = 0;
+        }
+    }
+    if (dev < 0 || dev >= count) return 0u;
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 12u;
+    }
+    if (prop.major <= 0 || prop.minor < 0) return 12u;
+    return (prop.major == 8 && prop.minor == 9) ? 16u : 12u;
+}
+
+uint32_t eccp131_cuda_recommended_batch(void) {
+    return eccp131_cuda_recommended_batch_for_device(-1);
+}
+
 void *eccp131_cuda_create_on_device(
     const EccP131Params *params,
     const TableEntry131 *table,

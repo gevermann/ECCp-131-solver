@@ -1,0 +1,138 @@
+# Author-Measured Multi-GPU Benchmark & Spot-Market Arbitrage Log
+# (main 3f2ef68 / PR #6, CUDA ABI v11 / CPU ABI v6, CUDA 13.3.73)
+#
+# Walk config : TABLE_LEN=256, SNAP_MASK=1023, SNAP_WINDOW=8, DEFAULT_STEPS_PER_CALL=4096
+# Container   : nvidia/cuda:13.3.1-devel-ubuntu26.04 (nvcc V13.3.73, python3 -O)
+# Protocol    : Bit-exact GPU vs C11 replay parity check (PASS on all 7 GPUs), followed by
+#               20s steady-state sweep across B in {8, 10, 12, 14, 16} at w=28 plus w=30 at
+#               best B with background nvidia-smi telemetry (0.5s polling). RTX 5090 reference
+#               from PR #6 Track A + sustained 600 W soak on the identical kernel (main 3f2ef68).
+
+====================================================================================================
+1. EMPIRICAL SINGLE-GPU LEADERBOARD (7 MEASURED GPUs, 3 ARCHITECTURES)
+====================================================================================================
+GPU                        Arch    SMs    L2  B*  w=28 B/s   Equiv   w=30 B/s  B/s/SM   Watts   Mst/J
+----------------------------------------------------------------------------------------------------
+RTX 5090 (PR #6, 600W)     sm_120  170   96M  12    34.211  48.382    34.40*   0.2012  600.0W   57.02
+RTX 5080                   sm_120   84   64M  12    17.451  24.679    17.592   0.2077  359.9W   48.48
+RTX 5070 Ti                sm_120   70   48M  12    13.806  19.525    13.917   0.1972  229.2W   60.23
+RTX 5070                   sm_120   48   48M  12    10.243  14.486    10.352   0.2134  232.9W   43.98
+RTX 5060 Ti                sm_120   36   32M  12     7.518  10.633     7.599   0.2088  165.3W   45.48
+RTX 4090                   sm_89   128   72M  16    20.553  29.066    20.688   0.1606  448.7W   45.80
+RTX 3090 (measured host**) sm_86    82    6M  10     4.163   5.888     3.241   0.0508  235.5W   17.68
+RTX 3090 (unthrottled***)  sm_86    82    6M  12     8.689  12.289     8.73*   0.1060  350.0W   24.83
+
+Notes:
+  *   RTX 5090 sustained 600W soak on main 3f2ef68 = 34.135 B raw/s (48.274 B equiv/s, 600.0W,
+      71.5C, 2,676.7 MHz); Track A 30s bench = 34.211 B raw/s (600.01W, 2,688.1 MHz, 0.0749
+      Msteps/MHz/SM). w=30 rate scaled by verified +0.55% w=30 ratio.
+  **  Rented Vast.ai RTX 3090 (host 135723, driver 620.70.10) reported full 350W power limit yet
+      throttled to 691-885 MHz under SW Thermal Slowdown (71C core / hot-spot; nvidia-smi counters
+      showed 25.2 hours of SW Thermal Slowdown). This motivated adding `--min-raw-bps` to
+      eccp131_cluster.py rather than relying solely on `--min-power-limit-watts`.
+  *** Unthrottled RTX 3090 upper bound computed from its clock-invariant measured B=12 IPC
+      (4.868 Msteps/MHz = 0.0594 Msteps/MHz/SM, -20.7% vs sm_120 due to 6 MB L2 spilling 3x to
+      GDDR6X) multiplied by 1,785 MHz stock sustained boost clock.
+
+Key Architectural Findings:
+  1. Blackwell (sm_120) vs Ada (sm_89) optimal batch size:
+     - On ALL 5 Blackwell GPUs (5090, 5080, 5070 Ti, 5070, 5060 Ti), B=12 is strictly optimal.
+       Native sm_120 64-bit integer instructions (IMNMX.U64/SEL.64/IADD.64) accelerate the Pornin
+       2020 binary XGCD inverter warp enough that it finishes before the 15 walker warps at B=12.
+     - On Ada (sm_89, RTX 4090), B=16 beats B=12 by +4.7% (20.553 vs 19.628 B/s; 2,532 MHz,
+       0.0634 Msteps/MHz/SM, 37.5 MB hot L2 < 72 MB L2) because amortizing the non-Blackwell
+       inverter warp across 16 walks eliminates walker idle stalls.
+     - eccp131_solver.py and eccp131_cuda.cu now auto-select B=12 on sm_120 and B=16 on sm_89.
+  2. Energy efficiency champion:
+     - RTX 5070 Ti draws only 229.2 W out of its 300 W TDP (62.0 C), achieving 60.23 Msteps/J
+       (85.17 Meq/J) — beating 600 W RTX 5090 (57.02 Msteps/J) by +5.6% out of the box.
+  3. L2 residency:
+     - Working set is 7.9-18.5 MB across mid-tier Blackwell (32-64 MB L2) and 37.5 MB on RTX 4090
+       (72 MB L2) — 100% L2-resident. RTX 3090 (6 MB L2) overflows 2.5-3x into GDDR6X.
+
+====================================================================================================
+2. FULL PER-GPU SWEEP LOGS (CUDA 13.3.73, k=4096, w=28 & w=30)
+====================================================================================================
+
+--- NVIDIA GeForce RTX 5080 (sm_120, 84 SMs, 64 MB L2, 16 GB, 360 W TDP, driver 615.71.09) ---
+  [PARITY] PASS (rec_thr=40320, is_warpspec=True)
+  w=28 B= 8 (40320t = 322,560 walks, L2=12.30 MB, ws=False):  7.900 B/s (11.172 equiv) | 99.3635% | 274.09 W | 68.8 C | 28.82 Mst/J
+  w=28 B=10 (40320t = 403,200 walks, L2=15.38 MB, ws=True ): 16.612 B/s (23.493 equiv) | 99.9992% | 360.01 W | 78.0 C | 46.14 Mst/J
+  w=28 B=12 (40320t = 483,840 walks, L2=18.46 MB, ws=True ): 17.451 B/s (24.679 equiv) | 99.9992% | 359.94 W | 78.5 C | 48.48 Mst/J
+  w=28 B=14 (40320t = 564,480 walks, L2=21.53 MB, ws=True ): 17.306 B/s (24.474 equiv) | 99.9992% | 359.98 W | 78.9 C | 48.08 Mst/J
+  w=28 B=16 (40320t = 645,120 walks, L2=24.61 MB, ws=True ): 17.062 B/s (24.130 equiv) | 99.9992% | 359.92 W | 79.0 C | 47.41 Mst/J
+  w=30 B=12 (40320t = 483,840 walks, L2=18.46 MB, ws=True ): 17.592 B/s (24.879 equiv) | 99.9998% | 360.00 W | 79.5 C | 48.87 Mst/J
+
+--- NVIDIA GeForce RTX 5070 Ti (sm_120, 70 SMs, 48 MB L2, 16 GB, 300 W TDP, driver 620.73.04) ---
+  [PARITY] PASS (rec_thr=33600, is_warpspec=True)
+  w=28 B= 8 (33600t = 268,800 walks, L2=10.25 MB, ws=False):  6.159 B/s ( 8.711 equiv) | 99.3572% | 162.98 W | 44.2 C | 37.79 Mst/J
+  w=28 B=10 (33600t = 336,000 walks, L2=12.82 MB, ws=True ): 13.028 B/s (18.424 equiv) | 99.9992% | 216.21 W | 55.1 C | 60.26 Mst/J
+  w=28 B=12 (33600t = 403,200 walks, L2=15.38 MB, ws=True ): 13.806 B/s (19.525 equiv) | 99.9992% | 229.24 W | 62.0 C | 60.23 Mst/J
+  w=28 B=14 (33600t = 470,400 walks, L2=17.94 MB, ws=True ): 13.725 B/s (19.411 equiv) | 99.9992% | 230.05 W | 62.9 C | 59.66 Mst/J
+  w=28 B=16 (33600t = 537,600 walks, L2=20.51 MB, ws=True ): 13.563 B/s (19.180 equiv) | 99.9993% | 233.57 W | 63.8 C | 58.07 Mst/J
+  w=30 B=12 (33600t = 403,200 walks, L2=15.38 MB, ws=True ): 13.917 B/s (19.682 equiv) | 99.9998% | 231.82 W | 64.1 C | 60.03 Mst/J
+
+--- NVIDIA GeForce RTX 5070 (sm_120, 48 SMs, 48 MB L2, 12 GB, 250 W TDP, driver 615.71.09) ---
+  [PARITY] PASS (rec_thr=23040, is_warpspec=True)
+  w=28 B= 8 (23040t = 184,320 walks, L2= 7.03 MB, ws=False):  4.588 B/s ( 6.489 equiv) | 99.3632% | 164.23 W | 58.2 C | 27.94 Mst/J
+  w=28 B=10 (23040t = 230,400 walks, L2= 8.79 MB, ws=True ):  9.567 B/s (13.530 equiv) | 99.9993% | 220.08 W | 64.0 C | 43.47 Mst/J
+  w=28 B=12 (23040t = 276,480 walks, L2=10.55 MB, ws=True ): 10.243 B/s (14.486 equiv) | 99.9993% | 232.93 W | 64.8 C | 43.98 Mst/J
+  w=28 B=14 (23040t = 322,560 walks, L2=12.30 MB, ws=True ): 10.159 B/s (14.367 equiv) | 99.9992% | 234.31 W | 64.8 C | 43.36 Mst/J
+  w=28 B=16 (23040t = 368,640 walks, L2=14.06 MB, ws=True ): 10.043 B/s (14.203 equiv) | 99.9993% | 235.27 W | 65.0 C | 42.69 Mst/J
+  w=30 B=12 (23040t = 276,480 walks, L2=10.55 MB, ws=True ): 10.352 B/s (14.639 equiv) | 99.9998% | 235.97 W | 65.5 C | 43.87 Mst/J
+
+--- NVIDIA GeForce RTX 5060 Ti (sm_120, 36 SMs, 32 MB L2, 8 GB, 180 W TDP, driver 610.57.04) ---
+  [PARITY] PASS (rec_thr=17280, is_warpspec=True)
+  w=28 B= 8 (17280t = 138,240 walks, L2= 5.27 MB, ws=False):  3.387 B/s ( 4.790 equiv) | 99.3655% | 115.70 W | 50.3 C | 29.28 Mst/J
+  w=28 B=10 (17280t = 172,800 walks, L2= 6.59 MB, ws=True ):  7.039 B/s ( 9.954 equiv) | 99.9993% | 154.35 W | 63.4 C | 45.60 Mst/J
+  w=28 B=12 (17280t = 207,360 walks, L2= 7.91 MB, ws=True ):  7.518 B/s (10.633 equiv) | 99.9993% | 165.33 W | 70.7 C | 45.48 Mst/J
+  w=28 B=14 (17280t = 241,920 walks, L2= 9.23 MB, ws=True ):  7.474 B/s (10.570 equiv) | 99.9993% | 166.95 W | 73.1 C | 44.77 Mst/J
+  w=28 B=16 (17280t = 276,480 walks, L2=10.55 MB, ws=True ):  7.372 B/s (10.425 equiv) | 99.9992% | 167.82 W | 73.8 C | 43.92 Mst/J
+  w=30 B=12 (17280t = 207,360 walks, L2= 7.91 MB, ws=True ):  7.599 B/s (10.746 equiv) | 99.9998% | 168.89 W | 75.2 C | 44.99 Mst/J
+
+--- NVIDIA GeForce RTX 4090 (sm_89, 128 SMs, 72 MB L2, 24 GB, 450 W TDP, driver 610.57.04) ---
+  [PARITY] PASS (rec_thr=61440, is_warpspec=True)
+  w=28 B= 8 (61440t = 491,520 walks, L2=18.75 MB, ws=False):  9.936 B/s (14.051 equiv) | 99.3446% | 384.51 W | 52.2 C | 2680.5 MHz | 25.84 Mst/J
+  w=28 B=10 (61440t = 614,400 walks, L2=23.44 MB, ws=True ): 19.052 B/s (26.943 equiv) | 99.9992% | 448.32 W | 57.0 C | 2640.0 MHz | 42.50 Mst/J
+  w=28 B=12 (61440t = 737,280 walks, L2=28.12 MB, ws=True ): 19.628 B/s (27.758 equiv) | 99.9993% | 448.35 W | 58.5 C | 2615.2 MHz | 43.78 Mst/J
+  w=28 B=14 (61440t = 860,160 walks, L2=32.81 MB, ws=True ): 20.469 B/s (28.948 equiv) | 99.9992% | 449.74 W | 58.3 C | 2561.4 MHz | 45.51 Mst/J
+  w=28 B=16 (61440t = 983,040 walks, L2=37.50 MB, ws=True ): 20.553 B/s (29.066 equiv) | 99.9992% | 448.74 W | 58.1 C | 2532.0 MHz | 45.80 Mst/J
+  w=30 B=16 (61440t = 983,040 walks, L2=37.50 MB, ws=True ): 20.688 B/s (29.257 equiv) | 99.9998% | 449.06 W | 58.2 C | 2528.2 MHz | 46.07 Mst/J
+
+--- NVIDIA GeForce RTX 3090 (sm_86, 82 SMs, 6 MB L2, 24 GB, 350 W TDP, driver 620.70.10; SW Thermal Slowdown host) ---
+  [PARITY] PASS (rec_thr=39360, is_warpspec=True)
+  w=28 B= 8 (39360t = 314,880 walks, L2=12.01 MB, ws=False):  3.077 B/s ( 4.352 equiv) | 99.2658% | 245.76 W | 69.9 C | 1294.5 MHz | 12.52 Mst/J | 2.377 Mst/MHz
+  w=28 B=10 (39360t = 393,600 walks, L2=15.01 MB, ws=True ):  4.163 B/s ( 5.888 equiv) | 99.9993% | 235.49 W | 70.5 C |  885.0 MHz | 17.68 Mst/J | 4.705 Mst/MHz
+  w=28 B=12 (39360t = 472,320 walks, L2=18.02 MB, ws=True ):  3.786 B/s ( 5.354 equiv) | 99.9992% | 224.55 W | 70.7 C |  777.8 MHz | 16.86 Mst/J | 4.868 Mst/MHz
+  w=28 B=14 (39360t = 551,040 walks, L2=21.02 MB, ws=True ):  3.760 B/s ( 5.317 equiv) | 99.9992% | 222.03 W | 70.9 C |  786.8 MHz | 16.93 Mst/J | 4.779 Mst/MHz
+  w=28 B=16 (39360t = 629,760 walks, L2=24.02 MB, ws=True ):  3.545 B/s ( 5.014 equiv) | 99.9993% | 219.24 W | 71.0 C |  816.8 MHz | 16.17 Mst/J | 4.341 Mst/MHz
+  w=30 B=10 (39360t = 393,600 walks, L2=15.01 MB, ws=True ):  3.241 B/s ( 4.583 equiv) | 99.9998% | 214.15 W | 71.0 C |  690.8 MHz | 15.13 Mst/J | 4.692 Mst/MHz
+
+====================================================================================================
+3. VAST.AI DEDUPLICATED SPOT MARKET SNAPSHOT & HETEROGENEOUS FLEET ARBITRAGE (2026-12-21)
+====================================================================================================
+All prices deduplicated per physical machine_id and all-in ($/GPU-hr including default storage).
+Ideal birthday core: 3.48911e19 unique negation-map steps; campaign USD columns add measured
+cycle-spin (~0.2%) and w=28 DP detection tail (~0.75%) via nanoclimb/cost_model.py.
+
+GPU            Src    B/s  Spot GPUs   Min$   P25$   P50$ | Camp@Min  Camp@P25  Camp@P50  Elec@.10
+---------------------------------------------------------------------------------------------------
+RTX 5070       MEAS 10.24         42 $0.081 $0.094 $0.107 |   $77.1k    $89.0k   $102.0k    $22.1k
+RTX 5070 Ti    MEAS 13.81         69 $0.110 $0.136 $0.156 |   $77.8k    $95.7k   $110.1k    $16.2k
+RTX 5080       MEAS 17.45        101 $0.134 $0.174 $0.194 |   $75.1k    $97.2k   $108.2k    $20.1k
+RTX 5060 Ti    MEAS  7.52        130 $0.062 $0.080 $0.102 |   $80.0k   $104.1k   $131.4k    $21.4k
+RTX 5090       MEAS 34.21        418 $0.212 $0.427 $0.560 |   $60.6k   $122.2k   $160.2k    $17.2k
+RTX 4090       MEAS 20.55        488 $0.188 $0.300 $0.374 |   $89.4k   $142.9k   $177.9k    $21.4k
+RTX 3090***    MEAS  8.69        112 $0.071 $0.133 $0.150 |   $80.0k   $149.7k   $167.9k    $39.3k
+
+Head-to-Head (Measured GPUs Only, Deduplicated Live Verified Spot Supply):
+  Target Timeline | RTX 5090-Only Fleet | Multi-GPU Arbitrage Fleet | Savings
+  -------------------------------------------------------------------------------
+   30 days        | $158.2k (400 GPUs)  | $120.1k (657 GPUs)        | -$38.1k (-24.1%)
+   45 days        | $132.6k (263 GPUs)  | $109.2k (470 GPUs)        | -$23.5k (-17.7%)
+   60 days        | $122.2k (198 GPUs)  | $103.5k (343 GPUs)        | -$18.7k (-15.3%)
+   90 days        | $110.7k (132 GPUs)  |  $97.2k (242 GPUs)        | -$13.4k (-12.2%)
+  180 days        | $100.3k ( 73 GPUs)  |  $89.9k (139 GPUs)        | -$10.3k (-10.3%)
+
+Run `python3 benchmarks/spot_bid_calculator.py` (optionally with `--offers-json <vastai.json>`)
+to recompute exact per-GPU max all-in spot bid ceilings and live fleet mixes on current pricing.

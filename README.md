@@ -4,11 +4,13 @@ High-throughput NVIDIA CUDA Pollard's rho engine, C11 CPU walk replayer, and mul
 
 > **Research scope:** Certicom ECCp-131 remains unsolved. This repository provides an open-source single-GPU and multi-GPU walk engine, benchmark harness, live walk-slot and distinguished-point checkpointing, deterministic CPU collision replayer, and distributed coordinator/worker daemon; it does not contain a solution to the challenge.
 
-## Author-Measured Performance (NVIDIA GeForce RTX 5090, `sm_120`)
+## Author-Measured Performance (7 NVIDIA GPUs: Blackwell `sm_120`, Ada `sm_89`, Ampere `sm_86`)
 
-Measured on verified RTX 5090 instances (`CUDA 13.3.73`, `python3 -O`, CUDA ABI v11 / CPU ABI v6, `SNAP_MASK = 1023`, `SNAP_WINDOW = 8`, `DEFAULT_STEPS_PER_CALL = 4096`). Raw per-minute logs, A/B ablations, power-efficiency measurements, sanitizer output, and 2-GPU coordinator soak logs are archived in [benchmarks/rtx5090_600w_soak.txt](benchmarks/rtx5090_600w_soak.txt) and [benchmarks/soak_600w.py](benchmarks/soak_600w.py):
+Measured on verified GPUs (`CUDA 13.3.73`, `python3 -O`, CUDA ABI v11 / CPU ABI v6, `SNAP_MASK = 1023`, `SNAP_WINDOW = 8`, `DEFAULT_STEPS_PER_CALL = 4096`). Raw logs, A/B ablations, sanitizer output, 7-GPU sweep logs, and a reproducible Vast.ai spot bid-ceiling calculator are archived in [benchmarks/rtx5090_600w_soak.txt](benchmarks/rtx5090_600w_soak.txt), [benchmarks/multi_gpu_arbitrage.txt](benchmarks/multi_gpu_arbitrage.txt), [benchmarks/soak_600w.py](benchmarks/soak_600w.py), and [benchmarks/spot_bid_calculator.py](benchmarks/spot_bid_calculator.py):
 
-- **Sustained 10-minute end-to-end production soak @ 600 W (`w = 28` default, `B = 12`, 5-minute thermal pre-warm + 5-minute timed steady-state window):**
+- **Current `main` (PR #6) NVIDIA GeForce RTX 5090 @ 600 W (`w = 28` default, `B = 12`, `979,200` walks):**
+  - **34.21 billion raw steps/s** (`34.211 B/s`, **48.38 billion equiv plain steps/s** with the $\sqrt{2}$ negation-map speedup) in Track A steady-state evaluation (`600.01 W`, `2,688 MHz`, `57.02 Msteps/J`, `active = 99.999%`, `0` register spills, `compute-sanitizer` clean) and **34.14 billion raw steps/s** (`34.135 B/s`, `48.27 B equiv/s`, `600.0 W`, `71.5 °C`, `2,677 MHz`) in sustained 600 W production soak — **`+3.6%`** faster than the PR #5 baseline below (`283.9k` ideal GPU-hours expected / `266.7k` median).
+- **Sustained 10-minute end-to-end production soak @ 600 W (PR #5 baseline, `w = 28`, `B = 12`, 5-minute thermal pre-warm + 5-minute timed window):**
   - **33.01 billion raw steps/s** (`33.012 B/s`, **46.69 billion equiv plain steps/s** with the $\sqrt{2}$ negation-map speedup) at `81,600` threads × `B = 12` (`979,200` genuine distinct `derive_start(t)` walks initialized on-GPU in `1.48 s`, stepped via phase-locked split Fast/Snap `EccP131CudaSolver.step(4096, auto_replace=True)` + `AsyncDpSink` 52-byte CRC-checked binary `.dpbin` persistence + on-GPU Shamir DP refills + on-GPU phase-locked cycle escape & catch-up; excludes initial `1.48 s` walk boot, DP collision matching, and post-window `79.0 ms` live `59.77 MiB` walk-slot checkpoint save / `252.3 ms` curve-validated load).
   - **Steady-state telemetry:** `avg 600.00 W` (`598.9–600.8 W`), `67.7 °C` (`66–68 °C`), `2,637 MHz` average SM clock (`2,632–2,647 MHz`), `12.517 Msteps/s/MHz`, `55.02 Msteps/J` (`77.81 Meq/J`), `active = 99.9993%`, `±0.03%` normalized 60 s half-range (`33.003–33.020 B/s`) across `9.91 trillion` measured raw steps (`72,865` binary `.dpbin` DPs = `3.61 MiB` verified on disk; `38.12M` cycle escapes in the 5-minute window; zero global prefix L2 traffic and `39.2 MB` hot L2 footprint).
 - **End-to-end `--bench` configuration sweep @ 600 W (`w = 28` default, `--warmup-seconds 20 --seconds 30`):**
@@ -30,7 +32,24 @@ Measured on verified RTX 5090 instances (`CUDA 13.3.73`, `python3 -O`, CUDA ABI 
 | **400 W** *(PR #4)* | `B = 12` | `24.55 B/s` | `34.72 B/s` | `2,136 MHz` | `61.37 Msteps/J` (`86.79 Meq/J`) | Pre-Pornin reference curve |
 | **450.1 W** *(PR #4)* | `B = 14` | `28.15 B/s` | `39.81 B/s` | `2,368 MHz` | **`62.54 Msteps/J` (`88.45 Meq/J`)** | Pre-Pornin efficiency peak |
 | **550 W** *(PR #4)* | `B = 14` | `31.26 B/s` | `44.20 B/s` | `2,623 MHz` | `56.83 Msteps/J` (`80.37 Meq/J`) | Pre-Pornin reference curve |
-| **600 W** *(current)* | `B = 12` | **`33.01 B/s`** | **`46.69 B/s`** | `2,637 MHz` | `55.02 Msteps/J` (`77.81 Meq/J`) | **`+4.6%` speed & `+4.6%` perf/W vs PR #4 600 W** |
+| **600 W** *(PR #5)* | `B = 12` | `33.01 B/s` | `46.69 B/s` | `2,637 MHz` | `55.02 Msteps/J` (`77.81 Meq/J`) | `+4.6%` speed vs PR #4 600 W |
+| **600 W** *(current `main`)* | `B = 12` | **`34.21 B/s`** | **`48.38 B/s`** | `2,688 MHz` | **`57.02 Msteps/J` (`80.64 Meq/J`)** | **`+3.6%` speed & `+3.6%` perf/W vs PR #5 (`34.14 B/s` soak)** |
+
+### Multi-GPU Empirical Benchmarks & Spot-Market Arbitrage (`main`, `CUDA 13.3.73`)
+
+Measured across 7 verified NVIDIA GPUs ([benchmarks/multi_gpu_arbitrage.txt](benchmarks/multi_gpu_arbitrage.txt)). `EccP131CudaSolver` and `eccp131_cluster.py worker` auto-select the empirically optimal batch size by SM architecture (`B = 12` on Blackwell `sm_120`, `B = 16` on Ada `sm_89` for `+4.7%` free speedup on RTX 4090). Because AI/LLM renters pay a 20–35% VRAM premium for 24–32 GB GPUs while ECCp-131 fits in 8–38 MB of L2, blending mid-tier Blackwell cards (`5070` / `5070 Ti` / `5080` / `5060 Ti`) with distressed-spot `5090`/`4090` cuts a 30-to-90-day Vast.ai spot campaign by **`12–24%` (`-$13k` to `-$38k`)** versus a 5090-only fleet:
+
+| GPU | Arch | SMs | L2 | Auto `B` | `w = 28` Raw B/s | `w = 30` Raw B/s | Avg Power | Efficiency (`Mst/J`) | Max Bid @ `$85k` | Max Bid @ `$95k` | Elec @ `$0.10/kWh` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **RTX 5090** | `sm_120` | 170 | 96 MB | `12` | **34.21** | ~34.40 | 600.0 W | 57.02 | `$0.297/hr` | `$0.332/hr` | `$17.2k` |
+| **RTX 4090** | `sm_89` | 128 | 72 MB | **`16`** | **20.55** | 20.69 | 448.7 W | 45.80 | `$0.179/hr` | `$0.200/hr` | `$21.4k` |
+| **RTX 5080** | `sm_120` | 84 | 64 MB | `12` | **17.45** | 17.59 | 359.9 W | 48.48 | `$0.152/hr` | `$0.170/hr` | `$20.1k` |
+| **RTX 5070 Ti** | `sm_120` | 70 | 48 MB | `12` | **13.81** | 13.92 | **229.2 W** | **60.23** | `$0.120/hr` | `$0.135/hr` | **`$16.2k`** |
+| **RTX 5070** | `sm_120` | 48 | 48 MB | `12` | **10.24** | 10.35 | 232.9 W | 43.98 | `$0.089/hr` | `$0.100/hr` | `$22.1k` |
+| **RTX 5060 Ti** | `sm_120` | 36 | 32 MB | `12` | **7.52** | 7.60 | 165.3 W | 45.48 | `$0.066/hr` | `$0.073/hr` | `$21.4k` |
+| **RTX 3090** *(unthrottled†)* | `sm_86` | 82 | 6 MB | `12` | ~8.69† | ~8.73† | 350.0 W | ~24.8† | `$0.076/hr` | `$0.085/hr` | `$39.3k` |
+
+*(†RTX 3090 overflows its 6 MB L2 by `2.5–3×` and aged spot hosts frequently throttle under `SW Thermal Slowdown` despite reporting 350 W TDP; pass `--min-raw-bps` to `eccp131_cluster.py worker` to fail fast with exit code `78` before leasing work. Recompute live bid ceilings and deduplicated Vast.ai fleet plans anytime via `python3 benchmarks/spot_bid_calculator.py --offers-json <offers.json>`.)*
 
 ### Theoretical Multi-GPU Campaign Projections (Extrapolated from 33.01 B raw steps/s @ 600 W)
 
@@ -75,7 +94,7 @@ The figures below are **analytical projections** ($n \approx 1.550 \times 10^{39
 
 - **256-shard C11 LSD-radix collision engine (`RadixDpStore`):** Validates incoming `52 B` `.dpbin` batches in C11 (`eccp131_verify_dpbin_batch`: upper 26 bits of IEEE CRC-32, lease seed bounds, step bounds, `< p`, canonical even Montgomery `y_m`, Weierstrass curve membership, and `w`-mask), `fsync`-appends lossless records to `archive.dpbin`, probes a fixed `16 MiB` (`1,048,576`-slot) 4-way set-associative hot collision cache in steady-state RAM, and indexes `80`-bit `x_m >> w` fingerprints + `48`-bit record IDs (`16 B`/entry) across 256 NVMe shard files (`shards/shard_00.idx`..`shard_ff.idx`). Dirty shards compact on a geometric LSM growth schedule (`Theta(N log N)` total disk writes; `2 × single-shard size` transient buffer during compaction, e.g. `~4.1 GB` peak at the end of a full `32.5B`-DP `w = 30` campaign) via non-recursive 16-pass C11 LSD radix sort (`eccp131_sort_and_scan_shard`), and candidate pairs are replay-verified on a lock-free background worker thread (`pread` + cancelable `eccp131_cpu_audit_dp_walk`), writing any recovered discrete log to `0o600` `solution.json`.
 - **Dual-mode security (private fleet + public crowdsourced contributors):** Separates worker principals strictly by trust domain (`trusted:<id>` vs. `public:<id>`) with dedicated lease pools and reserved authenticated handler concurrency (cap unauthenticated requests to half of `CoordinatorHTTPServer` worker threads so public Sybil traffic cannot ban private principals or exhaust private-fleet lease quotas; front public deployments with reverse-proxy per-IP connection/rate limiting to protect raw TCP accept slots, and pass `--trust-proxy-headers` behind a local TLS reverse proxy so per-IP public lease quotas use forwarded client IPs rather than `127.0.0.1`). Leases carry unguessable per-lease capability tokens (stored SHA-256-hashed on the coordinator in `coordinator_state.json`; worker local `0o600` spool/resume metadata files in `--work-dir` retain active lease capability tokens for retry/resume, so `--data-dir` and `--work-dir` should live in `0700` directories outside the Git checkout and public backups). All remote workers and `status` clients require `https://` by default (refusing HTTP redirects to prevent credential/capability leakage or TLS downgrade; terminate TLS via Caddy/Nginx/Cloudflare Tunnel in front of `--host 127.0.0.1`), and `solution_hex` is exposed over HTTP `GET /api/v1/status` only when an explicit `--admin-token` (`ECCP131_ADMIN_TOKEN`, enforced distinct from worker `--auth-token`) is configured. Untrusted batches undergo two-tier (fast synchronous + bounded background queue) C11 first-DP walk-replay spot-auditing (`--audit-samples-untrusted`, `--audit-rate-untrusted`, `--sync-audit-max-steps`) — revoking all active leases of caught cheaters, reclaiming their seed ranges, strike-banning cheating public principals, and durably tombstoning/pruning forged records without blocking HTTP ingestion at `w >= 28`.
-- **Multi-GPU spot supervisor & preemption-aware spooling (`DistributedLeaseWorker`):** Spawns one worker process per local GPU (`--gpus all` or `--gpus 0,1,2,3`), verifies GPU bit-exactness against C11 replay and optional board power limits (`--min-power-limit-watts 580`) before leasing work, rotates across exhausted leases seamlessly with transient retry backoff without resetting in-flight GPU walks (`MultiLeaseSeedAllocator`), spools `.dpbin` segments locally across coordinator restarts (`StoreAndForwardSpooler`), and traps `SIGTERM`/`SIGINT` to checkpoint live GPU walk slots during orderly shutdowns (assuming sufficient preemption grace time before hard `SIGKILL`).
+- **Multi-GPU spot supervisor & preemption-aware spooling (`DistributedLeaseWorker`):** Spawns one worker process per local GPU (`--gpus all` or `--gpus 0,1,2,3`), auto-selects optimal batch size per GPU architecture (`B = 12` on `sm_120`, `B = 16` on `sm_89`), verifies GPU bit-exactness against C11 replay plus optional board power limits (`--min-power-limit-watts 580`) and sustained full-GPU throughput floors (`--min-raw-bps 32.0`, exiting with code `78` before leasing work if a host is power-capped or thermally throttled), rotates across exhausted leases seamlessly with transient retry backoff without resetting in-flight GPU walks (`MultiLeaseSeedAllocator`), spools `.dpbin` segments locally across coordinator restarts (`StoreAndForwardSpooler`), and traps `SIGTERM`/`SIGINT` to checkpoint live GPU walk slots during orderly shutdowns (assuming sufficient preemption grace time before hard `SIGKILL`).
 
 ```bash
 # Load ECCP131_AUTH_TOKEN and ECCP131_ADMIN_TOKEN from a mode-0600 file outside the repo
@@ -87,10 +106,11 @@ python3 -O -u eccp131_cluster.py coordinator \
   --data-dir /var/lib/eccp131/campaign --host 127.0.0.1 --port 13100 \
   --w 30 --public-workers --trust-proxy-headers
 
-# 2. Run multi-GPU private spot fleet node over HTTPS (reads ECCP131_AUTH_TOKEN from environment)
+# 2. Run multi-GPU private spot fleet node over HTTPS (reads ECCP131_AUTH_TOKEN from environment;
+#    auto-selects B=12 on sm_120 / B=16 on sm_89 and exits 78 on throttled hosts)
 python3 -O -u eccp131_cluster.py worker \
   --coordinator https://coord.example.com --work-dir /var/lib/eccp131/worker \
-  --gpus all --min-power-limit-watts 580
+  --gpus all --min-power-limit-watts 580 --min-raw-bps 32.0
 
 # 3. Run public contributor worker over HTTPS (no auth token needed when --public-workers is enabled)
 python3 -O -u eccp131_cluster.py worker \
@@ -114,10 +134,10 @@ make
 # For cross-compilation or GPU-less CI containers, pass CUDA_ARCH explicitly:
 # make cuda CUDA_ARCH=sm_120
 
-# Run CPU & cluster tests (16/25 run on macOS or GPU-less Linux; 9 CUDA-only tests skip cleanly)
+# Run CPU, cluster & harness tests (30/39 run on macOS or GPU-less Linux; 9 CUDA-only tests skip cleanly)
 make test
 
-# Run all 25/25 solver, GPU & distributed cluster tests on a CUDA host (requires CUDA + >=97.5 KiB SMEM)
+# Run all 27/27 solver, GPU & distributed cluster tests on a CUDA host (requires CUDA + >=97.5 KiB SMEM)
 ECCP131_REQUIRE_CUDA=1 ECCP131_REQUIRE_WARPSPEC=1 python3 -u tests/test_eccp131_solver.py -v && python3 -u tests/test_eccp131_cluster.py -v
 
 # Run bit-exact validation + end-to-end production RTX throughput sweep (w=28 default, B=12, 14, 16)
@@ -128,7 +148,7 @@ python3 -O -u benchmarks/soak_600w.py
 ```
 
 > **Note on test suite & benchmark scope:**
-> - **CPU vs. GPU test coverage:** `make test` runs 25 test methods across two suites: [tests/test_eccp131_solver.py](tests/test_eccp131_solver.py) (7 host/CPU tests with optional GPU parity/slot-checkpoint sub-checks + 9 dedicated CUDA GPU tests that skip cleanly without a GPU unless `ECCP131_REQUIRE_CUDA=1` is set) and [tests/test_eccp131_cluster.py](tests/test_eccp131_cluster.py) (9 host/CPU distributed coordinator, radix store, security/audit, crash-recovery, and simulated multi-worker tests).
+> - **CPU vs. GPU test coverage:** `make test` runs 39 test methods across three suites: [tests/test_eccp131_solver.py](tests/test_eccp131_solver.py) (8 host/CPU tests with optional GPU parity/slot-checkpoint sub-checks + 9 dedicated CUDA GPU tests that skip cleanly without a GPU unless `ECCP131_REQUIRE_CUDA=1` is set), [tests/test_eccp131_cluster.py](tests/test_eccp131_cluster.py) (10 host/CPU distributed coordinator, radix store, security/audit, throughput-watchdog, crash-recovery, and simulated multi-worker tests), and [tests/test_nanoclimb_harness.py](tests/test_nanoclimb_harness.py) (12 NanoClimb cost-model, workspace, and security-hardening tests).
 > - **Synthetic planted-collision DL tests:** Discrete-log recovery tests use known 131-bit test scalars (`Q_test = l_test * P`) and deliberately planted walk collisions on the ECCp-131 curve to validate end-to-end DP emission, C11 seed replay, and modular scalar recovery; they do not demonstrate a solution to the Certicom challenge.
 > - **Production benchmark path:** `--bench` and [benchmarks/soak_600w.py](benchmarks/soak_600w.py) exercise the full single-GPU production loop — initializing `total_walks` genuine distinct `derive_start(t)` walks on-GPU, stepping in default `DEFAULT_STEPS_PER_CALL = 4 * (SNAP_MASK + 1)` (`4096`) batches via `EccP131CudaSolver.step(..., auto_replace=True)`, persisting DPs to lossless `52 B` binary `.dpbin` (or JSONL) via `AsyncDpSink(..., track_collisions=False, max_queue_batches=64)`, and refilling DP-completed slots on-GPU (`--bench` sweeps `B = 12, 14, 16`; [benchmarks/soak_600w.py](benchmarks/soak_600w.py) additionally exercises `save_slot_checkpoint()` / `load_slot_checkpoint()` round-trip restoration across sampled slots and post-recovery DP file verification). `AsyncDpSink` enforces exclusive per-file locking (`flock`), auto-detects `.dpbin` headers/extensions, stream-validates persisted records in bounded 64 KiB chunks (`< 1 MB` peak traced Python memory when `track_collisions=False`, enforcing a 64 KiB per-line JSONL cap including newline), repairs torn trailing crash records while preserving non-checkpoint files (rejecting any file that is not a valid checkpoint or a canonical `'{"t": ...'` DP prefix), reloads DPs into `dp_table` when `track_collisions=True`, and exposes `solver.solution` live after `sink.flush()`. Default solver instances draw a random 64-bit seed offset (`secrets.randbits(64)`) to avoid accidental duplicate walks.
 
@@ -139,10 +159,12 @@ python3 -O -u benchmarks/soak_600w.py
 - `native/eccp131_cuda.cu` — CUDA phase-locked split Fast/Snap WarpSpec (`15+1 M=3`, `w ∈ {28, 30, 32}` specialized), General fallback, cycle-escape & catch-up, Shamir batch-init, multi-GPU device selection, and bulk slot export/import kernels & C ABI (ABI v11).
 - `native/eccp131_cpu_replay.c` — Fast C11 CPU walk replayer, cancelable first-DP walk auditor, and incremental slot stepper (ABI v6).
 - `native/eccp131_radix_store.c` — Fast C11 `.dpbin` batch curve/CRC-32/mask verifier, 4-way set-associative hot collision cache, and non-recursive 16-pass LSD radix shard scanner (ABI v1).
-- `tests/test_eccp131_solver.py` — 7 CPU/hybrid + 9 CUDA tests covering conformance, `mont_mul_sub_p_28` & Pornin 2020 binary XGCD edge cases, unrolled pure-fast `B = 10..18` / `w = 28..32` boundaries, cycle coalescence, streaming `.dpbin`/JSONL `AsyncDpSink` recovery, atomic GPU slot checkpointing, phase-locked split Fast/Snap & catch-up invariants, ABI checks, and planted-collision 131-bit DL recovery.
-- `tests/test_eccp131_cluster.py` — 9 distributed cluster tests covering C11 batch verification, hot-cache and cold-shard 256-way LSD-radix 131-bit DL recovery, crash/tombstone/pending-collision rebuild, star-anchor forged-record pruning, trust-domain & multi-header proxy-IP isolation, cross-batch duplicate replay & decoy-padding audit protection, lossless spool sequence-gap recovery, two-tier async C11 spot-audit cheater banning, seamless multi-lease rotation & expired-lease slot eviction, and simulated orderly worker interruption/resume over HTTP.
+- `tests/test_eccp131_solver.py` — 8 CPU/hybrid + 9 CUDA tests covering conformance, architecture-aware batch sizing, `mont_mul_sub_p_28` & Pornin 2020 binary XGCD edge cases, unrolled pure-fast `B = 10..18` / `w = 28..32` boundaries, cycle coalescence, streaming `.dpbin`/JSONL `AsyncDpSink` recovery, atomic GPU slot checkpointing, phase-locked split Fast/Snap & catch-up invariants, ABI checks, and planted-collision 131-bit DL recovery.
+- `tests/test_eccp131_cluster.py` — 10 distributed cluster tests covering C11 batch verification, hot-cache and cold-shard 256-way LSD-radix 131-bit DL recovery, crash/tombstone/pending-collision rebuild, star-anchor forged-record pruning, trust-domain & multi-header proxy-IP isolation, cross-batch duplicate replay & decoy-padding audit protection, lossless spool sequence-gap recovery, two-tier async C11 spot-audit cheater banning, seamless multi-lease rotation & expired-lease slot eviction, simulated orderly worker interruption/resume over HTTP, `--min-raw-bps` throughput watchdog fail-fast, and `benchmarks/spot_bid_calculator.py` deduplication.
 - `benchmarks/soak_600w.py` — Reproducible 10-minute sustained production soak harness with background `nvidia-smi` telemetry and live slot-checkpoint verification.
 - `benchmarks/rtx5090_600w_soak.txt` — Author-measured RTX 5090 (`CUDA 13.3.73`, ABI v11 / CPU ABI v6) 600 W 10-minute `w = 28` soak, `w = 28`/`w = 30`/`w = 32` sweeps, same-GPU 600 W speed progression, `compute-sanitizer` (`racecheck` + `synccheck` + `memcheck`), `400/450/550/600 W` power-efficiency curve, and 2× RTX 5090 `w = 30` coordinator soak logs.
+- `benchmarks/multi_gpu_arbitrage.txt` — Empirical 7-GPU cross-architecture (`sm_120`, `sm_89`, `sm_86`) benchmark logs (`RTX 5090`, `5080`, `5070 Ti`, `5070`, `5060 Ti`, `4090`, `3090`) and deduplicated Vast.ai spot-market arbitrage snapshot.
+- `benchmarks/spot_bid_calculator.py` — Zero-dependency CLI calculator for per-GPU all-in spot bid ceilings (`$/GPU-hr`), recommended `--min-raw-bps` floors, and live deduplicated Vast.ai heterogeneous fleet supply curves.
 - `Makefile` — Build, test, and benchmark targets.
 - `LICENSE` — MIT License.
 

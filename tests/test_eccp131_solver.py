@@ -2700,6 +2700,126 @@ class EccP131SolverTests(unittest.TestCase):
                         f"unrolled pure-fast mismatch at B={b_tot} w={w_val} slot={sidx}",
                     )
 
+    def test_arch_aware_default_batch_sizing(self):
+        """Verify architecture-aware default WarpSpec batch selection (B=12 on sm_120,
+        B=16 on Ada sm_89, B=12 fallback), legacy ABI-v11 nvidia-smi fallback secret
+        sanitization, and native C ABI query when CUDA is present."""
+        from unittest import mock
+
+        # Pure-Python compute-capability table
+        self.assertEqual(s131.recommended_batch_for_compute_cap(12, 0), 12)
+        self.assertEqual(s131.recommended_batch_for_compute_cap(10, 0), 12)
+        self.assertEqual(s131.recommended_batch_for_compute_cap(9, 0), 12)
+        self.assertEqual(s131.recommended_batch_for_compute_cap(8, 9), 16)
+        self.assertEqual(s131.recommended_batch_for_compute_cap(8, 6), 12)
+        self.assertEqual(s131.recommended_batch_for_compute_cap(8, 0), 12)
+        for bad_cc in ((0, 0), (-1, 0), (8, -1), (True, 9), (8.0, 9)):
+            with self.assertRaises(ValueError):
+                s131.recommended_batch_for_compute_cap(*bad_cc)
+
+        # Native C symbol path
+        class _FakeNativeLib:
+            def __init__(self, b_ret):
+                self._b_ret = b_ret
+                self.seen_dev = None
+
+            def eccp131_cuda_recommended_batch_for_device(self, dev):
+                self.seen_dev = dev
+                return self._b_ret
+
+        lib_ada = _FakeNativeLib(16)
+        self.assertEqual(s131.eccp131_cuda_recommended_batch_for_device(0, lib=lib_ada), 16)
+        self.assertEqual(lib_ada.seen_dev, 0)
+        lib_bw = _FakeNativeLib(12)
+        self.assertEqual(s131.eccp131_cuda_recommended_batch_for_device(None, lib=lib_bw), 12)
+        self.assertEqual(lib_bw.seen_dev, -1)
+        with self.assertRaises(ValueError):
+            s131.eccp131_cuda_recommended_batch_for_device(99, lib=_FakeNativeLib(0))
+        with self.assertRaises(ValueError):
+            s131.eccp131_cuda_recommended_batch_for_device(-1, lib=lib_bw)
+        with self.assertRaises(ValueError):
+            s131.eccp131_cuda_recommended_batch_for_device(True, lib=lib_bw)
+
+        # Legacy ABI-v11 fallback path (no eccp131_cuda_recommended_batch_for_device symbol)
+        class _FakeLegacyLib:
+            def __init__(self, thr_ret):
+                self._thr_ret = thr_ret
+
+            def eccp131_cuda_recommended_threads_for_device(self, _dev):
+                return self._thr_ret
+
+        captured_env = {}
+        captured_cmd = []
+
+        def _fake_smi(cmd, **kwargs):
+            captured_cmd[:] = list(cmd)
+            captured_env.clear()
+            captured_env.update(kwargs.get("env") or {})
+            return "8.9\n"
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CUDA_VISIBLE_DEVICES": "GPU-ada-uuid,GPU-bw-uuid",
+                "ECCP131_AUTH_TOKEN": "secret-worker",
+                "ECCP131_ADMIN_TOKEN": "secret-admin",
+            },
+            clear=False,
+        ):
+            with mock.patch.object(s131.subprocess, "check_output", side_effect=_fake_smi):
+                self.assertEqual(
+                    s131.eccp131_cuda_recommended_batch_for_device(0, lib=_FakeLegacyLib(61440)),
+                    16,
+                )
+        self.assertNotIn("ECCP131_AUTH_TOKEN", captured_env)
+        self.assertNotIn("ECCP131_ADMIN_TOKEN", captured_env)
+        self.assertIn("GPU-ada-uuid", captured_cmd)
+
+        # Malformed or failing nvidia-smi falls back cleanly to 12; invalid device raises ValueError
+        with mock.patch.object(s131.subprocess, "check_output", return_value="-1.9\n"):
+            self.assertEqual(
+                s131.eccp131_cuda_recommended_batch_for_device(0, lib=_FakeLegacyLib(40320)),
+                12,
+            )
+        with mock.patch.object(s131.subprocess, "check_output", side_effect=OSError("no smi")):
+            self.assertEqual(
+                s131.eccp131_cuda_recommended_batch_for_device(0, lib=_FakeLegacyLib(40320)),
+                12,
+            )
+        with self.assertRaises(ValueError):
+            s131.eccp131_cuda_recommended_batch_for_device(99, lib=_FakeLegacyLib(0))
+
+        # CUDA_VISIBLE_DEVICES="" / "-1" / "-2,0" / "NoDevFiles,0" / "0,,2" / out-of-range must NOT probe hidden GPUs
+        for bad_cvd, dev_idx in (("", 0), ("   ", 0), ("-1", 0), ("-2,0", 1), ("NoDevFiles,0", 1), ("0,,2", 1), ("2", 1)):
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": bad_cvd}, clear=False):
+                with mock.patch.object(s131.subprocess, "check_output") as m_smi_hidden:
+                    self.assertEqual(
+                        s131.eccp131_cuda_recommended_batch_for_device(dev_idx, lib=_FakeLegacyLib(40320)),
+                        12,
+                    )
+                    self.assertEqual(m_smi_hidden.call_count, 0)
+
+        # Legacy library with eccp131_cuda_device_count() == 0 skips nvidia-smi fallback
+        class _FakeZeroGpuLegacyLib(_FakeLegacyLib):
+            def eccp131_cuda_device_count(self):
+                return 0
+
+        with mock.patch.object(s131.subprocess, "check_output") as m_smi_zero:
+            self.assertEqual(
+                s131.eccp131_cuda_recommended_batch_for_device(0, lib=_FakeZeroGpuLegacyLib(81600)),
+                12,
+            )
+            self.assertEqual(m_smi_zero.call_count, 0)
+
+        # Live CUDA check when running on a CUDA host
+        if s131.eccp131_cuda_has_device():
+            lib = s131.load_eccp131_cuda_lib()
+            cc = int(lib.eccp131_cuda_device_compute_cap(0))
+            self.assertGreater(cc, 0)
+            rec_b = int(lib.eccp131_cuda_recommended_batch_for_device(0))
+            self.assertEqual(rec_b, 16 if cc == 89 else 12)
+            self.assertEqual(int(lib.eccp131_cuda_recommended_batch_for_device(999)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

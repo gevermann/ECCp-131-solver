@@ -47,6 +47,7 @@ import queue
 import secrets
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -146,6 +147,8 @@ ECCP131_CURVE = ShortWeierstrassCurve(
 ECCP131_R_BITS = 140
 ECCP131_R_INV = pow(1 << ECCP131_R_BITS, -1, ECCP131_P)
 DEFAULT_DP_WIDTH = 28
+DEFAULT_BATCH_PER_THREAD = 12
+ADA_SM89_BATCH_PER_THREAD = 16
 TABLE_LEN = 256
 TABLE_MASK = 255
 SNAP_MASK = 1023
@@ -1657,6 +1660,15 @@ def load_eccp131_cuda_lib():
             lib.eccp131_cuda_recommended_threads.restype = ctypes.c_uint32
             lib.eccp131_cuda_recommended_threads_for_device.argtypes = [ctypes.c_int]
             lib.eccp131_cuda_recommended_threads_for_device.restype = ctypes.c_uint32
+            if hasattr(lib, "eccp131_cuda_device_compute_cap"):
+                lib.eccp131_cuda_device_compute_cap.argtypes = [ctypes.c_int]
+                lib.eccp131_cuda_device_compute_cap.restype = ctypes.c_uint32
+            if hasattr(lib, "eccp131_cuda_recommended_batch"):
+                lib.eccp131_cuda_recommended_batch.argtypes = []
+                lib.eccp131_cuda_recommended_batch.restype = ctypes.c_uint32
+            if hasattr(lib, "eccp131_cuda_recommended_batch_for_device"):
+                lib.eccp131_cuda_recommended_batch_for_device.argtypes = [ctypes.c_int]
+                lib.eccp131_cuda_recommended_batch_for_device.restype = ctypes.c_uint32
             lib.eccp131_cuda_context_device_id.argtypes = [ctypes.c_void_p]
             lib.eccp131_cuda_context_device_id.restype = ctypes.c_int
             lib.eccp131_cuda_is_warpspec.argtypes = [ctypes.c_void_p]
@@ -1742,6 +1754,95 @@ def eccp131_cuda_device_count() -> int:
     return max(0, int(lib.eccp131_cuda_device_count()))
 
 
+def recommended_batch_for_compute_cap(major: int, minor: int) -> int:
+    """Return empirically optimal WarpSpec 15+1 M=3 batch size B for a CUDA compute capability.
+
+    - Blackwell (sm_120+): B = 12 (native 64-bit Pornin XGCD finishes ahead of the 15 walker warps).
+    - Ada Lovelace (sm_89): B = 16 (+4.7% on RTX 4090 by amortizing the inverter warp across 16 walks;
+      working set fits comfortably in Ada's 32-72 MB L2 cache).
+    - Other architectures (Ampere sm_80/86, Hopper sm_90, fallback): B = 12.
+    """
+    if type(major) is not int or type(minor) is not int or major <= 0 or minor < 0:
+        raise ValueError(f"invalid compute capability: ({major!r}, {minor!r})")
+    if major == 8 and minor == 9:
+        return ADA_SM89_BATCH_PER_THREAD
+    return DEFAULT_BATCH_PER_THREAD
+
+
+def _parse_cuda_visible_devices(cvd: str) -> list[str]:
+    """Parse `CUDA_VISIBLE_DEVICES` matching CUDA runtime semantics: stop at the first
+    empty or invalid token (anything other than ASCII non-negative digits or a `GPU-`/`MIG-` UUID)."""
+    entries: list[str] = []
+    for tok in cvd.split(","):
+        tok = tok.strip()
+        if not tok:
+            break
+        is_idx = all("0" <= c <= "9" for c in tok)
+        is_uuid = tok.startswith(("GPU-", "MIG-")) and len(tok) > 4
+        if not (is_idx or is_uuid):
+            break
+        entries.append(tok)
+    return entries
+
+
+def _query_nvidia_smi_compute_cap(device_id: int | None) -> tuple[int, int] | None:
+    """Fallback compute-capability probe via `nvidia-smi` when running against an older
+    precompiled ABI-v11 `libeccp131_cuda.so` without `eccp131_cuda_recommended_batch_for_device`."""
+    idx = 0 if device_id is None else device_id
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None:
+        entries = _parse_cuda_visible_devices(cvd)
+        if not (0 <= idx < len(entries)):
+            return None
+        target = entries[idx]
+    else:
+        target = str(idx)
+    smi_env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", target, "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            timeout=5.0,
+            stderr=subprocess.DEVNULL,
+            env=smi_env,
+        ).strip()
+        first = out.splitlines()[0].strip()
+        parts = first.split(".")
+        if len(parts) == 2:
+            maj, min_ = int(parts[0]), int(parts[1])
+            if maj > 0 and min_ >= 0:
+                return maj, min_
+    except Exception:
+        pass
+    return None
+
+
+def eccp131_cuda_recommended_batch_for_device(device_id: int | None = None, lib=None) -> int:
+    """Return empirically optimal WarpSpec batch size B for `device_id` (`None` = active device)."""
+    if device_id is not None and (type(device_id) is not int or not (0 <= device_id <= INT32_MAX)):
+        raise ValueError(f"device_id must be None or an int in [0, {INT32_MAX}]")
+    if lib is None:
+        lib = load_eccp131_cuda_lib()
+    c_dev = -1 if device_id is None else device_id
+    fn_rec = getattr(lib, "eccp131_cuda_recommended_batch_for_device", None)
+    if fn_rec is not None:
+        rec_b = int(fn_rec(c_dev))
+        if rec_b <= 0:
+            raise ValueError(f"Invalid or unavailable CUDA device_id={device_id}")
+        return rec_b
+    # Backwards-compatibility fallback for pre-rebuild ABI-v11 libraries
+    rec_thr = int(lib.eccp131_cuda_recommended_threads_for_device(c_dev))
+    if rec_thr <= 0:
+        raise ValueError(f"Invalid or unavailable CUDA device_id={device_id}")
+    fn_cnt = getattr(lib, "eccp131_cuda_device_count", None)
+    if fn_cnt is not None and int(fn_cnt()) <= 0:
+        return DEFAULT_BATCH_PER_THREAD
+    cc = _query_nvidia_smi_compute_cap(device_id)
+    if cc is not None:
+        return recommended_batch_for_compute_cap(cc[0], cc[1])
+    return DEFAULT_BATCH_PER_THREAD
+
+
 def eccp131_cuda_has_device() -> bool:
     return eccp131_cuda_device_count() > 0
 
@@ -1749,7 +1850,8 @@ def eccp131_cuda_has_device() -> bool:
 class EccP131CudaSolver:
     """High-throughput standalone CUDA solver for Certicom ECCp-131."""
 
-    def __init__(self, w: int = DEFAULT_DP_WIDTH, num_threads: int | None = None, batch_per_thread: int = 12,
+    def __init__(self, w: int = DEFAULT_DP_WIDTH, num_threads: int | None = None,
+                 batch_per_thread: int | None = None,
                  max_len: int | None = None, max_events: int | None = None,
                  q_point: tuple[int, int] = ECCP131_Q_POINT, tag: bytes = b"eccp131-v1",
                  rng_t=None, init_walks: bool = True, dp_sink: AsyncDpSink | None = None,
@@ -1765,6 +1867,8 @@ class EccP131CudaSolver:
             if rec_thr <= 0:
                 raise ValueError(f"Invalid or unavailable CUDA device_id={device_id}")
             num_threads = rec_thr
+        if batch_per_thread is None:
+            batch_per_thread = eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=self.lib)
         if type(w) is not int or not (1 <= w <= 63):
             raise ValueError("w must be an int in [1, 63]")
         if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
@@ -2697,7 +2801,10 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
         mode_tag = "WarpSpec 15+1 M=3" if s.is_warpspec else "General fallback"
     print(f"PASS [ECCP131-CUDA {mode_tag}] sampled {len(sample_ids)}/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference")
 
-    rec_thr = int(load_eccp131_cuda_lib().eccp131_cuda_recommended_threads())
+    cuda_lib = load_eccp131_cuda_lib()
+    rec_thr = int(cuda_lib.eccp131_cuda_recommended_threads())
+    rec_b = eccp131_cuda_recommended_batch_for_device(device_id=None, lib=cuda_lib)
+    print(f"Auto-recommended production config: {rec_thr} threads x B={rec_b} ({rec_thr * rec_b:,} walks)", flush=True)
     k_default = DEFAULT_STEPS_PER_CALL
     configs = [
         (rec_thr, 12, k_default),
