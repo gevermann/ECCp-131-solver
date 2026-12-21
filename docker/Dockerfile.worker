@@ -1,0 +1,72 @@
+# Multi-architecture linux/amd64 CUDA worker image for Certicom ECCp-131 distributed search.
+# Compiles a portable fatbin covering Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90),
+# and Blackwell (sm_100/120 + compute_120 PTX) into a minimal CUDA base image (~200 MB)
+# for fast pulls on Vast.ai, RunPod, Linux workstations, and Windows 11 WSL2.
+#
+# Defaults to CUDA 12.8.1 (Ubuntu 24.04) so contributors on any NVIDIA driver R570..R620+
+# can run without driver mismatches. To build on CUDA 13.3 (requires host driver R580+/R610+):
+#   docker build -f docker/Dockerfile.worker \
+#     --build-arg CUDA_DEVEL_IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04 \
+#     --build-arg CUDA_RUNTIME_IMAGE=nvidia/cuda:13.3.1-base-ubuntu24.04 \
+#     -t eccp131-worker:cu133 .
+#
+# Run (named volume inherits UID 10001 ownership automatically):
+#   docker run --gpus all --rm -v eccp131_work:/work eccp131-worker:latest \
+#     --coordinator=https://coord.example.com --worker-id=alice --team=TeamHN --gpus all
+#
+# For host bind mounts owned by your user, pass --user "$(id -u):$(id -g)" or chown 10001:10001.
+
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:12.8.1-base-ubuntu24.04
+
+FROM ${CUDA_DEVEL_IMAGE} AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+WORKDIR /src
+COPY Makefile ./
+COPY native/ native/
+
+# Ensure C/C++ toolchain & make exist, clean any stale objects, and compile portable
+# generic C11 libraries (no host -march=native) + 7-target CUDA fatbin (sm_80..sm_120 + PTX).
+RUN (command -v make >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1) \
+    || (apt-get update -qq && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*) \
+    && make clean \
+    && make cuda-fatbin ARCH_FLAGS=""
+
+FROM ${CUDA_RUNTIME_IMAGE} AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends python3 ca-certificates libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 10001 -s /usr/sbin/nologin worker \
+    && mkdir -p /app/native /work \
+    && chown worker:worker /work
+
+WORKDIR /app
+# Keep /app owned by root:root (read-only to non-root worker user); copy native .so fatbin
+# before .py files so Python-only releases reuse the ~15 MB native layer on docker pull.
+COPY --from=builder /src/native/libeccp131_cuda.so /src/native/libeccp131_cpu_replay.so /src/native/libeccp131_radix_store.so ./native/
+COPY eccp131_solver.py eccp131_cluster.py ./
+
+USER worker
+
+# Build-time smoke test (no GPU required): verify all 3 native .so libraries load cleanly
+# and pass ABI/config checks as the non-root worker user, and confirm /work is writable.
+RUN python3 -c "import os, eccp131_solver as s, eccp131_cluster as c; \
+cuda = s.load_eccp131_cuda_lib(); \
+cpu = s.load_eccp131_cpu_replay_lib(); \
+radix = c.load_eccp131_radix_store_lib(); \
+assert cuda is not None and cuda.eccp131_cuda_abi_version() == 11; \
+assert cpu is not None and cpu.eccp131_cpu_replay_abi_version() == 6; \
+assert radix is not None and radix.eccp131_radix_store_abi_version() == 1; \
+assert os.access('/work', os.W_OK); \
+print('Smoke test OK: CUDA/CPU/Radix ABIs & /work permissions verified')"
+
+ENTRYPOINT ["python3", "-O", "-u", "/app/eccp131_cluster.py", "worker", "--work-dir", "/work"]
+CMD ["--help"]

@@ -5,16 +5,25 @@ ARCH := $(shell uname -m)
 HAS_NVCC := $(shell command -v $(NVCC) >/dev/null 2>&1 && echo 1 || echo 0)
 
 ifeq ($(ARCH),arm64)
-  ARCH_FLAGS := -mcpu=native
+  ARCH_FLAGS ?= -mcpu=native
 else ifeq ($(ARCH),aarch64)
-  ARCH_FLAGS := -mcpu=native
+  ARCH_FLAGS ?= -mcpu=native
 else
-  ARCH_FLAGS := -march=native
+  ARCH_FLAGS ?= -march=native
 endif
 
 CFLAGS ?= -O3 -std=c11 $(ARCH_FLAGS) -Wall -Wextra -fPIC
 CUDA_ARCH ?= native
+NVCC_THREADS ?= 0
 CUDA_FLAGS ?= -O3 -arch=$(CUDA_ARCH) -std=c++17 -Xcompiler -fPIC,-Wall,-Wextra
+CUDA_FATBIN_GENCODE ?= \
+	-gencode arch=compute_80,code=sm_80 \
+	-gencode arch=compute_86,code=sm_86 \
+	-gencode arch=compute_89,code=sm_89 \
+	-gencode arch=compute_90,code=sm_90 \
+	-gencode arch=compute_100,code=sm_100 \
+	-gencode arch=compute_120,code=sm_120 \
+	-gencode arch=compute_120,code=compute_120
 
 ifeq ($(UNAME),Darwin)
   CPU_LIB := native/libeccp131_cpu_replay.dylib
@@ -33,6 +42,9 @@ endif
 all: $(CPU_LIB) $(RADIX_LIB) $(CUDA_LIB)
 
 cuda: native/libeccp131_cuda.so native/libeccp131_cpu_replay.so native/libeccp131_radix_store.so
+
+cuda-fatbin: native/libeccp131_cpu_replay.so native/libeccp131_radix_store.so
+	$(NVCC) --threads $(NVCC_THREADS) -O3 -std=c++17 $(CUDA_FATBIN_GENCODE) -Xcompiler -fPIC,-Wall,-Wextra --shared native/eccp131_cuda.cu -o native/libeccp131_cuda.so
 
 native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so: native/eccp131_cpu_replay.c
 	$(CC) $(CFLAGS) -shared $< -o $@
@@ -54,4 +66,4 @@ bench: cuda
 clean:
 	rm -f native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so native/libeccp131_radix_store.dylib native/libeccp131_radix_store.so native/libeccp131_cuda.so
 
-.PHONY: all cuda test bench clean
+.PHONY: all cuda cuda-fatbin test bench clean

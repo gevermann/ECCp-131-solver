@@ -1,0 +1,8 @@
+# Strict allowlist: never leak host-compiled native/*.so, secrets, private/, or campaign state into Docker builds.
+**
+!Makefile
+!eccp131_solver.py
+!eccp131_cluster.py
+!native/eccp131_cuda.cu
+!native/eccp131_cpu_replay.c
+!native/eccp131_radix_store.c

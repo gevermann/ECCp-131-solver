@@ -84,6 +84,15 @@ RADIX_ENTRY_STRUCT = struct.Struct("<QQ")  # (key_lo, (key_hi16 << 48) | rec_id4
 MAX_REC_ID48 = (1 << 48) - 2               # 0xFFFF_FFFF_FFFF reserved as empty cache sentinel
 MAX_STEPS_DELTA = 1 << 50                  # Upper bound on per-request steps_delta telemetry
 _LEASE_ID_CHARS = frozenset("0123456789abcdefABCDEF_-")
+EXPECTED_NEG_MAP_STEPS = math.sqrt(math.pi * ECCP131_N / 4.0)
+MEDIAN_NEG_MAP_STEPS = math.sqrt(math.log(2.0) * ECCP131_N)
+ROLLING_RATE_WINDOW_SEC = 900.0
+ROLLING_BUCKET_SEC = 15
+MAX_UNTRUSTED_KEYS_PER_BUCKET = 256
+MAX_RECLAIMED_RANGES = 8192
+MAX_PUBLIC_TEAMS_PER_WORKER = 64
+_TEAM_UNSET = object()
+DEFAULT_DASHBOARD_HTML = Path(__file__).resolve().parent / "web" / "index.html"
 
 
 class RadixEntry131(ctypes.Structure):
@@ -497,6 +506,7 @@ class RadixDpStore:
         fsync_archive: bool = True,
         start_overrides: dict | None = None,
         on_forged_record=None,
+        on_duplicate_records=None,
     ):
         if type(w) is not int or not (1 <= w <= 63):
             raise ValueError("w must be an int in [1, 63]")
@@ -522,6 +532,7 @@ class RadixDpStore:
         self.start_overrides = start_overrides
         self.fsync_archive = bool(fsync_archive)
         self._on_forged_record = on_forged_record
+        self._on_duplicate_records = on_duplicate_records
 
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -596,6 +607,12 @@ class RadixDpStore:
         except BaseException:
             self.close()
             raise
+
+    @property
+    def active_records(self) -> int:
+        """Thread-safe count of non-tombstoned verified DPs currently retained in the archive."""
+        with self._lock:
+            return max(0, self.total_records - len(self._tombstoned_rids))
 
     def __enter__(self):
         return self
@@ -1261,6 +1278,8 @@ class RadixDpStore:
             if dups_found:
                 new_dups = self._append_tombstones_unlocked(dups_found)
                 self.duplicate_records_pruned += len(new_dups)
+            else:
+                new_dups = []
             if forged_found:
                 new_forged = self._append_tombstones_unlocked(forged_found)
                 self.forged_records_pruned += len(new_forged)
@@ -1272,6 +1291,11 @@ class RadixDpStore:
                 if self._pending_collision_batches.pop(batch_id, None) is not None:
                     self._save_index_meta_unlocked()
 
+        if new_dups and self._on_duplicate_records is not None:
+            try:
+                self._on_duplicate_records(list(new_dups))
+            except Exception:
+                pass
         if new_forged and self._on_forged_record is not None:
             for bad_rid in new_forged:
                 try:
@@ -1704,6 +1728,34 @@ class _UntrustedLeaseSeedTracker:
             self._bitmap = new_bm
             self._sparse = None
 
+    def seen_seeds_from(self, min_seed: int) -> list[int]:
+        """Return sorted seen seeds >= min_seed within this lease tracker."""
+        min_off = max(0, min_seed - self.seed_lo)
+        if min_off >= self.span:
+            return []
+        bm = self._bitmap
+        if bm is None:
+            sp = self._sparse
+            if not sp:
+                return []
+            return sorted(self.seed_lo + off for off in sp if off >= min_off)
+        out: list[int] = []
+        start_b = min_off >> 3
+        span = self.span
+        base = self.seed_lo
+        for b_idx in range(start_b, len(bm)):
+            byte = bm[b_idx]
+            if not byte:
+                continue
+            bit_base = b_idx << 3
+            while byte:
+                lsb = byte & -byte
+                off = bit_base + (lsb.bit_length() - 1)
+                if off >= min_off and off < span:
+                    out.append(base + off)
+                byte ^= lsb
+        return out
+
 
 class CoordinatorState:
     """Thread-safe campaign lease coordinator, two-tier spot-audit verifier, and RadixDpStore owner."""
@@ -1803,35 +1855,49 @@ class CoordinatorState:
         self._sysrand = secrets.SystemRandom()
 
         self._lock = threading.Lock()
+        self._lb_cache_lock = threading.Lock()
+        self._lb_cache_monotonic = 0.0
+        self._lb_cache_snapshot: dict | None = None
+        self._lb_cache_ttl_sec = 2.0
         self._closed = False
         self._state_loaded = False
         self._cancel_flag = ctypes.c_int(0)
         self._pending_async_audits = 0
         self._async_audit_q: queue.Queue = queue.Queue()
         self._untrusted_rec_spans: deque[tuple[int, int, str, str]] = deque(maxlen=65536)
+        self._dp_rec_spans: deque[tuple[int, int, str, str, str | None, int | None]] = deque(maxlen=65536)
         self._untrusted_lease_seeds: dict[str, _UntrustedLeaseSeedTracker] = {}
         self._audit_thread: threading.Thread | None = None
+        self.store: RadixDpStore | None = None
 
-        self.store = RadixDpStore(
-            data_dir=self.data_dir,
-            w=w,
-            q_point=q_point,
-            tag=tag,
-            hot_cache_slots=hot_cache_slots,
-            fsync_archive=fsync_archive,
-            start_overrides=start_overrides,
-            on_forged_record=self._handle_forged_record_from_store,
-        )
+        self.next_seed = base_seed
+        self.reclaimed_ranges: list[list[int]] = []
+        self.leases: dict[str, dict] = {}
+        self.workers: dict[str, dict] = {}
+        self.teams: dict[str, dict] = {}
+        self.started_at = time.time()
+        self._recent_dp_buckets: dict[int, dict] = {}
+        self.total_steps_reported = 0
+        self.total_batches_accepted = 0
+        self.total_audits_passed = 0
+        self.total_audits_failed = 0
+
         try:
-            self.next_seed = base_seed
-            self.reclaimed_ranges: list[list[int]] = []
-            self.leases: dict[str, dict] = {}
-            self.workers: dict[str, dict] = {}
-            self.total_steps_reported = 0
-            self.total_batches_accepted = 0
-            self.total_audits_passed = 0
-            self.total_audits_failed = 0
-            self._load_or_init_state()
+            # Hold self._lock across store creation + state reload so RadixDpStore's background
+            # recovery thread blocks cleanly until _untrusted_rec_spans / _dp_rec_spans / workers are loaded.
+            with self._lock:
+                self.store = RadixDpStore(
+                    data_dir=self.data_dir,
+                    w=w,
+                    q_point=q_point,
+                    tag=tag,
+                    hot_cache_slots=hot_cache_slots,
+                    fsync_archive=fsync_archive,
+                    start_overrides=start_overrides,
+                    on_forged_record=self._handle_forged_record_from_store,
+                    on_duplicate_records=self._handle_duplicate_records_from_store,
+                )
+                self._load_or_init_state()
 
             cf = self._cancel_flag
             aq = self._async_audit_q
@@ -1882,7 +1948,8 @@ class CoordinatorState:
                 self._closed = True
                 if self._state_loaded:
                     self._persist_state_unlocked()
-        self.store.close()
+        if self.store is not None:
+            self.store.close()
 
     def __enter__(self):
         return self
@@ -1909,6 +1976,62 @@ class CoordinatorState:
         self.reclaimed_ranges = [[int(a), int(b)] for a, b in doc.get("reclaimed_ranges", []) if int(a) < int(b)]
         self.leases = dict(doc.get("leases", {}))
         self.workers = dict(doc.get("workers", {}))
+        raw_teams = doc.get("teams", {})
+        self.teams = (
+            {k: v for k, v in raw_teams.items() if isinstance(k, str) and isinstance(v, dict)}
+            if isinstance(raw_teams, dict)
+            else {}
+        )
+        raw_started = doc.get("started_at")
+        if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool) and math.isfinite(raw_started) and raw_started > 0:
+            self.started_at = float(raw_started)
+        now_load = time.time()
+        min_bid = int((now_load - ROLLING_RATE_WINDOW_SEC) // ROLLING_BUCKET_SEC)
+        max_bid = int((now_load + 60.0) // ROLLING_BUCKET_SEC)
+        raw_buckets = doc.get("recent_dp_buckets")
+        if isinstance(raw_buckets, dict):
+            for bk, bv in raw_buckets.items():
+                if not isinstance(bv, dict):
+                    continue
+                try:
+                    bid = int(bk)
+                    t_cnt = int(bv.get("t", 0))
+                    uo_cnt = int(bv.get("uo", 0))
+                except (TypeError, ValueError):
+                    continue
+                if not (min_bid <= bid <= max_bid):
+                    continue
+                raw_u = bv.get("u", {})
+                u_map: dict[str, int] = {}
+                if isinstance(raw_u, dict):
+                    for uwk, ucnt in raw_u.items():
+                        try:
+                            ui = int(ucnt)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(uwk, str) and ui > 0:
+                            if len(u_map) < MAX_UNTRUSTED_KEYS_PER_BUCKET:
+                                u_map[uwk] = ui
+                            else:
+                                uo_cnt += ui
+                if t_cnt > 0 or uo_cnt > 0 or u_map:
+                    self._recent_dp_buckets[bid] = {
+                        "t": max(0, t_cnt),
+                        "u": u_map,
+                        "uo": max(0, uo_cnt),
+                    }
+        else:
+            raw_recent = doc.get("recent_dp_events", [])
+            if isinstance(raw_recent, list):
+                cutoff_load = now_load - ROLLING_RATE_WINDOW_SEC
+                for ev in raw_recent[-4096:]:
+                    if isinstance(ev, list) and len(ev) == 3:
+                        try:
+                            ev_ts, ev_wk, ev_n = float(ev[0]), str(ev[1]), int(ev[2])
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(ev_ts) and cutoff_load <= ev_ts <= now_load + 60.0 and ev_n > 0:
+                            self._record_rolling_dp_unlocked(ev_ts, ev_wk, ev_n)
         self.total_steps_reported = int(doc.get("total_steps_reported", 0))
         self.total_batches_accepted = int(doc.get("total_batches_accepted", 0))
         self.total_audits_passed = int(doc.get("total_audits_passed", 0))
@@ -1918,6 +2041,13 @@ class CoordinatorState:
             for sp in raw_spans[-65536:]:
                 if isinstance(sp, list) and len(sp) == 4:
                     self._untrusted_rec_spans.append((int(sp[0]), int(sp[1]), str(sp[2]), str(sp[3])))
+        raw_dp_spans = doc.get("dp_rec_spans", [])
+        if isinstance(raw_dp_spans, list):
+            for sp in raw_dp_spans[-65536:]:
+                if isinstance(sp, list) and len(sp) in (5, 6):
+                    sp_t = sp[4] if isinstance(sp[4], str) and sp[4] else None
+                    sp_bid = int(sp[5]) if (len(sp) == 6 and sp[5] is not None) else None
+                    self._dp_rec_spans.append((int(sp[0]), int(sp[1]), str(sp[2]), str(sp[3]), sp_t, sp_bid))
         # Rebuild seen-seed trackers for active untrusted leases from persisted archive spans
         active_untrusted = {
             lid: _UntrustedLeaseSeedTracker(int(l_doc["seed_lo"]), int(l_doc["seed_hi"]))
@@ -1940,6 +2070,74 @@ class CoordinatorState:
         self._untrusted_lease_seeds = active_untrusted
         self._state_loaded = True
 
+    def _invalidate_leaderboard_cache(self) -> None:
+        with self._lb_cache_lock:
+            self._lb_cache_snapshot = None
+            self._lb_cache_monotonic = 0.0
+
+    def _record_rolling_dp_unlocked(self, ts: float, wkey: str, count: int) -> int:
+        bid = int(ts // ROLLING_BUCKET_SEC)
+        if count <= 0:
+            return bid
+        slot = self._recent_dp_buckets.get(bid)
+        if slot is None:
+            slot = {"t": 0, "u": {}, "uo": 0}
+            self._recent_dp_buckets[bid] = slot
+        if wkey.startswith("trusted:"):
+            slot["t"] = int(slot["t"]) + count
+        else:
+            u_map = slot["u"]
+            if wkey in u_map:
+                u_map[wkey] = int(u_map[wkey]) + count
+            elif len(u_map) < MAX_UNTRUSTED_KEYS_PER_BUCKET:
+                u_map[wkey] = count
+            else:
+                slot["uo"] = int(slot.get("uo", 0)) + count
+        return bid
+
+    def _prune_rolling_buckets_unlocked(self, now: float) -> None:
+        min_bid = int((now - ROLLING_RATE_WINDOW_SEC) // ROLLING_BUCKET_SEC)
+        stale = [bid for bid in self._recent_dp_buckets if bid < min_bid]
+        for bid in stale:
+            self._recent_dp_buckets.pop(bid, None)
+
+    def _scrub_rolling_worker_unlocked(self, wkey: str, overflow_by_bid: dict[int, int] | None = None) -> None:
+        for bid in list(self._recent_dp_buckets.keys()):
+            slot = self._recent_dp_buckets[bid]
+            popped = slot["u"].pop(wkey, None)
+            if popped is None and overflow_by_bid:
+                ov_cnt = int(overflow_by_bid.get(bid, 0))
+                if ov_cnt > 0 and int(slot.get("uo", 0)) > 0:
+                    slot["uo"] = max(0, int(slot.get("uo", 0)) - ov_cnt)
+            if int(slot["t"]) <= 0 and int(slot.get("uo", 0)) <= 0 and not slot["u"]:
+                self._recent_dp_buckets.pop(bid, None)
+
+    def _deduct_rolling_dp_unlocked(self, wkey: str, count: int, bid: int | None = None) -> None:
+        if count <= 0 or bid is None:
+            return
+        slot = self._recent_dp_buckets.get(bid)
+        if slot is None:
+            return
+        if wkey.startswith("trusted:"):
+            cur = int(slot["t"])
+            if cur > 0:
+                slot["t"] = max(0, cur - count)
+        else:
+            cur = int(slot["u"].get(wkey, 0))
+            if cur > 0:
+                take = min(cur, count)
+                if cur - take <= 0:
+                    slot["u"].pop(wkey, None)
+                else:
+                    slot["u"][wkey] = cur - take
+                rem = count - take
+            else:
+                rem = count
+            if rem > 0 and int(slot.get("uo", 0)) > 0:
+                slot["uo"] = max(0, int(slot.get("uo", 0)) - rem)
+        if int(slot["t"]) <= 0 and int(slot.get("uo", 0)) <= 0 and not slot["u"]:
+            self._recent_dp_buckets.pop(bid, None)
+
     def _prune_tables_unlocked(self) -> None:
         inactive_ids = [
             (lid, info.get("updated_at", 0.0))
@@ -1953,7 +2151,28 @@ class CoordinatorState:
             for lid, _ in inactive_ids[:-1000]:
                 self.leases.pop(lid, None)
 
-        # Bound self.workers against public Sybil bloat (never evict trusted:* workers!)
+        self._prune_rolling_buckets_unlocked(time.time())
+        if len(self.teams) > 4096:
+            low_teams = sorted(
+                ((t_name, int(tv.get("dps_accepted", 0)), float(tv.get("last_seen", 0.0))) for t_name, tv in self.teams.items()),
+                key=lambda item: (item[1], item[2]),
+            )
+            evicted_teams = {t_name for t_name, _, _ in low_teams[: len(self.teams) - 4096]}
+            for t_name in evicted_teams:
+                self.teams.pop(t_name, None)
+            if evicted_teams:
+                for wv in self.workers.values():
+                    tdps = wv.get("team_dps")
+                    if isinstance(tdps, dict):
+                        for t_name in evicted_teams:
+                            tdps.pop(t_name, None)
+                    tls = wv.get("team_last_seen")
+                    if isinstance(tls, dict):
+                        for t_name in evicted_teams:
+                            tls.pop(t_name, None)
+
+        # Bound self.workers against public Sybil bloat (never evict trusted:* workers,
+        # and never evict positive-DP contributors ahead of zero-DP / banned Sybils!)
         if len(self.workers) > 4096:
             active_wkeys = {
                 v.get("worker_key")
@@ -1961,7 +2180,7 @@ class CoordinatorState:
                 if v.get("status") == "active"
             }
             ephemeral_pub = [
-                (wk, wv.get("last_seen", 0.0))
+                (wk, float(wv.get("last_seen", 0.0)))
                 for wk, wv in self.workers.items()
                 if wk.startswith("public:")
                 and wk not in active_wkeys
@@ -1973,20 +2192,38 @@ class CoordinatorState:
                 ephemeral_pub.sort(key=lambda pair: pair[1])
                 for wk, _ in ephemeral_pub[:-1024]:
                     self.workers.pop(wk, None)
+            banned_pub = [
+                (wk, float(wv.get("last_seen", 0.0)))
+                for wk, wv in self.workers.items()
+                if wk.startswith("public:")
+                and wk not in active_wkeys
+                and wv.get("banned", False)
+            ]
+            if len(banned_pub) > 4096:
+                banned_pub.sort(key=lambda pair: pair[1])
+                for wk, _ in banned_pub[:-4096]:
+                    self.workers.pop(wk, None)
             if len(self.workers) > 16384:
-                banned_pub = [
-                    (wk, wv.get("last_seen", 0.0))
+                evictable_pub = [
+                    (
+                        1 if int(wv.get("dps_accepted", 0)) > 0 else 0,
+                        int(wv.get("dps_accepted", 0)),
+                        float(wv.get("last_seen", 0.0)),
+                        wk,
+                    )
                     for wk, wv in self.workers.items()
                     if wk.startswith("public:") and wk not in active_wkeys
                 ]
-                banned_pub.sort(key=lambda pair: pair[1])
+                evictable_pub.sort()
                 excess = len(self.workers) - 16384
-                for wk, _ in banned_pub[:excess]:
+                for _, _, _, wk in evictable_pub[:excess]:
                     self.workers.pop(wk, None)
 
     def _persist_state_unlocked(self) -> None:
         self._prune_tables_unlocked()
         persisted_spans = [list(x) for x in list(self._untrusted_rec_spans)[-4096:]]
+        persisted_dp_spans = [list(x) for x in list(self._dp_rec_spans)[-4096:]]
+        persisted_buckets = {str(bid): slot for bid, slot in self._recent_dp_buckets.items()}
         _atomic_write_json(
             self.state_path,
             {
@@ -1994,11 +2231,15 @@ class CoordinatorState:
                 "w": self.store.w,
                 "walk_config_magic": WALK_CONFIG_MAGIC,
                 "cfg_digest_hex": self.store.cfg_digest.hex(),
+                "started_at": self.started_at,
                 "next_seed": self.next_seed,
                 "reclaimed_ranges": self.reclaimed_ranges,
                 "leases": self.leases,
                 "workers": self.workers,
+                "teams": self.teams,
+                "recent_dp_buckets": persisted_buckets,
                 "untrusted_rec_spans": persisted_spans,
+                "dp_rec_spans": persisted_dp_spans,
                 "total_steps_reported": self.total_steps_reported,
                 "total_batches_accepted": self.total_batches_accepted,
                 "total_audits_passed": self.total_audits_passed,
@@ -2023,10 +2264,11 @@ class CoordinatorState:
         )
         return is_worker or is_admin, is_admin
 
-    def _add_reclaimed_range_unlocked(self, lo: int, hi: int) -> None:
-        if lo >= hi:
+    def _add_reclaimed_ranges_batch_unlocked(self, new_ranges: list[list[int]]) -> None:
+        valid = [r for r in new_ranges if r[0] < r[1]]
+        if not valid:
             return
-        self.reclaimed_ranges.append([lo, hi])
+        self.reclaimed_ranges.extend(valid)
         if len(self.reclaimed_ranges) > 1:
             self.reclaimed_ranges.sort(key=lambda r: (r[0], r[1]))
             merged: list[list[int]] = []
@@ -2036,7 +2278,51 @@ class CoordinatorState:
                         merged[-1][1] = r_hi
                 else:
                     merged.append([r_lo, r_hi])
+            if len(merged) > MAX_RECLAIMED_RANGES:
+                merged.sort(key=lambda r: (r[1] - r[0], r[0]))
+                merged = merged[-MAX_RECLAIMED_RANGES:]
+                merged.sort(key=lambda r: (r[0], r[1]))
             self.reclaimed_ranges = merged
+
+    def _add_reclaimed_range_unlocked(self, lo: int, hi: int) -> None:
+        if lo >= hi:
+            return
+        self._add_reclaimed_ranges_batch_unlocked([[lo, hi]])
+
+    def _reclaim_range_excluding_seen_unlocked(
+        self, lo: int, hi: int, tracker: _UntrustedLeaseSeedTracker | None
+    ) -> int:
+        """Reclaim [lo, hi) excluding any seeds already submitted under an untrusted lease
+        so cherry-picked high-seed DPs cannot be re-allocated and replayed across leases,
+        while discarding adversarial tiny checkerboard slivers and merging in O((K+R) log(K+R))."""
+        if lo >= hi:
+            return 0
+        if tracker is None:
+            self._add_reclaimed_range_unlocked(lo, hi)
+            return hi - lo
+        excl = tracker.seen_seeds_from(lo)
+        if not excl:
+            self._add_reclaimed_range_unlocked(lo, hi)
+            return hi - lo
+        # Discard adversarial fragmented slivers proportionally (<= 4 segments per lease regardless of size)
+        min_seg = max(1, (hi - lo) // 4)
+        segs: list[list[int]] = []
+        seg_lo = lo
+        reclaimed = 0
+        for s in excl:
+            if s >= hi:
+                break
+            if s - seg_lo >= min_seg:
+                segs.append([seg_lo, s])
+                reclaimed += s - seg_lo
+            if s + 1 > seg_lo:
+                seg_lo = s + 1
+        if hi - seg_lo >= min_seg:
+            segs.append([seg_lo, hi])
+            reclaimed += hi - seg_lo
+        if segs:
+            self._add_reclaimed_ranges_batch_unlocked(segs)
+        return reclaimed
 
     def _reap_expired_leases_unlocked(self, now: float) -> int:
         reaped = 0
@@ -2044,19 +2330,23 @@ class CoordinatorState:
             if info.get("status") == "active" and now > float(info["expires_at"]):
                 info["status"] = "expired"
                 info["updated_at"] = now
-                self._untrusted_lease_seeds.pop(lid, None)
+                tracker = self._untrusted_lease_seeds.pop(lid, None)
                 cur = int(info["confirmed_cursor"])
                 hi = int(info["seed_hi"])
                 if cur < hi:
-                    self._add_reclaimed_range_unlocked(cur, hi)
+                    self._reclaim_range_excluding_seen_unlocked(cur, hi, tracker)
                 reaped += 1
+        if reaped > 0:
+            self._invalidate_leaderboard_cache()
         return reaped
 
     def _allocate_seed_range_unlocked(self, count: int) -> tuple[int, int]:
+        # Discard fragmented slivers (< count // 4) so sliver poisoning cannot exhaust lease quotas
+        min_usable = max(1, count // 4)
         while self.reclaimed_ranges:
             lo, hi = self.reclaimed_ranges[0]
             span = hi - lo
-            if span <= 0:
+            if span < min_usable:
                 self.reclaimed_ranges.pop(0)
                 continue
             if span <= count:
@@ -2080,6 +2370,19 @@ class CoordinatorState:
         if not (1 <= len(wid) <= 128) or not all(0x21 <= ord(c) <= 0x7E for c in wid):
             raise ValueError("worker_id must be 1..128 printable non-space ASCII characters")
         return wid
+
+    @staticmethod
+    def _validate_team(team: object) -> str | None:
+        if team is None:
+            return None
+        if not isinstance(team, str):
+            raise ValueError("team must be None or a string")
+        t = team.strip()
+        if not t:
+            return None
+        if not (1 <= len(t) <= 64) or not all(0x21 <= ord(c) <= 0x7E for c in t):
+            raise ValueError("team must be 1..64 printable non-space ASCII characters")
+        return t
 
     @staticmethod
     def _worker_principal_key(wid: str, trusted: bool) -> str:
@@ -2135,27 +2438,175 @@ class CoordinatorState:
             self._untrusted_lease_seeds.pop(lid_k, None)
 
         w_cur = self.workers.get(wkey)
+        affected_teams: set[str] = set()
         if w_cur is not None:
+            # Scrub revoked/forged DPs from individual and team leaderboards immediately
+            raw_tdps = w_cur.get("team_dps")
+            if isinstance(raw_tdps, dict):
+                for t_name, t_cnt in raw_tdps.items():
+                    affected_teams.add(t_name)
+                    t_rec = self.teams.get(t_name)
+                    if t_rec is not None:
+                        rem = int(t_rec.get("dps_accepted", 0)) - int(t_cnt)
+                        if rem <= 0:
+                            self.teams.pop(t_name, None)
+                        else:
+                            t_rec["dps_accepted"] = rem
+            w_cur["dps_accepted"] = 0
+            w_cur["team_dps"] = {}
+            w_cur["team_last_seen"] = {}
             w_cur["strikes"] = int(w_cur.get("strikes", 0)) + 1
             if w_cur["strikes"] >= self.max_strikes:
                 w_cur["banned"] = True
-        # Also mark all records previously submitted under this untrusted principal for pruning
+
+        # Unconditionally strip scrubbed spans from both _dp_rec_spans and _untrusted_rec_spans
+        # so late duplicate/forged callbacks cannot double-deduct or stack strikes across rounds.
+        kept_dp_spans: deque[tuple[int, int, str, str, str | None, int | None]] = deque(maxlen=65536)
+        scrubbed_by_bid: dict[int, int] = {}
+        for sp in self._dp_rec_spans:
+            r_lo, r_hi, span_wk, span_lid, span_team, span_bid = sp
+            if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
+                span_n = max(0, r_hi - r_lo)
+                if span_bid is not None and span_n > 0:
+                    scrubbed_by_bid[span_bid] = scrubbed_by_bid.get(span_bid, 0) + span_n
+                if w_cur is None and span_team:
+                    affected_teams.add(span_team)
+                    t_rec = self.teams.get(span_team)
+                    if t_rec is not None:
+                        rem = int(t_rec.get("dps_accepted", 0)) - span_n
+                        if rem <= 0:
+                            self.teams.pop(span_team, None)
+                        else:
+                            t_rec["dps_accepted"] = rem
+            else:
+                kept_dp_spans.append(sp)
+        self._dp_rec_spans = kept_dp_spans
+
+        # Recompute per-team last_seen on any remaining team touched by the cheater
+        for t_name in affected_teams:
+            t_rec = self.teams.get(t_name)
+            if t_rec is None:
+                continue
+            max_ls = 0.0
+            for owk, owv in self.workers.items():
+                if owk == wkey or owv.get("banned", False):
+                    continue
+                otdps = owv.get("team_dps")
+                if isinstance(otdps, dict) and int(otdps.get(t_name, 0)) > 0:
+                    otls = owv.get("team_last_seen")
+                    if isinstance(otls, dict) and t_name in otls:
+                        ols = float(otls[t_name])
+                    else:
+                        ols = float(owv.get("last_seen", 0.0))
+                    if ols > max_ls:
+                        max_ls = ols
+            t_rec["last_seen"] = max_ls
+
+        self._scrub_rolling_worker_unlocked(wkey, overflow_by_bid=scrubbed_by_bid)
+        # Collect and strip all records previously submitted under this untrusted principal for pruning
         bad_rids: list[int] = list(prune_rec_ids or ())
-        for r_lo, r_hi, span_wk, span_lid in self._untrusted_rec_spans:
+        kept_untrusted_spans: deque[tuple[int, int, str, str]] = deque(maxlen=65536)
+        for sp_u in self._untrusted_rec_spans:
+            r_lo, r_hi, span_wk, span_lid = sp_u
             if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
                 bad_rids.extend(range(r_lo, r_hi))
-        self._persist_state_unlocked()
+            else:
+                kept_untrusted_spans.append(sp_u)
+        self._untrusted_rec_spans = kept_untrusted_spans
+        # Persist tombstones BEFORE coordinator_state.json so a crash cannot leave forged records untombstoned
         if bad_rids:
             self.store.mark_records_for_pruning(bad_rids)
+        self._invalidate_leaderboard_cache()
+        self._persist_state_unlocked()
+
+    def _find_dp_rec_span_unlocked(self, rid: int) -> tuple[int, int, str, str, str | None, int | None] | None:
+        """Binary search over monotonic _dp_rec_spans (Python 3.9+ compatible)."""
+        spans = self._dp_rec_spans
+        lo = 0
+        hi = len(spans)
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if spans[mid][0] <= rid:
+                lo = mid + 1
+            else:
+                hi = mid
+        idx = lo - 1
+        if idx >= 0:
+            sp = spans[idx]
+            if sp[0] <= rid < sp[1]:
+                return sp
+        return None
 
     def _handle_forged_record_from_store(self, rec_id: int) -> None:
         with self._lock:
-            if self._closed:
+            if self._closed or not self._state_loaded:
                 return
             for r_lo, r_hi, span_wk, span_lid in self._untrusted_rec_spans:
                 if r_lo <= rec_id < r_hi:
+                    l_info = self.leases.get(span_lid)
+                    w_cur = self.workers.get(span_wk)
+                    if (l_info is not None and l_info.get("status") == "revoked") or (
+                        w_cur is not None and w_cur.get("banned", False)
+                    ):
+                        return
                     self._penalize_untrusted_cheater_unlocked(span_wk, span_lid, [rec_id])
                     return
+
+    def _handle_duplicate_records_from_store(self, dup_rids: list[int]) -> None:
+        if not dup_rids:
+            return
+        with self._lock:
+            if self._closed or not self._state_loaded:
+                return
+            changed = False
+            for rid in dup_rids:
+                matched = self._find_dp_rec_span_unlocked(rid)
+                if matched is None:
+                    continue
+                _, _, span_wk, span_lid, span_team, span_bid = matched
+                l_info = self.leases.get(span_lid)
+                if l_info is not None and l_info.get("status") == "revoked":
+                    continue
+                wrec = self.workers.get(span_wk)
+                if wrec is not None:
+                    prev_dps = int(wrec.get("dps_accepted", 0))
+                    if prev_dps > 0:
+                        wrec["dps_accepted"] = prev_dps - 1
+                        changed = True
+                    if span_team:
+                        tdps = wrec.get("team_dps")
+                        if isinstance(tdps, dict) and int(tdps.get(span_team, 0)) > 0:
+                            new_wt = int(tdps[span_team]) - 1
+                            if new_wt <= 0:
+                                tdps.pop(span_team, None)
+                                tls = wrec.get("team_last_seen")
+                                if isinstance(tls, dict):
+                                    tls.pop(span_team, None)
+                            else:
+                                tdps[span_team] = new_wt
+                            t_rec = self.teams.get(span_team)
+                            if t_rec is not None:
+                                rem_t = int(t_rec.get("dps_accepted", 0)) - 1
+                                if rem_t <= 0:
+                                    self.teams.pop(span_team, None)
+                                else:
+                                    t_rec["dps_accepted"] = rem_t
+                            changed = True
+                elif span_team:
+                    # Worker was evicted from self.workers: still keep self.teams consistent
+                    t_rec = self.teams.get(span_team)
+                    if t_rec is not None:
+                        rem_t = int(t_rec.get("dps_accepted", 0)) - 1
+                        if rem_t <= 0:
+                            self.teams.pop(span_team, None)
+                        else:
+                            t_rec["dps_accepted"] = rem_t
+                        changed = True
+                self._deduct_rolling_dp_unlocked(span_wk, 1, span_bid)
+                changed = True
+            if changed:
+                self._invalidate_leaderboard_cache()
+                self._persist_state_unlocked()
 
     def _run_async_audit_item(self, item: tuple, cancel_flag: ctypes.c_int) -> None:
         wkey, lease_id, rec_id, dp_u = item
@@ -2174,7 +2625,7 @@ class CoordinatorState:
         if rc == -2:
             return
         with self._lock:
-            if self._closed:
+            if self._closed or not self._state_loaded:
                 return
             if rc != 0 or rep is None or (rep[0], rep[1]) != (dp_u["x"], dp_u["y"]):
                 self._penalize_untrusted_cheater_unlocked(wkey, lease_id, [rec_id])
@@ -2188,8 +2639,10 @@ class CoordinatorState:
         bearer_token: str | None = None,
         gpu_info: dict | None = None,
         client_ip: str = "127.0.0.1",
+        team: str | None = None,
     ) -> dict:
         wid = self._validate_worker_id(worker_id)
+        norm_team = self._validate_team(team)
         trusted, _ = self.check_bearer_auth(bearer_token)
         if not trusted and not self.allow_public_workers:
             raise PermissionError("Valid Authorization Bearer token required")
@@ -2243,6 +2696,18 @@ class CoordinatorState:
                         f"Client IP reached max active public leases ({self.max_active_leases_per_public_ip})"
                     )
 
+            if not trusted and norm_team is not None:
+                used_teams: set[str] = set()
+                if wrec is not None and isinstance(wrec.get("team_dps"), dict):
+                    used_teams.update(wrec["team_dps"].keys())
+                for l_v in self.leases.values():
+                    if l_v.get("status") == "active" and l_v.get("worker_key") == wkey:
+                        lt_v = l_v.get("team")
+                        if isinstance(lt_v, str) and lt_v:
+                            used_teams.add(lt_v)
+                if len(used_teams) >= MAX_PUBLIC_TEAMS_PER_WORKER and norm_team not in used_teams:
+                    raise ValueError(f"Worker exceeded maximum distinct teams ({MAX_PUBLIC_TEAMS_PER_WORKER})")
+
             seed_lo, seed_hi = self._allocate_seed_range_unlocked(req_n)
             lease_id = secrets.token_hex(16)
             lease_token = secrets.token_hex(32)
@@ -2253,6 +2718,8 @@ class CoordinatorState:
                 wrec = {
                     "worker_key": wkey,
                     "worker_id": wid,
+                    "team": norm_team,
+                    "team_dps": {},
                     "trusted": trusted,
                     "strikes": 0,
                     "banned": False,
@@ -2263,6 +2730,9 @@ class CoordinatorState:
                 }
                 self.workers[wkey] = wrec
             else:
+                wrec["team"] = norm_team
+                if not isinstance(wrec.get("team_dps"), dict):
+                    wrec["team_dps"] = {}
                 wrec["last_seen"] = now
 
             safe_gpu = {}
@@ -2275,6 +2745,7 @@ class CoordinatorState:
                 "lease_id": lease_id,
                 "worker_key": wkey,
                 "worker_id": wid,
+                "team": norm_team,
                 "client_ip": client_ip,
                 "trusted": trusted,
                 "status": "active",
@@ -2296,6 +2767,7 @@ class CoordinatorState:
             self.leases[lease_id] = lease_doc
             if not trusted:
                 self._untrusted_lease_seeds[lease_id] = _UntrustedLeaseSeedTracker(seed_lo, seed_hi)
+            self._invalidate_leaderboard_cache()
             self._persist_state_unlocked()
 
         return {
@@ -2335,8 +2807,11 @@ class CoordinatorState:
         lease_token: str,
         seed_cursor: int | None = None,
         steps_delta: int = 0,
+        team: object = _TEAM_UNSET,
     ) -> dict:
         self._validate_steps_delta(steps_delta)
+        update_team = team is not _TEAM_UNSET
+        norm_team = self._validate_team(team) if update_team else None
         now = time.time()
         with self._lock:
             self._check_open_unlocked()
@@ -2358,6 +2833,25 @@ class CoordinatorState:
                 # Untrusted public workers cannot inflate confirmed_cursor without verified DP work
                 if trusted:
                     info["confirmed_cursor"] = max(prev_cur, seed_cursor)
+            if update_team:
+                if not trusted and norm_team is not None:
+                    used_teams: set[str] = set()
+                    if wrec is not None and isinstance(wrec.get("team_dps"), dict):
+                        used_teams.update(wrec["team_dps"].keys())
+                    for l_k, l_v in self.leases.items():
+                        if l_k != lease_id and l_v.get("status") == "active" and l_v.get("worker_key") == wkey:
+                            lt_v = l_v.get("team")
+                            if isinstance(lt_v, str) and lt_v:
+                                used_teams.add(lt_v)
+                    if len(used_teams) >= MAX_PUBLIC_TEAMS_PER_WORKER and norm_team not in used_teams:
+                        raise ValueError(
+                            f"Worker exceeded maximum distinct teams ({MAX_PUBLIC_TEAMS_PER_WORKER})"
+                        )
+                if info.get("team") != norm_team:
+                    info["team"] = norm_team
+                    if wrec is not None:
+                        wrec["team"] = norm_team
+                    self._invalidate_leaderboard_cache()
             if steps_delta > 0:
                 info["steps_reported"] = int(info["steps_reported"]) + steps_delta
                 self.total_steps_reported += steps_delta
@@ -2371,6 +2865,7 @@ class CoordinatorState:
                 "ok": True,
                 "solved": self.store.solution is not None,
                 "lease_id": lease_id,
+                "team": info.get("team"),
                 "confirmed_cursor": int(info["confirmed_cursor"]),
                 "last_batch_seq": int(info["last_batch_seq"]),
                 "seed_lo": lo,
@@ -2404,10 +2899,9 @@ class CoordinatorState:
             info["confirmed_cursor"] = cur
             info["status"] = "released"
             info["updated_at"] = now
-            self._untrusted_lease_seeds.pop(info["lease_id"], None)
-            reclaimed = hi - cur
-            if reclaimed > 0:
-                self._add_reclaimed_range_unlocked(cur, hi)
+            tracker = self._untrusted_lease_seeds.pop(info["lease_id"], None)
+            reclaimed = self._reclaim_range_excluding_seen_unlocked(cur, hi, tracker)
+            self._invalidate_leaderboard_cache()
             self._persist_state_unlocked()
             return {"ok": True, "status": "released", "reclaimed_seeds": reclaimed}
 
@@ -2737,11 +3231,41 @@ class CoordinatorState:
             self.total_steps_reported += steps_delta
             if sync_audits_done > 0:
                 self.total_audits_passed += sync_audits_done
+            lease_team = info.get("team")
+            if accepted_n > 0:
+                bid_now = self._record_rolling_dp_unlocked(now2, wkey, accepted_n)
+                self._dp_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id, lease_team, bid_now))
             if wrec is not None:
                 wrec["dps_accepted"] = int(wrec.get("dps_accepted", 0)) + accepted_n
                 wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
                 wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
                 wrec["last_seen"] = now2
+                if lease_team and accepted_n > 0:
+                    wrec["team"] = lease_team
+                    tdps = wrec.get("team_dps")
+                    if not isinstance(tdps, dict):
+                        tdps = {}
+                        wrec["team_dps"] = tdps
+                    tdps[lease_team] = int(tdps.get(lease_team, 0)) + accepted_n
+                    tls = wrec.get("team_last_seen")
+                    if not isinstance(tls, dict):
+                        tls = {}
+                        wrec["team_last_seen"] = tls
+                    tls[lease_team] = now2
+                    t_rec = self.teams.get(lease_team)
+                    if t_rec is None:
+                        self.teams[lease_team] = {
+                            "team": lease_team,
+                            "dps_accepted": accepted_n,
+                            "batches_accepted": 1,
+                            "last_seen": now2,
+                        }
+                    else:
+                        t_rec["dps_accepted"] = int(t_rec.get("dps_accepted", 0)) + accepted_n
+                        t_rec["batches_accepted"] = int(t_rec.get("batches_accepted", 0)) + 1
+                        t_rec["last_seen"] = now2
+            if accepted_n > 0 or res["solved"]:
+                self._invalidate_leaderboard_cache()
             self._persist_state_unlocked()
 
             return {
@@ -2783,6 +3307,173 @@ class CoordinatorState:
                 status["solution_record"] = self.store.solution_record
             return status
 
+    @staticmethod
+    def _slice_leaderboard_snapshot(snap: dict, lim: int) -> dict:
+        return {
+            **snap,
+            "workers": [dict(r) for r in snap["workers"][:lim]],
+            "teams": [dict(r) for r in snap["teams"][:lim]],
+        }
+
+    def get_leaderboard(self, limit: int = 50) -> dict:
+        """Return public verified leaderboard (individual contributors + teams), live rolling
+        verified step rate, and exact birthday collision probability. Never exposes secrets,
+        client IPs, lease tokens, or `solution_hex`."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be an int >= 1")
+        lim = min(200, limit)
+        mono_now = time.monotonic()
+        with self._lb_cache_lock:
+            snap = self._lb_cache_snapshot
+            if (
+                snap is not None
+                and (mono_now - self._lb_cache_monotonic) < self._lb_cache_ttl_sec
+                and snap["solved"] == (self.store.solution is not None)
+            ):
+                return self._slice_leaderboard_snapshot(snap, lim)
+
+        with self._lock:
+            # Double-checked locking: reuse snapshot if another thread just refreshed while waiting on self._lock
+            mono_chk = time.monotonic()
+            with self._lb_cache_lock:
+                snap2 = self._lb_cache_snapshot
+                if (
+                    snap2 is not None
+                    and (mono_chk - self._lb_cache_monotonic) < self._lb_cache_ttl_sec
+                    and snap2["solved"] == (self.store.solution is not None)
+                ):
+                    return self._slice_leaderboard_snapshot(snap2, lim)
+
+            now = time.time()
+            self._reap_expired_leases_unlocked(now)
+            self._prune_rolling_buckets_unlocked(now)
+
+            w = self.store.w
+            dp_weight = 1 << w
+            total_verified_dps = self.store.active_records
+            est_steps = total_verified_dps * dp_weight
+            expected_pct = (100.0 * float(est_steps)) / EXPECTED_NEG_MAP_STEPS
+            median_pct = (100.0 * float(est_steps)) / MEDIAN_NEG_MAP_STEPS
+            # Exact negation-map birthday CDF: P(collision <= S) = 1 - exp(-S^2 / n)
+            ratio_sq = (float(est_steps) ** 2) / float(ECCP131_N)
+            coll_prob = 1.0 if ratio_sq >= 700.0 else max(0.0, min(1.0, -math.expm1(-ratio_sq)))
+
+            recent_dps = sum(
+                int(slot["t"]) + int(slot.get("uo", 0)) + sum(int(v) for v in slot["u"].values())
+                for slot in self._recent_dp_buckets.values()
+            )
+            elapsed_win = max(60.0, min(ROLLING_RATE_WINDOW_SEC, max(0.0, now - self.started_at)))
+            rolling_raw_sps = (float(recent_dps) * float(dp_weight)) / elapsed_win
+            rolling_equiv_sps = rolling_raw_sps * math.sqrt(2.0)
+
+            active_leases = 0
+            active_wkeys: set[str] = set()
+            active_lease_teams: dict[str, set[str]] = {}
+            for l_doc in self.leases.values():
+                if l_doc.get("status") == "active":
+                    active_leases += 1
+                    wk = l_doc.get("worker_key")
+                    if isinstance(wk, str):
+                        active_wkeys.add(wk)
+                        lt = l_doc.get("team")
+                        if isinstance(lt, str) and lt:
+                            active_lease_teams.setdefault(wk, set()).add(lt)
+
+            denom_dps = max(1, total_verified_dps)
+            eligible_workers: list[tuple[int, str, str, dict, bool]] = []
+            team_members: dict[str, set[str]] = {}
+            team_active_members: dict[str, set[str]] = {}
+            active_workers_cnt = 0
+            for wk, wv in self.workers.items():
+                if wv.get("banned", False):
+                    continue
+                dps_n = int(wv.get("dps_accepted", 0))
+                last_seen = float(wv.get("last_seen", 0.0))
+                is_act = (wk in active_wkeys) or ((now - last_seen) <= ROLLING_RATE_WINDOW_SEC and dps_n > 0)
+                if is_act:
+                    active_workers_cnt += 1
+                cur_team = wv.get("team")
+                tdps = wv.get("team_dps") if isinstance(wv.get("team_dps"), dict) else {}
+                w_lease_teams = active_lease_teams.get(wk, ())
+                for t_name, t_cnt in tdps.items():
+                    if int(t_cnt) > 0:
+                        team_members.setdefault(t_name, set()).add(wk)
+                        if (t_name in w_lease_teams) or (is_act and cur_team == t_name):
+                            team_active_members.setdefault(t_name, set()).add(wk)
+                if dps_n > 0:
+                    eligible_workers.append((dps_n, str(wv.get("worker_id", "")), wk, wv, is_act))
+
+            eligible_workers.sort(key=lambda item: (-item[0], item[1], not bool(item[3].get("trusted", False)), item[2]))
+            workers_top = []
+            for rank, (dps_n, wid, _wk, wv, is_act) in enumerate(eligible_workers[:200], start=1):
+                share = min(100.0, max(0.0, 100.0 * float(dps_n) / float(denom_dps)))
+                workers_top.append({
+                    "rank": rank,
+                    "handle": wid,
+                    "team": wv.get("team"),
+                    "trusted": bool(wv.get("trusted", False)),
+                    "dps_accepted": dps_n,
+                    "estimated_steps": dps_n * dp_weight,
+                    "share_pct": round(share, 3),
+                    "active": is_act,
+                    "last_seen_unix": float(wv.get("last_seen", 0.0)),
+                })
+
+            eligible_teams: list[tuple[int, str, dict]] = [
+                (int(tv.get("dps_accepted", 0)), t_name, tv)
+                for t_name, tv in self.teams.items()
+                if int(tv.get("dps_accepted", 0)) > 0
+            ]
+            eligible_teams.sort(key=lambda item: (-item[0], item[1]))
+            active_teams_cnt = sum(
+                1 for _, t_name, _ in eligible_teams if bool(team_active_members.get(t_name))
+            )
+            teams_top = []
+            for rank, (dps_n, t_name, tv) in enumerate(eligible_teams[:200], start=1):
+                share = min(100.0, max(0.0, 100.0 * float(dps_n) / float(denom_dps)))
+                teams_top.append({
+                    "rank": rank,
+                    "team": t_name,
+                    "dps_accepted": dps_n,
+                    "estimated_steps": dps_n * dp_weight,
+                    "share_pct": round(share, 3),
+                    "member_count": len(team_members.get(t_name, ())),
+                    "active_members": len(team_active_members.get(t_name, ())),
+                    "last_seen_unix": float(tv.get("last_seen", 0.0)),
+                })
+
+            full_snap = {
+                "generated_at_unix": now,
+                "campaign_started_unix": self.started_at,
+                "solved": self.store.solution is not None,
+                "w": w,
+                "total_verified_dps": total_verified_dps,
+                "estimated_unique_steps": est_steps,
+                "expected_steps": EXPECTED_NEG_MAP_STEPS,
+                "median_steps": MEDIAN_NEG_MAP_STEPS,
+                "expected_progress_pct": expected_pct,
+                "median_progress_pct": median_pct,
+                "collision_probability": coll_prob,
+                "rolling_raw_steps_per_sec": rolling_raw_sps,
+                "rolling_equiv_steps_per_sec": rolling_equiv_sps,
+                "rolling_window_sec": elapsed_win,
+                "active_leases": active_leases,
+                "active_workers": active_workers_cnt,
+                "total_contributors": len(eligible_workers),
+                "active_teams": active_teams_cnt,
+                "total_teams": len(eligible_teams),
+                "audits_passed": self.total_audits_passed,
+                "audits_failed": self.total_audits_failed,
+                "public_workers_enabled": self.allow_public_workers,
+                "workers": workers_top,
+                "teams": teams_top,
+            }
+            with self._lb_cache_lock:
+                self._lb_cache_snapshot = full_snap
+                self._lb_cache_monotonic = time.monotonic()
+
+            return self._slice_leaderboard_snapshot(full_snap, lim)
+
 
 class CoordinatorHTTPServer(ThreadingHTTPServer):
     # Non-daemon tracked threads ensure server_close() joins all in-flight handlers before store.close()
@@ -2796,11 +3487,51 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
         max_concurrent_requests: int = 64,
         socket_timeout_sec: float = 15.0,
         trust_proxy_headers: bool = False,
+        cors_origin: str | None = None,
+        dashboard_html_path: str | Path | None = DEFAULT_DASHBOARD_HTML,
     ):
         if type(max_concurrent_requests) is not int or max_concurrent_requests < 1:
             raise ValueError("max_concurrent_requests must be an int >= 1")
         if isinstance(socket_timeout_sec, bool) or not isinstance(socket_timeout_sec, (int, float)) or not math.isfinite(socket_timeout_sec) or socket_timeout_sec <= 0:
             raise ValueError("socket_timeout_sec must be finite and > 0")
+        norm_cors: str | None = None
+        if cors_origin is not None:
+            if not isinstance(cors_origin, str):
+                raise ValueError("cors_origin must be None or a string")
+            c = cors_origin.strip()
+            if c:
+                if c != "*":
+                    if not all(0x21 <= ord(ch) <= 0x7E for ch in c):
+                        raise ValueError("cors_origin must be '*' or a strict RFC 6454 http(s):// origin")
+                    parsed_c = urllib.parse.urlsplit(c)
+                    try:
+                        port_c = parsed_c.port
+                    except ValueError as exc:
+                        raise ValueError("cors_origin has an invalid port") from exc
+                    if (
+                        parsed_c.scheme not in ("http", "https")
+                        or not parsed_c.hostname
+                        or parsed_c.netloc.endswith(":")
+                        or (port_c is not None and not (1 <= port_c <= 65535))
+                        or parsed_c.path != ""
+                        or parsed_c.query != ""
+                        or parsed_c.fragment != ""
+                        or parsed_c.username is not None
+                        or parsed_c.password is not None
+                        or "," in parsed_c.netloc
+                        or "\\" in parsed_c.netloc
+                        or urllib.parse.urlunsplit((parsed_c.scheme, parsed_c.netloc, "", "", "")) != c
+                    ):
+                        raise ValueError("cors_origin must be '*' or a strict RFC 6454 http(s):// origin")
+                norm_cors = c
+        dash_bytes: bytes | None = None
+        if dashboard_html_path is not None:
+            dp = Path(dashboard_html_path)
+            try:
+                if dp.is_file() and not dp.is_symlink() and dp.stat().st_size <= 1_048_576:
+                    dash_bytes = dp.read_bytes()
+            except OSError:
+                dash_bytes = None
         if ":" in str(server_address[0]):
             self.address_family = socket.AF_INET6
         self.coord = coord
@@ -2810,6 +3541,8 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
         self.public_req_sem = threading.BoundedSemaphore(pub_cap)
         self.socket_timeout_sec = float(socket_timeout_sec)
         self.trust_proxy_headers = bool(trust_proxy_headers)
+        self.cors_origin = norm_cors
+        self.dashboard_html_bytes = dash_bytes
         super().__init__(server_address, _CoordinatorRequestHandler)
 
     def process_request(self, request, client_address) -> None:
@@ -2893,12 +3626,47 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             return False, False
         return True, True
 
-    def _send_json(self, code: int, payload: dict) -> None:
+    def _send_json(
+        self,
+        code: int,
+        payload: dict,
+        *,
+        allow_cors: bool = False,
+        cache_control: str = "no-store",
+    ) -> None:
         body = json.dumps(payload).encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", cache_control)
+            if allow_cors and self.server.cors_origin:
+                self.send_header("Access-Control-Allow-Origin", self.server.cors_origin)
+                if self.server.cors_origin != "*":
+                    self.send_header("Vary", "Origin")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        self.close_connection = True
+
+    def _send_html(self, code: int, body: bytes) -> None:
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'none'",
+            )
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
@@ -2965,6 +3733,32 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             return None
         return obj
 
+    def do_OPTIONS(self) -> None:
+        allowed, held_pub = self._acquire_public_slot_if_untrusted()
+        if not allowed:
+            return
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+            if self.server.cors_origin and parsed.path in ("/api/v1/status", "/api/v1/leaderboard"):
+                try:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self.send_header("Access-Control-Allow-Origin", self.server.cors_origin)
+                    self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    self.send_header("Access-Control-Max-Age", "600")
+                    if self.server.cors_origin != "*":
+                        self.send_header("Vary", "Origin")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"})
+        finally:
+            if held_pub:
+                self.server.public_req_sem.release()
+
     def do_GET(self) -> None:
         allowed, held_pub = self._acquire_public_slot_if_untrusted()
         if not allowed:
@@ -2972,8 +3766,29 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         try:
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path == "/api/v1/status":
-                st = self.server.coord.get_status(bearer_token=self._extract_bearer())
-                self._send_json(HTTPStatus.OK, st)
+                bearer = self._extract_bearer()
+                st = self.server.coord.get_status(bearer_token=bearer)
+                # Never emit CORS headers on authenticated status responses (defense-in-depth for solution_hex)
+                self._send_json(HTTPStatus.OK, st, allow_cors=(bearer is None and "solution_hex" not in st))
+            elif parsed.path == "/api/v1/leaderboard":
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                lim = 50
+                if "limit" in qs:
+                    if len(qs["limit"]) != 1:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Duplicate limit parameter"})
+                        return
+                    raw_lim = qs["limit"][0].strip()
+                    if not (raw_lim and len(raw_lim) <= 9 and raw_lim.isascii() and raw_lim.isdigit()):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid limit parameter"})
+                        return
+                    lim = int(raw_lim)
+                    if lim < 1:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "limit must be >= 1"})
+                        return
+                lb = self.server.coord.get_leaderboard(limit=lim)
+                self._send_json(HTTPStatus.OK, lb, allow_cors=True, cache_control="public, max-age=5")
+            elif parsed.path in ("/", "/index.html") and self.server.dashboard_html_bytes is not None:
+                self._send_html(HTTPStatus.OK, self.server.dashboard_html_bytes)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
         except ServerBusyError as exc:
@@ -3004,18 +3819,22 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                     bearer_token=bearer,
                     gpu_info=doc.get("gpu_info"),
                     client_ip=client_ip,
+                    team=doc.get("team"),
                 )
                 self._send_json(HTTPStatus.OK, res)
             elif parsed.path == "/api/v1/heartbeat":
                 doc = self._read_json_body(max_bytes=16384)
                 if doc is None:
                     return
-                res = coord.heartbeat_lease(
-                    lease_id=doc.get("lease_id", ""),
-                    lease_token=doc.get("lease_token", ""),
-                    seed_cursor=doc.get("seed_cursor"),
-                    steps_delta=doc.get("steps_delta", 0),
-                )
+                hb_kwargs: dict = {
+                    "lease_id": doc.get("lease_id", ""),
+                    "lease_token": doc.get("lease_token", ""),
+                    "seed_cursor": doc.get("seed_cursor"),
+                    "steps_delta": doc.get("steps_delta", 0),
+                }
+                if "team" in doc:
+                    hb_kwargs["team"] = doc.get("team")
+                res = coord.heartbeat_lease(**hb_kwargs)
                 self._send_json(HTTPStatus.OK, res)
             elif parsed.path == "/api/v1/release":
                 doc = self._read_json_body(max_bytes=16384)
@@ -3170,13 +3989,20 @@ class CoordinatorClient:
     def status(self) -> dict:
         return self._request_json("GET", "/api/v1/status")
 
+    def leaderboard(self, limit: int = 50) -> dict:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be an int >= 1")
+        return self._request_json("GET", f"/api/v1/leaderboard?limit={min(200, limit)}")
+
     def acquire_lease(self, worker_id: str, requested_seeds: int | None = None,
-                      gpu_info: dict | None = None) -> dict:
+                      gpu_info: dict | None = None, team: str | None = None) -> dict:
         payload: dict = {"worker_id": worker_id}
         if requested_seeds is not None:
             payload["requested_seeds"] = requested_seeds
         if gpu_info is not None:
             payload["gpu_info"] = gpu_info
+        if team is not None:
+            payload["team"] = team
         return self._request_json(
             "POST",
             "/api/v1/lease",
@@ -3185,7 +4011,8 @@ class CoordinatorClient:
         )
 
     def heartbeat(self, lease_id: str, lease_token: str,
-                  seed_cursor: int | None = None, steps_delta: int = 0) -> dict:
+                  seed_cursor: int | None = None, steps_delta: int = 0,
+                  team: object = _TEAM_UNSET) -> dict:
         payload: dict = {
             "lease_id": lease_id,
             "lease_token": lease_token,
@@ -3193,6 +4020,8 @@ class CoordinatorClient:
         }
         if seed_cursor is not None:
             payload["seed_cursor"] = seed_cursor
+        if team is not _TEAM_UNSET:
+            payload["team"] = team
         return self._request_json(
             "POST",
             "/api/v1/heartbeat",
@@ -3985,7 +4814,8 @@ def _validate_worker_config(
     min_raw_bps: float | None = None,
     throughput_probe_sec: float = 5.0,
     worker_id: str | None = None,
-) -> tuple[float, float, float, float | None, float | None, float]:
+    team: str | None = None,
+) -> tuple[float, float, float, float | None, float | None, float, str | None]:
     if batch_per_thread is not None and (
         type(batch_per_thread) is not int or not (1 <= batch_per_thread <= solver_mod.INT32_MAX)
     ):
@@ -4031,7 +4861,8 @@ def _validate_worker_config(
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id must be None or a non-empty string")
         CoordinatorState._validate_worker_id(worker_id.strip()[:128])
-    return ckpt_sec, hb_sec, flush_sec, min_pwr, min_bps, probe_sec
+    norm_team = CoordinatorState._validate_team(team)
+    return ckpt_sec, hb_sec, flush_sec, min_pwr, min_bps, probe_sec, norm_team
 
 
 def check_spot_gpu_health(
@@ -4266,6 +5097,7 @@ class DistributedLeaseWorker:
         coordinator_url: str,
         work_dir: str | Path,
         worker_id: str | None = None,
+        team: str | None = None,
         auth_token: str | None = None,
         device_id: int = 0,
         batch_per_thread: int | None = None,
@@ -4292,6 +5124,7 @@ class DistributedLeaseWorker:
             min_power_limit_watts,
             min_raw_bps,
             throughput_probe_sec,
+            norm_team,
         ) = _validate_worker_config(
             batch_per_thread=batch_per_thread,
             num_threads=num_threads,
@@ -4305,6 +5138,7 @@ class DistributedLeaseWorker:
             min_raw_bps=min_raw_bps,
             throughput_probe_sec=throughput_probe_sec,
             worker_id=worker_id,
+            team=team,
         )
 
         self.client = CoordinatorClient(
@@ -4318,6 +5152,7 @@ class DistributedLeaseWorker:
         host_short = _sanitize_hostname_prefix(socket.gethostname(), max_len=32)
         raw_wid = (worker_id.strip() if worker_id else f"{host_short}-gpu{device_id}")[:128]
         self.worker_id = CoordinatorState._validate_worker_id(raw_wid)
+        self.team = norm_team
         self.device_id = device_id
         self.batch_per_thread = batch_per_thread
         self.num_threads = num_threads
@@ -4402,6 +5237,7 @@ class DistributedLeaseWorker:
                     worker_id=self.worker_id,
                     requested_seeds=req_seeds,
                     gpu_info={"device_id": self.device_id},
+                    team=self.team,
                 )
                 break
             except CoordinatorHTTPError as exc:
@@ -4470,6 +5306,7 @@ class DistributedLeaseWorker:
                         lease_token=entry["lease_token"],
                         seed_cursor=int(entry["cursor"]),
                         steps_delta=0,
+                        team=self.team,
                     )
                     break
                 except CoordinatorHTTPError as exc:
@@ -4525,6 +5362,7 @@ class DistributedLeaseWorker:
                 "version": 3,
                 "cfg_digest_hex": cfg_digest_hex,
                 "slot_ckpt_sha256": ckpt_sha,
+                "team": self.team,
                 "per_slot_steps_executed": multi.per_slot_steps_executed,
                 "leases": leases_payload,
                 "saved_at_unix": time.time(),
@@ -4932,7 +5770,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     gpu_ids = parse_gpu_targets(args.gpus)
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
     # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
-    _validate_worker_config(
+    norm_team = _validate_worker_config(
         batch_per_thread=args.batch_per_thread,
         num_threads=args.num_threads,
         steps_per_call=args.steps_per_call,
@@ -4943,7 +5781,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         min_raw_bps=getattr(args, "min_raw_bps", None),
         throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
         worker_id=args.worker_id,
-    )
+        team=getattr(args, "team", None),
+    )[-1]
     cuda_cnt = solver_mod.eccp131_cuda_device_count()
     if cuda_cnt > 0:
         for gid in gpu_ids:
@@ -4955,6 +5794,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             coordinator_url=args.coordinator,
             work_dir=args.work_dir,
             worker_id=args.worker_id,
+            team=norm_team,
             auth_token=auth_token,
             device_id=gpu_ids[0],
             batch_per_thread=args.batch_per_thread,
@@ -5012,8 +5852,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             str(Path(args.work_dir) / f"gpu_{gid}"),
             "--gpus",
             str(gid),
-            "--worker-id",
-            wid,
+            f"--worker-id={wid}",
             "--steps-per-call",
             str(args.steps_per_call),
             "--checkpoint-interval-sec",
@@ -5021,6 +5860,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             "--heartbeat-interval-sec",
             str(args.heartbeat_interval_sec),
         ]
+        if norm_team is not None:
+            cmd.append(f"--team={norm_team}")
         if args.batch_per_thread is not None:
             cmd.extend(["--batch-per-thread", str(args.batch_per_thread)])
         if args.num_threads is not None:
@@ -5161,6 +6002,8 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
             (args.host, args.port),
             coord,
             trust_proxy_headers=bool(args.trust_proxy_headers),
+            cors_origin=getattr(args, "cors_origin", None),
+            dashboard_html_path=None if getattr(args, "no_dashboard", False) else DEFAULT_DASHBOARD_HTML,
         )
         stop_once = threading.Event()
 
@@ -5201,6 +6044,8 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--admin-token", default=None, help="Explicit Bearer token required to reveal solution_hex over HTTP GET /api/v1/status (or set ECCP131_ADMIN_TOKEN)")
     ap_c.add_argument("--public-workers", action="store_true", help="Allow unauthenticated public contributors with C11 spot-replay auditing")
     ap_c.add_argument("--trust-proxy-headers", action="store_true", help="Trust X-Forwarded-For / X-Real-IP from loopback reverse proxies (127.0.0.1 / ::1)")
+    ap_c.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header for read-only GET /api/v1/status & /api/v1/leaderboard (e.g. https://eccp131.org or '*')")
+    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/index.html dashboard on GET /")
     ap_c.add_argument("--base-seed", type=int, default=1, help="Initial 64-bit walk seed offset (default: 1)")
     ap_c.add_argument("--lease-seeds", type=int, default=1 << 22, help="Default seeds allocated per lease (default: 4,194,304)")
     ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")
@@ -5217,6 +6062,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_w.add_argument("--work-dir", required=True, help="Local directory for .dpbin spool and live GPU slot checkpoints")
     ap_w.add_argument("--gpus", default="all", help="Comma-separated CUDA device IDs or 'all' (default: all)")
     ap_w.add_argument("--worker-id", default=None, help="Worker identifier prefix (default: <hostname>-gpu<id>)")
+    ap_w.add_argument("--team", default=None, help="Optional team/sponsor handle for public leaderboard attribution (1..64 printable ASCII, no spaces)")
     ap_w.add_argument("--auth-token", default=None, help="Bearer token for private fleet authentication (or set ECCP131_AUTH_TOKEN)")
     ap_w.add_argument("--batch-per-thread", type=int, default=None, help="Walks per GPU walker thread (default: auto by GPU arch — 12 on Blackwell sm_120, 16 on Ada sm_89, 12 otherwise)")
     ap_w.add_argument("--num-threads", type=int, default=None, help="Override GPU walker thread count")
@@ -5235,6 +6081,11 @@ def main(argv: list[str] | None = None) -> int:
     ap_s.add_argument("--auth-token", default=None, help="Optional admin Bearer token (prefer ECCP131_ADMIN_TOKEN env var to keep secrets out of process argv)")
     ap_s.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// coordinator URLs on trusted private links")
 
+    ap_l = sub.add_parser("leaderboard", help="Query public verified contributor & team leaderboard")
+    ap_l.add_argument("--coordinator", required=True, help="Coordinator base URL")
+    ap_l.add_argument("--limit", type=int, default=50, help="Max workers/teams returned (default: 50, max: 200)")
+    ap_l.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// coordinator URLs on trusted private links")
+
     args = ap.parse_args(argv)
     if args.cmd == "coordinator":
         return _run_coordinator_cli(args)
@@ -5246,6 +6097,12 @@ def main(argv: list[str] | None = None) -> int:
             args.coordinator, auth_token=tok, allow_insecure_http=args.allow_insecure_http
         ).status()
         print(json.dumps(st, indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "leaderboard":
+        lb = CoordinatorClient(
+            args.coordinator, allow_insecure_http=args.allow_insecure_http
+        ).leaderboard(limit=args.limit)
+        print(json.dumps(lb, indent=2, sort_keys=True))
         return 0
     return 1
 
