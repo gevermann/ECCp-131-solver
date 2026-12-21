@@ -31,5 +31,6 @@ public_worker_state/
 build/
 dist/
 private/
+.cloudflare/
 .nanoclimb/
 nanoclimb/workspaces/

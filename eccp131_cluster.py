@@ -3948,7 +3948,7 @@ class CoordinatorClient:
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        hdrs: dict[str, str] = {}
+        hdrs: dict[str, str] = {"User-Agent": "eccp131-worker/1.0"}
         if self.auth_token:
             hdrs["Authorization"] = f"Bearer {self.auth_token}"
         if extra:
