@@ -373,7 +373,7 @@
           <button id="join-docker" class="tab-btn active" type="button" aria-pressed="true">Docker (Linux / WSL2)</button>
           <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai</button>
           <button id="join-runpod" class="tab-btn" type="button" aria-pressed="false">RunPod</button>
-          <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source</button>
+          <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source (Linux CUDA)</button>
         </div>
       </div>
       <div class="join-grid">
@@ -846,7 +846,7 @@
             `python3 -O -u eccp131_cluster.py worker \\\n` +
             `  --work-dir ~/.eccp131_worker ${workerArgs}`;
           renderJoinSteps("", null);
-          note = "Compiles native C11 + CUDA libraries locally for your exact GPU architecture (requires nvcc 12.8+ or 13.x).";
+          note = "Requires Linux with an NVIDIA GPU (CUDA 12.8+ or 13.x). Compiles native C11 + CUDA libraries locally for your exact GPU architecture. (macOS currently hosts coordinators; Apple Silicon Metal GPU worker coming soon!)";
         }
         el("join-cmd").textContent = cmd;
         noteEl.textContent = note;
