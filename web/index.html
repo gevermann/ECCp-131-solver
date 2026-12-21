@@ -271,7 +271,7 @@
       <div>
         <h1>Certicom ECCp-131 Distributed Search</h1>
         <p class="subtitle">
-          Open-source Blackwell &amp; Ada CUDA Pollard&rsquo;s rho effort targeting the unsolved 1997
+          Open-source NVIDIA CUDA &amp; Apple Silicon Metal Pollard&rsquo;s rho effort targeting the unsolved 1997
           Certicom 131-bit prime elliptic curve (<code>n &asymp; 1.550 &times; 10<sup>39</sup></code>).
           Every submitted distinguished point is cryptographically curve-verified &amp; spot-audited in C11.
         </p>
@@ -283,8 +283,8 @@
     </header>
 
     <section class="grid-4">
-      <div class="card">
-        <div class="k-label">Verified Steps (Negation Map)</div>
+      <div class="card" title="Total work completed so far, inferred cryptographically from verified distinguished points (Verified DPs × 2^w)">
+        <div class="k-label">Steps Completed (DP-Verified)</div>
         <div id="k-steps" class="k-val accent">&mdash;</div>
         <div id="k-steps-sub" class="k-sub">&mdash;</div>
       </div>
@@ -373,7 +373,7 @@
           <button id="join-docker" class="tab-btn active" type="button" aria-pressed="true">Docker (Linux / WSL2)</button>
           <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai</button>
           <button id="join-runpod" class="tab-btn" type="button" aria-pressed="false">RunPod</button>
-          <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source (Linux CUDA)</button>
+          <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source (macOS Metal / Linux CUDA)</button>
         </div>
       </div>
       <div class="join-grid">
@@ -401,9 +401,11 @@
     <footer>
       <div>
         <strong>Verification &amp; Fair Accounting:</strong> Leaderboard rankings count only cryptographically verified,
-        curve-valid distinguished points (never self-reported step counters). Untrusted public batches undergo C11
-        first-DP walk-replay spot auditing; caught cheaters are automatically banned and scrubbed from both individual
-        and team totals.
+        curve-valid distinguished points (never self-reported step counters). Each verified <code>w</code>-bit DP
+        represents <code>2<sup>w</sup></code> expected negation-map walk steps on average, so
+        <em>Steps Completed</em> reflects each team&rsquo;s or contributor&rsquo;s verified work done so far
+        (<code>Verified DPs &times; 2<sup>w</sup></code>). Untrusted public batches undergo C11 first-DP walk-replay
+        spot auditing; caught cheaters are automatically banned and scrubbed from both individual and team totals.
       </div>
       <div>
         <strong>Prize &amp; Research Attribution Notice:</strong> Certicom/BlackBerry&rsquo;s 1997 ECC Challenge rules
@@ -629,12 +631,13 @@
 
         const trH = document.createElement("tr");
         const cols = state.lbTab === "teams"
-          ? [["#", ""], ["Team / Sponsor", ""], ["Members (Live/All)", "num"], ["Verified DPs", "num"], ["Est. Steps", "num"], ["Share", "num"]]
-          : [["#", ""], ["Contributor", ""], ["Team", ""], ["Verified DPs", "num"], ["Est. Steps", "num"], ["Share", "num"]];
-        cols.forEach(([label, cls]) => {
+          ? [["#", "", ""], ["Team / Sponsor", "", ""], ["Members (Live/All)", "num", ""], ["Verified DPs", "num", "Cryptographically verified distinguished points submitted so far"], ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w, not a target or self-reported count)"], ["Share", "num", "Percentage of total verified DPs completed so far"]]
+          : [["#", "", ""], ["Contributor", "", ""], ["Team", "", ""], ["Verified DPs", "num", "Cryptographically verified distinguished points submitted so far"], ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w, not a target or self-reported count)"], ["Share", "num", "Percentage of total verified DPs completed so far"]];
+        cols.forEach(([label, cls, tip]) => {
           const th = document.createElement("th");
           th.textContent = label;
           if (cls) th.className = cls;
+          if (tip) th.title = tip;
           trH.appendChild(th);
         });
         head.appendChild(trH);
@@ -742,7 +745,7 @@
         stTxt.textContent = state.demo ? "DEMO PREVIEW" : (solved ? "SOLVED!" : "LIVE SEARCH");
 
         el("k-steps").textContent = fmtSteps(estSteps);
-        el("k-steps-sub").textContent = `${fmtProgressPct(d.expected_progress_pct)} of ${(expSteps / 1e19).toFixed(2)}e19 expected`;
+        el("k-steps-sub").textContent = `${fmtProgressPct(d.expected_progress_pct)} of ${(expSteps / 1e19).toFixed(2)}e19 expected total`;
         el("k-prob").textContent = fmtProb(d.collision_probability, solved);
         el("k-prob-sub").textContent = `Median (50%): ${(medSteps / 1e19).toFixed(2)}e19 | w=${wBits}`;
         el("k-rate").textContent = fmtRate(rateRaw);
@@ -846,7 +849,7 @@
             `python3 -O -u eccp131_cluster.py worker \\\n` +
             `  --work-dir ~/.eccp131_worker ${workerArgs}`;
           renderJoinSteps("", null);
-          note = "Requires Linux with an NVIDIA GPU (CUDA 12.8+ or 13.x). Compiles native C11 + CUDA libraries locally for your exact GPU architecture. (macOS currently hosts coordinators; Apple Silicon Metal GPU worker coming soon!)";
+          note = "Works out of the box on Apple Silicon Macs (M1–M6 via native Metal GPU, Command Line Tools only — no full Xcode required) and Linux NVIDIA GPUs (CUDA 12.8+ / 13.x). Auto-detects CUDA or Metal (--backend auto).";
         }
         el("join-cmd").textContent = cmd;
         noteEl.textContent = note;

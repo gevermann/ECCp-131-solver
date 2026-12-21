@@ -2737,7 +2737,7 @@ class CoordinatorState:
 
             safe_gpu = {}
             if isinstance(gpu_info, dict):
-                for k in ("device_name", "device_id", "total_walks", "is_warpspec"):
+                for k in ("device_name", "device_id", "total_walks", "is_warpspec", "backend"):
                     if k in gpu_info and isinstance(gpu_info[k], (str, int, bool)):
                         safe_gpu[k] = str(gpu_info[k])[:128] if isinstance(gpu_info[k], str) else gpu_info[k]
 
@@ -4769,6 +4769,26 @@ class SpotGpuHealthError(RuntimeError):
 
 
 EXIT_CODE_GPU_HEALTH_FAILED = 78  # EX_CONFIG: fail-fast exit code for spot fleet orchestrators
+VALID_GPU_BACKENDS = ("auto", "cuda", "metal")
+
+
+def resolve_gpu_backend(backend: str = "auto") -> str:
+    if not isinstance(backend, str) or backend not in VALID_GPU_BACKENDS:
+        raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {backend!r}")
+    if backend != "auto":
+        return backend
+    if solver_mod.eccp131_cuda_device_count() > 0:
+        return "cuda"
+    if solver_mod.eccp131_metal_device_count() > 0:
+        return "metal"
+    return "metal" if sys.platform == "darwin" else "cuda"
+
+
+def gpu_device_count_for_backend(backend: str) -> int:
+    resolved = resolve_gpu_backend(backend)
+    if resolved == "metal":
+        return solver_mod.eccp131_metal_device_count()
+    return solver_mod.eccp131_cuda_device_count()
 
 
 def _validate_positive_finite(
@@ -4877,11 +4897,13 @@ def check_spot_gpu_health(
     num_threads: int | None = None,
     steps_per_call: int = DEFAULT_STEPS_PER_CALL,
     stop_event: threading.Event | None = None,
+    backend: str = "cuda",
 ) -> dict:
-    """Validate optional board power limit (`nvidia-smi` with 10s timeout & CUDA_VISIBLE_DEVICES
-    remapping), run a full 1-CTA WarpSpec (480x12 = 5,760 walks x 64 steps) GPU vs C11
-    bit-exact self-test, and optionally measure sustained full-GPU raw throughput (`min_raw_bps`,
-    in billions of raw steps/sec) on `device_id` before leasing work."""
+    """Validate optional board power limit (`nvidia-smi` on CUDA with 10s timeout &
+    CUDA_VISIBLE_DEVICES remapping), run a GPU vs C11 bit-exact boot self-test, and
+    optionally measure sustained full-GPU raw throughput (`min_raw_bps`, in billions
+    of raw steps/sec) on `device_id` before leasing work."""
+    resolved_backend = resolve_gpu_backend(backend)
     if type(device_id) is not int or not (0 <= device_id <= solver_mod.INT32_MAX):
         raise ValueError(f"device_id must be an int in [0, {solver_mod.INT32_MAX}]")
     if type(w) is not int or not (1 <= w <= 63):
@@ -4921,6 +4943,7 @@ def check_spot_gpu_health(
 
     if stop_event is not None and stop_event.is_set():
         return {
+            "backend": resolved_backend,
             "device_id": device_id,
             "device_name": "",
             "is_warpspec": False,
@@ -4933,6 +4956,10 @@ def check_spot_gpu_health(
 
     pwr_limit = None
     if min_power_limit_watts is not None:
+        if resolved_backend != "cuda":
+            raise SpotGpuHealthError(
+                "--min-power-limit-watts requires CUDA nvidia-smi and is not supported on Metal backend"
+            )
         smi_target = _resolve_nvidia_smi_target(device_id)
         smi_env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
         try:
@@ -4960,6 +4987,7 @@ def check_spot_gpu_health(
 
     if stop_event is not None and stop_event.is_set():
         return {
+            "backend": resolved_backend,
             "device_id": device_id,
             "device_name": "",
             "is_warpspec": False,
@@ -4971,10 +4999,19 @@ def check_spot_gpu_health(
         }
 
     table = build_eccp131_table(q_point=q_point, tag=tag)
-    n_thr, b_thr = 480, 12  # Full 1-CTA 15+1 WarpSpec configuration (5,760 walks)
+    if resolved_backend == "metal":
+        solver_cls = solver_mod.EccP131MetalSolver
+        n_thr, b_thr = 64, 16
+        sample_slots = (0, 1, 31, 32, 63, 64 * 7 + 17, 64 * 8, 64 * 15 + 63)
+        backend_label = "Metal"
+    else:
+        solver_cls = solver_mod.EccP131CudaSolver
+        n_thr, b_thr = 480, 12  # Full 1-CTA 15+1 WarpSpec configuration (5,760 walks)
+        sample_slots = (0, 1, 31, 32, 224, 479, 480 * 5 + 17, 480 * 6, 480 * 6 + 320, 480 * 11 + 479)
+        backend_label = "CUDA"
     seeds = iter(range(10_000, 10_000 + n_thr * b_thr + 64))
     try:
-        with solver_mod.EccP131CudaSolver(
+        with solver_cls(
             w=w,
             num_threads=n_thr,
             batch_per_thread=b_thr,
@@ -4986,7 +5023,6 @@ def check_spot_gpu_health(
             track_collisions=False,
         ) as s:
             s.step(64, auto_replace=False)
-            sample_slots = (0, 1, 31, 32, 224, 479, 480 * 5 + 17, 480 * 6, 480 * 6 + 320, 480 * 11 + 479)
             for idx in sample_slots:
                 st = s.get_walk_state(idx)
                 if st["steps"] < 1:
@@ -5000,17 +5036,26 @@ def check_spot_gpu_health(
             if s_lib is not None:
                 if res_batch is None:
                     try:
-                        res_batch = solver_mod.eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=s_lib)
+                        if resolved_backend == "metal":
+                            res_batch = solver_mod.eccp131_metal_recommended_batch_for_device(device_id=device_id, lib=s_lib)
+                        else:
+                            res_batch = solver_mod.eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=s_lib)
                     except Exception:
                         pass
-                if res_threads is None and hasattr(s_lib, "eccp131_cuda_recommended_threads_for_device"):
+                rec_thr_attr = (
+                    "eccp131_metal_recommended_threads_for_device"
+                    if resolved_backend == "metal"
+                    else "eccp131_cuda_recommended_threads_for_device"
+                )
+                if res_threads is None and hasattr(s_lib, rec_thr_attr):
                     try:
-                        rt = int(s_lib.eccp131_cuda_recommended_threads_for_device(device_id))
+                        rt = int(getattr(s_lib, rec_thr_attr)(device_id))
                         if rt > 0:
                             res_threads = rt
                     except Exception:
                         pass
             info = {
+                "backend": resolved_backend,
                 "device_id": s.device_id,
                 "device_name": s.device_name,
                 "is_warpspec": s.is_warpspec,
@@ -5023,14 +5068,14 @@ def check_spot_gpu_health(
     except SpotGpuHealthError:
         raise
     except (RuntimeError, OSError, ValueError) as exc:
-        raise SpotGpuHealthError(f"GPU {device_id} CUDA boot self-test failed: {exc}") from exc
+        raise SpotGpuHealthError(f"GPU {device_id} {backend_label} boot self-test failed: {exc}") from exc
 
     if min_raw_bps is not None:
         if stop_event is not None and stop_event.is_set():
             info["stopped"] = True
             return info
         try:
-            with solver_mod.EccP131CudaSolver(
+            with solver_cls(
                 w=w,
                 num_threads=num_threads,
                 batch_per_thread=batch_per_thread,
@@ -5114,7 +5159,10 @@ class DistributedLeaseWorker:
         engine_factory=None,
         transport=None,
         allow_insecure_http: bool = False,
+        backend: str = "auto",
     ):
+        if not isinstance(backend, str) or backend not in VALID_GPU_BACKENDS:
+            raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {backend!r}")
         if type(device_id) is not int or not (0 <= device_id <= solver_mod.INT32_MAX):
             raise ValueError(f"device_id must be an int in [0, {solver_mod.INT32_MAX}]")
         (
@@ -5154,6 +5202,10 @@ class DistributedLeaseWorker:
         self.worker_id = CoordinatorState._validate_worker_id(raw_wid)
         self.team = norm_team
         self.device_id = device_id
+        self.backend = backend
+        self._resolved_backend: str | None = None if backend == "auto" else backend
+        self._gpu_device_name: str | None = None
+        self._gpu_is_warpspec: bool | None = None
         self.batch_per_thread = batch_per_thread
         self.num_threads = num_threads
         self._resolved_batch_per_thread = batch_per_thread
@@ -5207,15 +5259,17 @@ class DistributedLeaseWorker:
         if self.lease_seeds is not None:
             req_seeds = self.lease_seeds
         else:
+            default_thr = 16384 if self._resolved_backend == "metal" else 81600
+            default_b = 32 if self._resolved_backend == "metal" else solver_mod.ADA_SM89_BATCH_PER_THREAD
             est_thr = (
                 self._resolved_num_threads
                 if self._resolved_num_threads is not None
-                else (8 if self.engine_factory is not None else 81600)
+                else (8 if self.engine_factory is not None else default_thr)
             )
             est_b = (
                 self._resolved_batch_per_thread
                 if self._resolved_batch_per_thread is not None
-                else (4 if self.engine_factory is not None else solver_mod.ADA_SM89_BATCH_PER_THREAD)
+                else (4 if self.engine_factory is not None else default_b)
             )
             est_walks = est_thr * est_b
             req_seeds = max(est_walks * 8, 4096)
@@ -5227,6 +5281,16 @@ class DistributedLeaseWorker:
                         campaign["max_untrusted_lease_seeds"] >= 1):
                     req_seeds = min(req_seeds, int(campaign["max_untrusted_lease_seeds"]))
 
+        gpu_info: dict = {"device_id": self.device_id}
+        if self._resolved_backend is not None:
+            gpu_info["backend"] = self._resolved_backend
+        if self._gpu_device_name is not None:
+            gpu_info["device_name"] = self._gpu_device_name
+        if self._gpu_is_warpspec is not None:
+            gpu_info["is_warpspec"] = self._gpu_is_warpspec
+        if self._resolved_num_threads is not None and self._resolved_batch_per_thread is not None:
+            gpu_info["total_walks"] = self._resolved_num_threads * self._resolved_batch_per_thread
+
         max_attempts = 6 if retry_transient else 1
         acq = None
         for attempt in range(max_attempts):
@@ -5236,7 +5300,7 @@ class DistributedLeaseWorker:
                 acq = self.client.acquire_lease(
                     worker_id=self.worker_id,
                     requested_seeds=req_seeds,
-                    gpu_info={"device_id": self.device_id},
+                    gpu_info=gpu_info,
                     team=self.team,
                 )
                 break
@@ -5418,7 +5482,12 @@ class DistributedLeaseWorker:
                 init_walks=init_walks,
                 device_id=self.device_id,
             )
-        return solver_mod.EccP131CudaSolver(
+        solver_cls = (
+            solver_mod.EccP131MetalSolver
+            if self._resolved_backend == "metal"
+            else solver_mod.EccP131CudaSolver
+        )
+        return solver_cls(
             w=w,
             num_threads=self.num_threads,
             batch_per_thread=self.batch_per_thread,
@@ -5490,6 +5559,8 @@ class DistributedLeaseWorker:
         if self._stop_event.is_set():
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         if self.engine_factory is None:
+            resolved_backend = resolve_gpu_backend(self.backend)
+            self._resolved_backend = resolved_backend
             health = check_spot_gpu_health(
                 device_id=self.device_id,
                 w=int(campaign["w"]),
@@ -5502,11 +5573,16 @@ class DistributedLeaseWorker:
                 num_threads=self.num_threads,
                 steps_per_call=self.steps_per_call,
                 stop_event=self._stop_event,
+                backend=resolved_backend,
             )
             if health.get("batch_per_thread") is not None:
                 self._resolved_batch_per_thread = int(health["batch_per_thread"])
             if health.get("num_threads") is not None:
                 self._resolved_num_threads = int(health["num_threads"])
+            if health.get("device_name"):
+                self._gpu_device_name = str(health["device_name"])[:128]
+            if isinstance(health.get("is_warpspec"), bool):
+                self._gpu_is_warpspec = health["is_warpspec"]
         if self._stop_event.is_set():
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
@@ -5536,15 +5612,17 @@ class DistributedLeaseWorker:
 
         max_steps = int(campaign["max_steps"])
         if resumed:
+            engine_ctx = None
             try:
                 engine_ctx = self._build_engine(campaign, rng_t=multi, init_walks=False)
                 engine_ctx.load_slot_checkpoint(self.slot_ckpt_path)
             except (ValueError, OSError):
                 # Incompatible slot grid (e.g. changed --batch-per-thread): release & start clean
-                try:
-                    engine_ctx.close()
-                except Exception:
-                    pass
+                if engine_ctx is not None:
+                    try:
+                        engine_ctx.close()
+                    except Exception:
+                        pass
                 for l_obj in multi.leases:
                     try:
                         self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
@@ -5744,11 +5822,32 @@ class DistributedLeaseWorker:
         }
 
 
-def parse_gpu_targets(gpus_spec: str) -> list[int]:
+def parse_gpu_targets(gpus_spec: str, backend: str = "auto") -> list[int]:
+    if not isinstance(backend, str) or backend not in VALID_GPU_BACKENDS:
+        raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {backend!r}")
     spec = gpus_spec.strip().lower()
     if spec == "all":
+        resolved = resolve_gpu_backend(backend)
+        if resolved == "metal":
+            n = solver_mod.eccp131_metal_device_count()
+            if n <= 0:
+                if backend == "auto":
+                    raise RuntimeError(
+                        "No CUDA or Metal GPU devices detected (`--gpus all`). "
+                        "On macOS, run `make` to build native/libeccp131_metal.dylib."
+                    )
+                raise RuntimeError(
+                    "No Metal GPU devices detected (`--gpus all`). "
+                    "On macOS, run `make` to build native/libeccp131_metal.dylib."
+                )
+            return list(range(n))
         n = solver_mod.eccp131_cuda_device_count()
         if n <= 0:
+            if backend == "auto":
+                raise RuntimeError(
+                    "No CUDA or Metal GPU devices detected (`--gpus all`). "
+                    "On macOS, run `make` to build native/libeccp131_metal.dylib."
+                )
             raise RuntimeError("No CUDA devices detected (`--gpus all`)")
         return list(range(n))
     ids: list[int] = []
@@ -5767,7 +5866,8 @@ def parse_gpu_targets(gpus_spec: str) -> list[int]:
 
 
 def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
-    gpu_ids = parse_gpu_targets(args.gpus)
+    req_backend = getattr(args, "backend", "auto")
+    resolved_backend = resolve_gpu_backend(req_backend)
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
     # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
     norm_team = _validate_worker_config(
@@ -5783,11 +5883,30 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         worker_id=args.worker_id,
         team=getattr(args, "team", None),
     )[-1]
-    cuda_cnt = solver_mod.eccp131_cuda_device_count()
-    if cuda_cnt > 0:
-        for gid in gpu_ids:
-            if gid >= cuda_cnt:
-                raise ValueError(f"Requested CUDA device {gid} out of range (only {cuda_cnt} visible GPU(s))")
+    spec = args.gpus.strip().lower()
+    explicit_ids = None if spec == "all" else parse_gpu_targets(args.gpus, backend=resolved_backend)
+    dev_cnt = gpu_device_count_for_backend(resolved_backend)
+    backend_label = "Metal" if resolved_backend == "metal" else "CUDA"
+    if dev_cnt <= 0:
+        hint = " (run `make` to build native/libeccp131_metal.dylib)" if resolved_backend == "metal" else ""
+        print(
+            f"[eccp131] GPU health check failed: No {backend_label} GPU devices detected{hint}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return EXIT_CODE_GPU_HEALTH_FAILED
+    gpu_ids = list(range(dev_cnt)) if explicit_ids is None else explicit_ids
+    for gid in gpu_ids:
+        if gid >= dev_cnt:
+            raise ValueError(f"Requested {backend_label} device {gid} out of range (only {dev_cnt} visible GPU(s))")
+    if resolved_backend != "cuda" and args.min_power_limit_watts is not None:
+        print(
+            "[eccp131] GPU health check failed: --min-power-limit-watts requires CUDA nvidia-smi "
+            "and is not supported on Metal backend",
+            file=sys.stderr,
+            flush=True,
+        )
+        return EXIT_CODE_GPU_HEALTH_FAILED
 
     if len(gpu_ids) == 1:
         worker = DistributedLeaseWorker(
@@ -5807,6 +5926,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             min_raw_bps=getattr(args, "min_raw_bps", None),
             throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
             allow_insecure_http=args.allow_insecure_http,
+            backend=resolved_backend,
         )
 
         def _handle_sig(_signum, _frame):
@@ -5852,6 +5972,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             str(Path(args.work_dir) / f"gpu_{gid}"),
             "--gpus",
             str(gid),
+            "--backend",
+            resolved_backend,
             f"--worker-id={wid}",
             "--steps-per-call",
             str(args.steps_per_call),
@@ -6060,11 +6182,12 @@ def main(argv: list[str] | None = None) -> int:
     ap_w = sub.add_parser("worker", help="Run single- or multi-GPU distributed lease worker")
     ap_w.add_argument("--coordinator", required=True, help="Coordinator base URL (e.g. https://coord.example.com or http://127.0.0.1:13100)")
     ap_w.add_argument("--work-dir", required=True, help="Local directory for .dpbin spool and live GPU slot checkpoints")
-    ap_w.add_argument("--gpus", default="all", help="Comma-separated CUDA device IDs or 'all' (default: all)")
+    ap_w.add_argument("--gpus", default="all", help="Comma-separated GPU device IDs or 'all' (default: all)")
+    ap_w.add_argument("--backend", choices=VALID_GPU_BACKENDS, default="auto", help="GPU backend: auto (CUDA if available, else Apple Silicon Metal), cuda, or metal (default: auto)")
     ap_w.add_argument("--worker-id", default=None, help="Worker identifier prefix (default: <hostname>-gpu<id>)")
     ap_w.add_argument("--team", default=None, help="Optional team/sponsor handle for public leaderboard attribution (1..64 printable ASCII, no spaces)")
     ap_w.add_argument("--auth-token", default=None, help="Bearer token for private fleet authentication (or set ECCP131_AUTH_TOKEN)")
-    ap_w.add_argument("--batch-per-thread", type=int, default=None, help="Walks per GPU walker thread (default: auto by GPU arch — 12 on Blackwell sm_120, 16 on Ada sm_89, 12 otherwise)")
+    ap_w.add_argument("--batch-per-thread", type=int, default=None, help="Walks per GPU walker thread (default: auto by GPU arch — 12 on Blackwell sm_120, 16 on Ada sm_89, 32 on Apple Silicon Metal, 12 otherwise)")
     ap_w.add_argument("--num-threads", type=int, default=None, help="Override GPU walker thread count")
     ap_w.add_argument("--steps-per-call", type=int, default=DEFAULT_STEPS_PER_CALL, help=f"Steps per GPU launch batch (default: {DEFAULT_STEPS_PER_CALL})")
     ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")
