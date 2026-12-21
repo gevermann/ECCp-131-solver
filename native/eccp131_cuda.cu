@@ -4,33 +4,35 @@
  * Prime field:
  *   p = 0x04_8E1D43F2_93469E33_194C4318_6B3ABC0B  (131 bits, R = 2^140 in 5x28-bit)
  *
- * Architecture (ABI v11; phase-locked split Fast/Snap WarpSpec + unified 1-loop Pornin 2020
- * binary XGCD + single-copy unrolled ping-pong hot loop + L1::no_allocate streaming stores +
- * unpacked 5-reg FastPrefHiRegs + PTX sub.cc/subc.cc reductions — 33.01 B raw / 46.69 B equiv
- * sustained 10m soak @ 600 W, B=12; 33.19 B w=30 / 33.51 B w=32 (47.40 B equiv) in 30 s bench,
- * CUDA 13.3.73 on RTX 5090):
+ * Architecture (ABI v11; phase-locked split Fast/Snap WarpSpec + compact 1-loop predicated PTX
+ * Pornin 2020 binary XGCD + single-copy unrolled ping-pong hot loop + borrow-free P2_R redundant
+ * subtractions + L1::no_allocate + L2::evict_last streaming loads & stores + unpacked 5-reg
+ * FastPrefHiRegs + PTX sub.cc/subc.cc reductions — ~34.45 B raw / ~48.72 B equiv @ 600 W, B=12,
+ * CUDA 13.3 on RTX 5090):
  *   1. PTX mad.wide.u32 + funnelshift shr28_u32 + add.cc/addc 5x28-bit Montgomery arithmetic
- *      (R = 2^140, literal immediates for p/2p/3p, fused mont_sqr_sub2_p3_28 + mont_mul_sub_p_28
- *      via excess-borrow decomposition into free high columns, branchless mod_neg28_nz,
- *      compile-time W_MODE in {28, 30, 32} specialization, ZERO mont_reduce in the hot loop).
- *   2. Unified 1-loop Pornin 2020 5x30-bit binary XGCD modular inversion (mont_inv28_divsteps_ee)
- *      with native sm_120 64-bit IMNMX.U64/SEL.64/IADD.64 packed 2x32-bit transition matrix,
- *      u = R^2 mod p initialization (zero trailing Montgomery multiply), warp-synchronous exact
- *      60-bit tail + xa==0 early exit (~7 rounds = 210 steps avg, 14.1 KiB compact I-cache
- *      footprint via #pragma unroll 15), and register-unrolled 5-way inverter tree (0 spills).
+ *      (R = 2^140, literal immediates for p/2p/3p, unmasked row-0 m0 reduction, decoupled CIOS
+ *      accumulators, borrow-free P2_R redundant sub_red_28/sub_p_28_red, fused mont_sqr_sub2_p3_28
+ *      + mont_mul_sub_p_28 via excess-borrow decomposition into free high columns, branchless
+ *      mod_neg28_nz, compile-time W_MODE in {28, 30, 32} specialization, ZERO mont_reduce in hot loop).
+ *   2. Compact 1-loop Pornin 2020 5x30-bit binary XGCD modular inversion (mont_inv28_divsteps_ee)
+ *      with branchless predicated PTX 64-bit inner step (setp.lt.and.u64 / selp.u64 / @p_odd sub.u64,
+ *      packed 2x32-bit transition matrix, #pragma unroll 10 to keep L1 I-cache footprint compact
+ *      alongside the 6x-unrolled walker loop), u = R^2 mod p initialization (zero trailing
+ *      Montgomery multiply), warp-synchronous exact 60-bit tail + xa==0 early exit (~7 rounds =
+ *      210 steps avg), and register-unrolled 5-way inverter tree (0 spills).
  *   3. Double-Buffered Warp-Specialized Producer-Consumer Kernel (15+1 M=3, 16 warps/CTA):
  *        - 15 walker warps + 1 dedicated inverter warp balanced across all 4 SM subcores
  *          (SC0..SC2 = 4 walkers each, SC3 = 3 walkers + 1 inverter).
  *        - Ping-Pong Fused Single-Pass (dir = step & 1) with single-copy compile-time unrolling
- *          of the pure-fast hot k-loop (collapsing 5-way FastPrefHiRegs dispatch into <=1 SEL
- *          while keeping walker + Pornin hot code compact inside SM L1 I-cache), LSU scoreboard
- *          decoupling, coherent ld.global.L1::no_allocate + L2::evict_last streaming loads, and
- *          st.global.L1::no_allocate streaming stores.
+ *          of the pure-fast hot k-loop, direct SMEM prefix pointer stepping, LSU scoreboard
+ *          decoupling, and hoisted L2::evict_last cache-hint policy on BOTH ld.global.L1::no_allocate
+ *          streaming loads AND st.global.L1::no_allocate streaming stores.
  *        - 3-warp symmetric parallel pre-merge via non-aligned named barrier.sync with pair
  *          products cached in registers (pp0, pp1) and 10-slot vectorized uint4 sh_comm.
  *        - Unpacked 40 B/walk state (uint4 x_lo + uint4 y_lo + uint2 xy4 embedding 8-bit
  *          branch_j and 1-bit active flag -> 0 branch/active buffers).
- *        - 256-entry pre-added (rx+p, ry+p) walk table in SMEM (10 KB) + 5 vectorized uint4
+ *        - 256-entry pre-added walk table in SMEM (10 KB; rx+p and excess-borrow ry+2p in WarpSpec
+ *          for borrow-free sub_red_28, rx+p and ry+p in general fallback) + 5 vectorized uint4
  *          SMEM prefix slots/bank (WS_SH_PREF = 5, 97.5 KB <= 99 KB SMEM), eliminating 100%
  *          of global prefix L2 traffic at B = 12 (39.2 MB L2-resident working set on RTX 5090).
  *   4. General fallback kernel for arbitrary small/custom grids or GPUs with < 99 KB SMEM,
@@ -348,7 +350,70 @@ __device__ __forceinline__ u140m sub_pre_28(u140m ap, u140m b) {
 #endif
 }
 
+static constexpr uint32_t P_B0 = P0 + 0xf0000000u;
+static constexpr uint32_t P_B1 = P1 + 0xf0000000u;
+static constexpr uint32_t P_B2 = P2 + 0xf0000000u;
+static constexpr uint32_t P_B3 = P3 + 0xf0000000u;
+
+/* Excess-borrow decomposition of 2*p for borrow-free redundant subtraction:
+ *   P2_R0 + (P2_R1 << 28) + (P2_R2 << 56) + (P2_R3 << 84) + (P2_R4 << 112) == 2*p,
+ * with every low limb P2_Ri > 2^28 so P2_Ri + a_i - b_i is strictly positive and < 3 * 2^28
+ * (in [0x06757817, 0x2d3c6630] for canonical a, b < p) without carry/borrow chains when fed
+ * as the second operand of mont_mul_sub_p_28 (with masked row-0 m0: max accumulator <= 0.753 * 2^60). */
+static constexpr uint32_t P2_R0 = P2_0 + (1u << 28);
+static constexpr uint32_t P2_R1 = P2_1 - 1u + (1u << 28);
+static constexpr uint32_t P2_R2 = P2_2 - 1u + (1u << 28);
+static constexpr uint32_t P2_R3 = P2_3 - 1u + (1u << 28);
+static constexpr uint32_t P2_R4 = P2_4 - 1u;
+static_assert(((uint64_t)P2_R0 + ((uint64_t)P2_R1 << 28)) ==
+              ((uint64_t)P2_0 + ((uint64_t)P2_1 << 28) + (1ULL << 56)), "P2_R low");
+static_assert(((uint64_t)P2_R2 + 1ULL + ((uint64_t)P2_R3 << 28)) ==
+              ((uint64_t)P2_2 + ((uint64_t)P2_3 << 28) + (1ULL << 56)), "P2_R mid");
+static_assert((uint64_t)P2_R4 + 1ULL == (uint64_t)P2_4, "P2_R hi");
+
+__device__ __forceinline__ u140m sub_p_28_red(u140m a, u140m b) {
+    return {{P2_R0 + a.v[0] - b.v[0],
+             P2_R1 + a.v[1] - b.v[1],
+             P2_R2 + a.v[2] - b.v[2],
+             P2_R3 + a.v[3] - b.v[3],
+             P2_R4 + a.v[4] - b.v[4]}};
+}
+
+__device__ __forceinline__ u140m sub_red_28(u140m ap_r, u140m b) {
+    return {{ap_r.v[0] - b.v[0],
+             ap_r.v[1] - b.v[1],
+             ap_r.v[2] - b.v[2],
+             ap_r.v[3] - b.v[3],
+             ap_r.v[4] - b.v[4]}};
+}
+
 __device__ __forceinline__ u140m sub_p_28(u140m a, u140m b) {
+#if ECCP131_PTX_SUB_OPT && defined(__CUDA_ARCH__)
+    uint32_t d0, d1, d2, d3, d4;
+    asm(
+        "sub.cc.u32  %0, %5, %10;\n\t"
+        "subc.cc.u32 %1, %6, %11;\n\t"
+        "subc.cc.u32 %2, %7, %12;\n\t"
+        "subc.cc.u32 %3, %8, %13;\n\t"
+        "subc.u32    %4, %9, %14;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=r"(d4)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]), "r"(a.v[4]),
+          "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]), "r"(b.v[4])
+    );
+    d0 &= MASK28; d1 &= MASK28; d2 &= MASK28; d3 &= MASK28;
+    uint32_t r0, r1, r2, r3, r4;
+    asm(
+        "add.cc.u32  %0, %5, %10;\n\t"
+        "addc.cc.u32 %1, %6, %11;\n\t"
+        "addc.cc.u32 %2, %7, %12;\n\t"
+        "addc.cc.u32 %3, %8, %13;\n\t"
+        "addc.u32    %4, %9, %14;\n\t"
+        : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=r"(r4)
+        : "r"(d0), "r"(d1), "r"(d2), "r"(d3), "r"(d4),
+          "r"(P_B0), "r"(P_B1), "r"(P_B2), "r"(P_B3), "r"(P4)
+    );
+    return {{r0 & MASK28, r1 & MASK28, r2 & MASK28, r3 & MASK28, r4}};
+#else
     u140m r;
     int32_t c = 0, t;
     t = (int32_t)a.v[0] + (int32_t)P0 - (int32_t)b.v[0];     r.v[0] = (uint32_t)t & MASK28; c = t >> 28;
@@ -357,6 +422,7 @@ __device__ __forceinline__ u140m sub_p_28(u140m a, u140m b) {
     t = (int32_t)a.v[3] + (int32_t)P3 - (int32_t)b.v[3] + c; r.v[3] = (uint32_t)t & MASK28; c = t >> 28;
     r.v[4] = (uint32_t)((int32_t)a.v[4] + (int32_t)P4 - (int32_t)b.v[4] + c);
     return r;
+#endif
 }
 
 __device__ __forceinline__ u140m sub2_p2_28(u140m a, u140m b, u140m c_in) {
@@ -472,10 +538,14 @@ __device__ __forceinline__ u140m mont_mul28(u140m a, u140m b) {
         t0 = mul_wide_u32(a0, b.v[0]); t1 = mul_wide_u32(a0, b.v[1]);
         t2 = mul_wide_u32(a0, b.v[2]); t3 = mul_wide_u32(a0, b.v[3]);
         t4 = mul_wide_u32(a0, b.v[4]);
-        uint32_t m = ((uint32_t)t0 * N0INV28) & MASK28;
-        t0 = mad_wide_u32(m, P0, t0); t1 = add_u64_u32(t1, shr28_u32(t0));
-        t0 = mad_wide_u32(m, P1, t1); t1 = mad_wide_u32(m, P2, t2);
-        t2 = mad_wide_u32(m, P3, t3); t3 = mad_wide_u32(m, P4, t4);
+        uint32_t m = (uint32_t)t0 * N0INV28;
+        t0 = mad_wide_u32(m, P0, t0);
+        t1 = mad_wide_u32(m, P1, t1);
+        t2 = mad_wide_u32(m, P2, t2);
+        t3 = mad_wide_u32(m, P3, t3);
+        t4 = mad_wide_u32(m, P4, t4);
+        t0 = add_u64_u32(t1, shr28_u32(t0));
+        t1 = t2; t2 = t3; t3 = t4;
     }
     #pragma unroll
     for (int i = 1; i < 5; i++) {
@@ -484,9 +554,13 @@ __device__ __forceinline__ u140m mont_mul28(u140m a, u140m b) {
         t2 = mad_wide_u32(ai, b.v[2], t2); t3 = mad_wide_u32(ai, b.v[3], t3);
         t4 = mul_wide_u32(ai, b.v[4]);
         uint32_t m = ((uint32_t)t0 * N0INV28) & MASK28;
-        t0 = mad_wide_u32(m, P0, t0); t1 = add_u64_u32(t1, shr28_u32(t0));
-        t0 = mad_wide_u32(m, P1, t1); t1 = mad_wide_u32(m, P2, t2);
-        t2 = mad_wide_u32(m, P3, t3); t3 = mad_wide_u32(m, P4, t4);
+        t0 = mad_wide_u32(m, P0, t0);
+        t1 = mad_wide_u32(m, P1, t1);
+        t2 = mad_wide_u32(m, P2, t2);
+        t3 = mad_wide_u32(m, P3, t3);
+        t4 = mad_wide_u32(m, P4, t4);
+        t0 = add_u64_u32(t1, shr28_u32(t0));
+        t1 = t2; t2 = t3; t3 = t4;
     }
     u140m r;
     r.v[0] = (uint32_t)t0 & MASK28; t1 = add_u64_u32(t1, shr28_u32(t0));
@@ -509,7 +583,15 @@ __device__ __forceinline__ u140m mont_sqr28(u140m a) {
     uint64_t t6 = mad_wide_u32(a3, a3, mul_wide_u32(a2x2, a4));
     uint64_t t7 = mul_wide_u32(a3x2, a4);
     uint64_t t8 = mul_wide_u32(a4, a4);
-    auto red = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
+    auto red_nomask = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
+        uint32_t m = (uint32_t)c0 * N0INV28;
+        c0 = mad_wide_u32(m, P0, c0);
+        c1 = mad_wide_u32(m, P1, add_u64_u32(c1, shr28_u32(c0)));
+        c2 = mad_wide_u32(m, P2, c2);
+        c3 = mad_wide_u32(m, P3, c3);
+        c4 = mad_wide_u32(m, P4, c4);
+    };
+    auto red_mask = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
         uint32_t m = ((uint32_t)c0 * N0INV28) & MASK28;
         c0 = mad_wide_u32(m, P0, c0);
         c1 = mad_wide_u32(m, P1, add_u64_u32(c1, shr28_u32(c0)));
@@ -517,11 +599,11 @@ __device__ __forceinline__ u140m mont_sqr28(u140m a) {
         c3 = mad_wide_u32(m, P3, c3);
         c4 = mad_wide_u32(m, P4, c4);
     };
-    red(t0, t1, t2, t3, t4);
-    red(t1, t2, t3, t4, t5);
-    red(t2, t3, t4, t5, t6);
-    red(t3, t4, t5, t6, t7);
-    red(t4, t5, t6, t7, t8);
+    red_nomask(t0, t1, t2, t3, t4);
+    red_mask(t1, t2, t3, t4, t5);
+    red_mask(t2, t3, t4, t5, t6);
+    red_mask(t3, t4, t5, t6, t7);
+    red_mask(t4, t5, t6, t7, t8);
     u140m r;
     r.v[0] = (uint32_t)t5 & MASK28; t6 = add_u64_u32(t6, shr28_u32(t5));
     r.v[1] = (uint32_t)t6 & MASK28; t7 = add_u64_u32(t7, shr28_u32(t6));
@@ -556,7 +638,11 @@ static_assert(((uint64_t)P3_EX2 + ((P3_EX34 & (uint64_t)MASK28) << 28) + 2ULL) =
 
 __device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rxp) {
     uint32_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3], a4 = a.v[4];
-    uint32_t a0x2 = a0 << 1, a1x2 = a1 << 1, a2x2 = a2 << 1, a3x2 = a3 << 1;
+    uint32_t a0x2, a1x2, a2x2, a3x2;
+    asm("add.u32 %0, %1, %1;" : "=r"(a0x2) : "r"(a0));
+    asm("add.u32 %0, %1, %1;" : "=r"(a1x2) : "r"(a1));
+    asm("add.u32 %0, %1, %1;" : "=r"(a2x2) : "r"(a2));
+    asm("add.u32 %0, %1, %1;" : "=r"(a3x2) : "r"(a3));
     uint64_t b0  = (uint64_t)(P3_EX0 - x1.v[0] - rxp.v[0]);
     uint64_t b1  = (uint64_t)(P3_EX1 - x1.v[1] - rxp.v[1]);
     uint64_t b2  = (uint64_t)(P3_EX2 - x1.v[2] - rxp.v[2]);
@@ -572,19 +658,29 @@ __device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rx
     uint64_t t6 = mad_wide_u32(a3, a3, mad_wide_u32(a2x2, a4, b1));
     uint64_t t7 = mad_wide_u32(a3x2, a4, b2);
     uint64_t t8 = mad_wide_u32(a4, a4, b34);
-    auto red = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
-        uint32_t m = ((uint32_t)c0 * N0INV28) & MASK28;
+    auto red_nomask = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
+        uint32_t m = (uint32_t)c0 * N0INV28;
         c0 = mad_wide_u32(m, P0, c0);
-        c1 = mad_wide_u32(m, P1, add_u64_u32(c1, shr28_u32(c0)));
+        c1 = mad_wide_u32(m, P1, c1);
         c2 = mad_wide_u32(m, P2, c2);
         c3 = mad_wide_u32(m, P3, c3);
         c4 = mad_wide_u32(m, P4, c4);
+        c1 = add_u64_u32(c1, shr28_u32(c0));
     };
-    red(t0, t1, t2, t3, t4);
-    red(t1, t2, t3, t4, t5);
-    red(t2, t3, t4, t5, t6);
-    red(t3, t4, t5, t6, t7);
-    red(t4, t5, t6, t7, t8);
+    auto red_mask = [](uint64_t &c0, uint64_t &c1, uint64_t &c2, uint64_t &c3, uint64_t &c4) {
+        uint32_t m = ((uint32_t)c0 * N0INV28) & MASK28;
+        c0 = mad_wide_u32(m, P0, c0);
+        c1 = mad_wide_u32(m, P1, c1);
+        c2 = mad_wide_u32(m, P2, c2);
+        c3 = mad_wide_u32(m, P3, c3);
+        c4 = mad_wide_u32(m, P4, c4);
+        c1 = add_u64_u32(c1, shr28_u32(c0));
+    };
+    red_nomask(t0, t1, t2, t3, t4);
+    red_mask(t1, t2, t3, t4, t5);
+    red_mask(t2, t3, t4, t5, t6);
+    red_mask(t3, t4, t5, t6, t7);
+    red_mask(t4, t5, t6, t7, t8);
     u140m r;
     r.v[0] = (uint32_t)t5 & MASK28; t6 = add_u64_u32(t6, shr28_u32(t5));
     r.v[1] = (uint32_t)t6 & MASK28; t7 = add_u64_u32(t7, shr28_u32(t6));
@@ -595,10 +691,13 @@ __device__ __forceinline__ u140m mont_sqr_sub2_p3_28(u140m a, u140m x1, u140m rx
 }
 
 /* Fused Montgomery multiplication + shifted subtraction:
- * Computes (a * b * R^{-1}) + p - y1 in 5x28-bit limbs (100% limb-identical to
- * sub_p_28(mont_mul28(a, b), y1) for all 0 <= a, b < 2p and canonical 0 <= y1 < p)
- * by folding R * (p - y1) via excess-borrow decomposition directly into mont_mul28's
- * four free t4 high-column addends on rows i = 1..4 (0 extra IMAD.WIDE instructions). */
+ * Computes (a * b * R^{-1}) + p - y1 (congruent mod p, < 3*p) in 5x28-bit limbs for all
+ * 0 <= a < 2p, canonical 0 <= y1 < p, and redundant 0 <= b < 3*p with b.v[0..3] < 3 * 2^28
+ * and b.v[4] <= P3_4 (including sub_p_28_red(x1, x3)), by folding R * (p - y1) via
+ * excess-borrow decomposition directly into mont_mul28's four free t4 high-column addends
+ * on rows i = 1..4 (0 extra IMAD.WIDE).
+ * Note: row 0 MUST mask m with MASK28 so row-3 t0 stays <= 0.753 * 2^60 for sub_p_28_red
+ * (<= 0.855 * 2^60 for arbitrary b.v[0..3] < 3 * 2^28), strictly below 2^60 (shr28_u32). */
 static constexpr uint32_t P1_EX0  = P0 + (1u << 28);
 static constexpr uint32_t P1_EX1  = P1 - 1u + (1u << 28);
 static constexpr uint32_t P1_EX2  = P2 - 1u + (1u << 28);
@@ -621,9 +720,13 @@ __device__ __forceinline__ u140m mont_mul_sub_p_28(u140m a, u140m b, u140m y1) {
         t2 = mul_wide_u32(a0, b.v[2]); t3 = mul_wide_u32(a0, b.v[3]);
         t4 = mul_wide_u32(a0, b.v[4]);
         uint32_t m = ((uint32_t)t0 * N0INV28) & MASK28;
-        t0 = mad_wide_u32(m, P0, t0); t1 = add_u64_u32(t1, shr28_u32(t0));
-        t0 = mad_wide_u32(m, P1, t1); t1 = mad_wide_u32(m, P2, t2);
-        t2 = mad_wide_u32(m, P3, t3); t3 = mad_wide_u32(m, P4, t4);
+        t0 = mad_wide_u32(m, P0, t0);
+        t1 = mad_wide_u32(m, P1, t1);
+        t2 = mad_wide_u32(m, P2, t2);
+        t3 = mad_wide_u32(m, P3, t3);
+        t4 = mad_wide_u32(m, P4, t4);
+        t0 = add_u64_u32(t1, shr28_u32(t0));
+        t1 = t2; t2 = t3; t3 = t4;
     }
     #pragma unroll
     for (int i = 1; i < 5; i++) {
@@ -636,9 +739,13 @@ __device__ __forceinline__ u140m mont_mul_sub_p_28(u140m a, u140m b, u140m y1) {
         t2 = mad_wide_u32(ai, b.v[2], t2); t3 = mad_wide_u32(ai, b.v[3], t3);
         t4 = mad_wide_u32(ai, b.v[4], bi);
         uint32_t m = ((uint32_t)t0 * N0INV28) & MASK28;
-        t0 = mad_wide_u32(m, P0, t0); t1 = add_u64_u32(t1, shr28_u32(t0));
-        t0 = mad_wide_u32(m, P1, t1); t1 = mad_wide_u32(m, P2, t2);
-        t2 = mad_wide_u32(m, P3, t3); t3 = mad_wide_u32(m, P4, t4);
+        t0 = mad_wide_u32(m, P0, t0);
+        t1 = mad_wide_u32(m, P1, t1);
+        t2 = mad_wide_u32(m, P2, t2);
+        t3 = mad_wide_u32(m, P3, t3);
+        t4 = mad_wide_u32(m, P4, t4);
+        t0 = add_u64_u32(t1, shr28_u32(t0));
+        t1 = t2; t2 = t3; t3 = t4;
     }
     u140m r;
     r.v[0] = (uint32_t)t0 & MASK28; t1 = add_u64_u32(t1, shr28_u32(t0));
@@ -663,6 +770,44 @@ __device__ __forceinline__ uint64_t ws_l2_evict_last_policy(void) {
     return pol;
 }
 #endif
+
+/* Pure-fast hot-loop streaming load/store helpers taking an epoch-stamped policy handle.
+ * Caller MUST refresh `pol` once per s-iteration via `asm volatile("" : "+l"(pol) :: "memory")`
+ * and guarantee all k = 0..B_BANK-1 addresses `idx` within an s-iteration are strictly disjoint;
+ * this prevents cross-iteration CSE/hoisting while allowing intra-s k-loop load/store overlap.
+ * Because ws_stg_stream_*_pol omits `: "memory"`, any same-s normal C++ load of written addresses
+ * before the next barrier MUST be preceded by `asm volatile("" ::: "memory")`. */
+__device__ __forceinline__ uint4 ws_ldg_stream_v4_pol(const uint4 *p, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint4 r;
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm(
+        "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+        : "l"(gp), "l"(pol)
+    );
+    return r;
+#else
+    (void)pol;
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint2 ws_ldg_stream_v2_pol(const uint2 *p, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint2 r;
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm(
+        "ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        : "=r"(r.x), "=r"(r.y)
+        : "l"(gp), "l"(pol)
+    );
+    return r;
+#else
+    (void)pol;
+    return *p;
+#endif
+}
 
 __device__ __forceinline__ uint4 ws_ldg_stream_v4(const uint4 *p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -695,6 +840,32 @@ __device__ __forceinline__ uint2 ws_ldg_stream_v2(const uint2 *p) {
     return r;
 #else
     return *p;
+#endif
+}
+
+__device__ __forceinline__ void ws_stg_stream_v4_pol(uint4 *p, uint4 val, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm volatile(
+        "st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+        :: "l"(gp), "r"(val.x), "r"(val.y), "r"(val.z), "r"(val.w), "l"(pol)
+    );
+#else
+    (void)pol;
+    *p = val;
+#endif
+}
+
+__device__ __forceinline__ void ws_stg_stream_v2_pol(uint2 *p, uint2 val, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t gp = static_cast<uint64_t>(__cvta_generic_to_global(p));
+    asm volatile(
+        "st.global.L1::no_allocate.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+        :: "l"(gp), "r"(val.x), "r"(val.y), "l"(pol)
+    );
+#else
+    (void)pol;
+    *p = val;
 #endif
 }
 
@@ -874,6 +1045,22 @@ __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
             }
         }
         uint64_t fg0 = 1ULL << 32, fg1 = 1ULL;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        #pragma unroll 10
+        for (int i = 0; i < 30; i++) {
+            uint64_t xa_n, xb_n, a_n, b_n;
+            asm("{\n\t.reg .pred p_odd, p_sw;\n\t.reg .u32 xlo;\n\t"
+                "cvt.u32.u64 xlo, %4;\n\tand.b32 xlo, xlo, 1;\n\tsetp.ne.u32 p_odd, xlo, 0;\n\t"
+                "setp.lt.and.u64 p_sw, %4, %5, p_odd;\n\t"
+                "selp.u64 %0, %5, %4, p_sw;\n\tselp.u64 %1, %4, %5, p_sw;\n\t"
+                "selp.u64 %2, %7, %6, p_sw;\n\tselp.u64 %3, %6, %7, p_sw;\n\t"
+                "@p_odd sub.u64 %0, %0, %1;\n\t@p_odd sub.u64 %2, %2, %3;\n\t"
+                "shr.u64 %0, %0, 1;\n\tadd.u64 %3, %3, %3;\n\t}"
+                : "=&l"(xa_n), "=&l"(xb_n), "=&l"(a_n), "=&l"(b_n)
+                : "l"(xa), "l"(xb), "l"(fg0), "l"(fg1));
+            xa = xa_n; xb = xb_n; fg0 = a_n; fg1 = b_n;
+        }
+#else
         #pragma unroll 15
         for (int i = 0; i < 30; i++) {
             if ((xa & 1ULL) != 0ULL) {
@@ -889,6 +1076,7 @@ __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
             asm("add.u64 %0, %1, %1;" : "=l"(fg1_dbl) : "l"(fg1));
             fg1 = fg1_dbl;
         }
+#endif
         int32_t g0 = (int32_t)(uint32_t)fg0;
         int32_t f0 = (int32_t)((uint32_t)(fg0 >> 32) + ((uint32_t)g0 >> 31));
         int32_t g1 = (int32_t)(uint32_t)fg1;
@@ -1441,9 +1629,9 @@ __device__ __noinline__ SlowBankResult warpspec_slow_bank(
                 steps_buf[idx] = cur_st;
                 emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, x1, y1, max_events, events, counters);
             } else {
-                u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
+                u140m lam = mont_mul28(di, sub_red_28(ryp, y1));
                 u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
-                u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
+                u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                 y3 = sub_if_ge_p(y3);
                 if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
                 bool neg = (y3.v[0] & 1u) != 0u;
@@ -1550,8 +1738,20 @@ void eccp131_walk_warpspec_kernel(
 
     if (threadIdx.x < TABLE_LEN) {
         sh_rxp_lo[threadIdx.x] = g_tbl->rxp_lo[threadIdx.x];
-        sh_ryp_lo[threadIdx.x] = g_tbl->ryp_lo[threadIdx.x];
-        sh_rxy_hi[threadIdx.x] = g_tbl->rxy_hi[threadIdx.x];
+        /* Pre-bias ry_p by +p in excess-borrow 28-bit form for borrow-free sub_red_28(ryp, y1). */
+        uint4 ryp_in = g_tbl->ryp_lo[threadIdx.x];
+        uint2 hi_in  = g_tbl->rxy_hi[threadIdx.x];
+        uint32_t s, c = 0u;
+        s = ryp_in.x + P0;      uint32_t r0 = s & MASK28; c = s >> 28;
+        s = ryp_in.y + P1 + c;  uint32_t r1 = s & MASK28; c = s >> 28;
+        s = ryp_in.z + P2 + c;  uint32_t r2 = s & MASK28; c = s >> 28;
+        s = ryp_in.w + P3 + c;  uint32_t r3 = s & MASK28; c = s >> 28;
+        uint32_t r4 = hi_in.y + P4 + c;
+        sh_ryp_lo[threadIdx.x] = make_uint4(r0 + (1u << 28),
+                                            r1 - 1u + (1u << 28),
+                                            r2 - 1u + (1u << 28),
+                                            r3 - 1u + (1u << 28));
+        sh_rxy_hi[threadIdx.x] = make_uint2(hi_in.x, r4 - 1u);
     }
     __syncthreads();
 
@@ -1738,9 +1938,9 @@ void eccp131_walk_warpspec_kernel(
                         inv = mont_mul28(inv, sub_pre_28(rxp, x1));
                     }
 
-                    u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
+                    u140m lam = mont_mul28(di, sub_red_28(ryp, y1));
                     u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
-                    u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
+                    u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                     y3 = sub_if_ge_p(y3);
                     if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
 
@@ -1932,9 +2132,9 @@ __device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
                 steps_buf[idx] = cur_st;
                 emit_event(idx, EVENT_ABANDONED, t_buf[idx], cur_st, x1, y1, max_events, events, counters);
             } else {
-                u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
+                u140m lam = mont_mul28(di, sub_red_28(ryp, y1));
                 u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
-                u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
+                u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                 y3 = sub_if_ge_p(y3);
                 if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
                 bool neg = (y3.v[0] & 1u) != 0u;
@@ -2012,8 +2212,20 @@ void eccp131_walk_warpspec_fast_kernel(
 
     if (threadIdx.x < TABLE_LEN) {
         sh_rxp_lo[threadIdx.x] = g_tbl->rxp_lo[threadIdx.x];
-        sh_ryp_lo[threadIdx.x] = g_tbl->ryp_lo[threadIdx.x];
-        sh_rxy_hi[threadIdx.x] = g_tbl->rxy_hi[threadIdx.x];
+        /* Pre-bias ry_p by +p in excess-borrow 28-bit form for borrow-free sub_red_28(ryp, y1). */
+        uint4 ryp_in = g_tbl->ryp_lo[threadIdx.x];
+        uint2 hi_in  = g_tbl->rxy_hi[threadIdx.x];
+        uint32_t s, c = 0u;
+        s = ryp_in.x + P0;      uint32_t r0 = s & MASK28; c = s >> 28;
+        s = ryp_in.y + P1 + c;  uint32_t r1 = s & MASK28; c = s >> 28;
+        s = ryp_in.z + P2 + c;  uint32_t r2 = s & MASK28; c = s >> 28;
+        s = ryp_in.w + P3 + c;  uint32_t r3 = s & MASK28; c = s >> 28;
+        uint32_t r4 = hi_in.y + P4 + c;
+        sh_ryp_lo[threadIdx.x] = make_uint4(r0 + (1u << 28),
+                                            r1 - 1u + (1u << 28),
+                                            r2 - 1u + (1u << 28),
+                                            r3 - 1u + (1u << 28));
+        sh_rxy_hi[threadIdx.x] = make_uint2(hi_in.x, r4 - 1u);
     }
     __syncthreads();
 
@@ -2032,6 +2244,11 @@ void eccp131_walk_warpspec_fast_kernel(
     const uint64_t dp_mask = params.dp_mask;
     const uint32_t max_events = params.max_events;
     constexpr uint32_t FULL_MASK = (1u << B_BANK) - 1u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint64_t l2_pol = ws_l2_evict_last_policy();
+#else
+    uint64_t l2_pol = 0ULL;
+#endif
 
     const uint32_t grp = wid / 3u;
     const uint32_t gr = wid - grp * 3u;
@@ -2054,6 +2271,7 @@ void eccp131_walk_warpspec_fast_kernel(
         return ws_load_pref_fast<B_BANK>(bank, p_off, slot, wid, lane, nthreads, wtid,
                                          sh_pref_lo, pref_lo_buf, pref_hi_buf, phr);
     };
+    (void)load_pref;
     auto store_pref = [&](uint32_t bank, uint32_t p_off, uint32_t slot, FastPrefHiRegs &phr, u140m val) {
         ws_store_pref_fast<B_BANK>(bank, p_off, slot, wid, lane, nthreads, wtid,
                                    sh_pref_lo, pref_lo_buf, pref_hi_buf, phr, val);
@@ -2151,22 +2369,67 @@ void eccp131_walk_warpspec_fast_kernel(
             u140m acc;
 
             if (__builtin_expect(__all_sync(0xffffffffu, am == FULL_MASK), 1)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                /* Epoch-stamp l2_pol with a memory clobber once per s-iteration so non-volatile
+                 * ws_ldg_stream_*_pol cannot be CSE'd or hoisted across s iterations/barriers,
+                 * while k=0..B_BANK-1 access disjoint idx and stay free to overlap within s. */
+                asm volatile("" : "+l"(l2_pol) :: "memory");
+#endif
                 uint32_t dp_mask_ev = 0u;
                 uint32_t idx = b_off + (dir ? 0u : (uint32_t)(B_BANK - 1)) * nthreads + wtid;
                 const uint32_t idx_step = dir ? nthreads : (0u - nthreads);
+#if ECCP131_WS_UNPACKED_PREF
+                constexpr bool direct_smem = (B_BANK - 1 <= (int)WS_SH_PREF);
+                uint4 *pref_ptr = nullptr;
+                int32_t pref_step = 0;
+                (void)pref_ptr;
+                (void)pref_step;
+                if constexpr (direct_smem) {
+                    static_assert(B_BANK == 5 || B_BANK == 6,
+                                  "direct_smem unpacked prefix path expects B_BANK in {5, 6}");
+                    pref_ptr = sh_pref_lo + (((cur * WS_SH_PREF) * WS_W_WALK + wid) << 5) + lane
+                               + (dir ? 0u : (uint32_t)(B_BANK - 2) * (WS_W_WALK << 5));
+                    pref_step = dir ? (int32_t)(WS_W_WALK << 5) : -(int32_t)(WS_W_WALK << 5);
+                }
+#endif
                 #pragma unroll
                 for (int k = 0; k < B_BANK; k++) {
                     const uint32_t ii = dir ? (uint32_t)k : (uint32_t)(B_BANK - 1 - k);
                     const uint32_t slot = dir ? (uint32_t)k : (uint32_t)(B_BANK - 2 - k);
+                    (void)slot;
                     const bool has_pref = (k + 1 < B_BANK);
 
-                    uint2 xy4 = ws_ldg_stream_v2(xy4_buf + idx);
-                    uint4 xlo = ws_ldg_stream_v4(x_lo_buf + idx);
-                    uint4 ylo = ws_ldg_stream_v4(y_lo_buf + idx);
+                    uint2 xy4 = ws_ldg_stream_v2_pol(xy4_buf + idx, l2_pol);
+                    uint4 xlo = ws_ldg_stream_v4_pol(x_lo_buf + idx, l2_pol);
+                    uint4 ylo = ws_ldg_stream_v4_pol(y_lo_buf + idx, l2_pol);
+                    uint32_t idx_next = idx + idx_step;
 
                     u140m di;
                     if (has_pref) {
-                        u140m prev = load_pref(cur, p_off, slot, phr);
+                        u140m prev;
+#if ECCP131_WS_UNPACKED_PREF
+                        if constexpr (direct_smem) {
+                            uint4 lo = *pref_ptr;
+                            uint32_t hi;
+                            if constexpr (B_BANK == 6) {
+                                hi = (k == 0) ? (dir ? phr.h0 : phr.h4)
+                                   : (k == 1) ? (dir ? phr.h1 : phr.h3)
+                                   : (k == 2) ? phr.h2
+                                   : (k == 3) ? (dir ? phr.h3 : phr.h1)
+                                              : (dir ? phr.h4 : phr.h0);
+                            } else {
+                                hi = (k == 0) ? (dir ? phr.h0 : phr.h3)
+                                   : (k == 1) ? (dir ? phr.h1 : phr.h2)
+                                   : (k == 2) ? (dir ? phr.h2 : phr.h1)
+                                              : (dir ? phr.h3 : phr.h0);
+                            }
+                            prev = {{lo.x, lo.y, lo.z, lo.w, hi}};
+                        } else {
+                            prev = load_pref(cur, p_off, slot, phr);
+                        }
+#else
+                        prev = load_pref(cur, p_off, slot, phr);
+#endif
                         di = mont_mul28(inv, prev);
                     } else {
                         di = inv;
@@ -2181,11 +2444,11 @@ void eccp131_walk_warpspec_fast_kernel(
                         inv = mont_mul28(inv, sub_pre_28(rxp, x1));
                     }
 
-                    u140m lam = mont_mul28(sub_pre_28(ryp, y1), di);
+                    u140m lam = mont_mul28(di, sub_red_28(ryp, y1));
                     u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
-                    u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
+                    u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                     y3 = sub_if_ge_p(y3);
-                    if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+                    if (__builtin_expect((y3.v[4] > P4) || (y3.v[4] == P4 && y3.v[3] >= P3), 0)) y3 = sub_if_ge_p(y3);
 
                     bool neg = (y3.v[0] & 1u) != 0u;
                     {
@@ -2203,9 +2466,9 @@ void eccp131_walk_warpspec_fast_kernel(
                         jn = (j + 1u) & TABLE_MASK;
                     }
 
-                    ws_stg_stream_v4(x_lo_buf + idx, make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]));
-                    ws_stg_stream_v4(y_lo_buf + idx, make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]));
-                    ws_stg_stream_v2(xy4_buf + idx,  make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24)));
+                    ws_stg_stream_v4_pol(x_lo_buf + idx, make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]), l2_pol);
+                    ws_stg_stream_v4_pol(y_lo_buf + idx, make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]), l2_pol);
+                    ws_stg_stream_v2_pol(xy4_buf + idx,  make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24)), l2_pol);
 
                     u140m d_new = sub_pre_28(load_rxp_only(jn), x3);
                     bool maybe_rare = ((W_MODE == 28 || W_MODE == 30 || W_MODE == 32)
@@ -2224,10 +2487,34 @@ void eccp131_walk_warpspec_fast_kernel(
                     }
 
                     acc = (k == 0) ? d_new : mont_mul28(acc, d_new);
-                    if (has_pref) store_pref(cur, p_off, slot, phr, acc);
-                    idx += idx_step;
+                    if (has_pref) {
+#if ECCP131_WS_UNPACKED_PREF
+                        if constexpr (direct_smem) {
+                            *pref_ptr = make_uint4(acc.v[0], acc.v[1], acc.v[2], acc.v[3]);
+                            if constexpr (B_BANK == 6) {
+                                if (k == 0)      { if (dir) phr.h0 = acc.v[4]; else phr.h4 = acc.v[4]; }
+                                else if (k == 1) { if (dir) phr.h1 = acc.v[4]; else phr.h3 = acc.v[4]; }
+                                else if (k == 2) { phr.h2 = acc.v[4]; }
+                                else if (k == 3) { if (dir) phr.h3 = acc.v[4]; else phr.h1 = acc.v[4]; }
+                                else             { if (dir) phr.h4 = acc.v[4]; else phr.h0 = acc.v[4]; }
+                            } else {
+                                if (k == 0)      { if (dir) phr.h0 = acc.v[4]; else phr.h3 = acc.v[4]; }
+                                else if (k == 1) { if (dir) phr.h1 = acc.v[4]; else phr.h2 = acc.v[4]; }
+                                else if (k == 2) { if (dir) phr.h2 = acc.v[4]; else phr.h1 = acc.v[4]; }
+                                else             { if (dir) phr.h3 = acc.v[4]; else phr.h0 = acc.v[4]; }
+                            }
+                            if (k + 2 < B_BANK) pref_ptr += pref_step;
+                        } else {
+                            store_pref(cur, p_off, slot, phr, acc);
+                        }
+#else
+                        store_pref(cur, p_off, slot, phr, acc);
+#endif
+                    }
+                    idx = idx_next;
                 }
                 if (__builtin_expect(dp_mask_ev != 0u, 0)) {
+                    asm volatile("" ::: "memory");
                     warpspec_flush_dp_events<B_BANK>(
                         dp_mask_ev, b_off, nthreads, wtid,
                         s >> 1, max_events, x_lo_buf, y_lo_buf, xy4_buf,

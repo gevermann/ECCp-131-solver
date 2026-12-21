@@ -46,6 +46,7 @@ native/libeccp131_cuda.so: native/eccp131_cuda.cu
 test: all
 	python3 -u tests/test_eccp131_solver.py -v
 	python3 -u tests/test_eccp131_cluster.py -v
+	python3 -u tests/test_nanoclimb_harness.py -v
 
 bench: cuda
 	python3 -u eccp131_solver.py --bench

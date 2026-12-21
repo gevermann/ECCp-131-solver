@@ -31,3 +31,5 @@ public_worker_state/
 build/
 dist/
 private/
+.nanoclimb/
+nanoclimb/workspaces/
