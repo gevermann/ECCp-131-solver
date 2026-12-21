@@ -2906,6 +2906,640 @@ class EccP131ClusterTests(unittest.TestCase):
             idx_b = spawned_m[0].index("--backend")
             self.assertEqual(spawned_m[0][idx_b + 1], "metal")
 
+    def test_worker_progress_logging_and_spool_pending_dps(self):
+        """Verify live stderr worker progress logging, formatting & secret redaction,
+        StoreAndForwardSpooler.pending_dps tracking, --status-interval-sec validation/forwarding,
+        network outage/recovery deduplication, and broken-stderr resilience."""
+        import argparse as _ap
+
+        # 1. Pure formatting & sanitization helpers
+        self.assertEqual(
+            c131._safe_coord_url_for_log("https://user:supersecret@coord.eccp131.org:8443/base/?tok=abc#frag"),
+            "https://coord.eccp131.org:8443/base",
+        )
+        self.assertEqual(
+            c131._safe_coord_url_for_log("http://[::1]:13100/"),
+            "http://[::1]:13100",
+        )
+        self.assertNotIn("secret", c131._safe_coord_url_for_log("user:secret@host/p?k=secret"))
+        self.assertEqual(c131._safe_coord_url_for_log("http://[::1"), "http://[::1")
+        self.assertEqual(c131._sanitize_log_text("ok\r\n\x1b[31mred"), "ok???[31mred")
+
+        self.assertEqual(c131._fmt_steps_short(0), "0")
+        self.assertEqual(c131._fmt_steps_short(-5), "0")
+        self.assertEqual(c131._fmt_steps_short(float("nan")), "0")
+        self.assertEqual(c131._fmt_steps_short(float("inf")), "0")
+        self.assertEqual(c131._fmt_steps_short(420), "420")
+        self.assertEqual(c131._fmt_steps_short(1500), "1.5K")
+        self.assertEqual(c131._fmt_steps_short(2_500_000), "2.50M")
+        self.assertEqual(c131._fmt_steps_short(3_450_000_000), "3.45B")
+        self.assertEqual(c131._fmt_steps_short(1_250_000_000_000), "1.25T")
+
+        self.assertEqual(c131._fmt_rate_short(0.0), "0 /s")
+        self.assertEqual(c131._fmt_rate_short(float("nan")), "0 /s")
+        self.assertEqual(c131._fmt_rate_short(500.0), "500 /s")
+        self.assertEqual(c131._fmt_rate_short(12_500.0), "12.5 K/s")
+        self.assertEqual(c131._fmt_rate_short(350_000_000.0), "350.00 M/s")
+        self.assertEqual(c131._fmt_rate_short(34_210_000_000.0), "34.21 B/s")
+        self.assertEqual(c131._fmt_rate_short(1_500_000_000_000.0), "1.50 T/s")
+
+        self.assertEqual(c131._fmt_uptime(-1.0), "0s")
+        self.assertEqual(c131._fmt_uptime(float("nan")), "0s")
+        self.assertEqual(c131._fmt_uptime(45.9), "45s")
+        self.assertEqual(c131._fmt_uptime(90.0), "1m30s")
+        self.assertEqual(c131._fmt_uptime(3665.0), "1h01m")
+        self.assertEqual(c131._fmt_uptime(90061.0), "1d01h01m")
+
+        # 2. Validation & default resolution of status_interval_sec
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for bad_si in (-1.0, -0.001, float("nan"), float("inf"), True, "30"):
+                with self.assertRaises(ValueError):
+                    c131.DistributedLeaseWorker(
+                        "https://coord.example.com",
+                        td_p / "bad_si",
+                        status_interval_sec=bad_si,
+                    )
+            w_gpu_def = c131.DistributedLeaseWorker("https://coord.example.com", td_p / "def_gpu")
+            self.assertEqual(w_gpu_def.status_interval_sec, c131.DEFAULT_STATUS_INTERVAL_SEC)
+            w_sim_def = c131.DistributedLeaseWorker(
+                "https://coord.example.com",
+                td_p / "def_sim",
+                engine_factory=c131.CpuSimulatedWalkEngine,
+            )
+            self.assertEqual(w_sim_def.status_interval_sec, 0.0)
+            w_zero = c131.DistributedLeaseWorker(
+                "https://coord.example.com",
+                td_p / "zero_si",
+                status_interval_sec=0.0,
+            )
+            self.assertEqual(w_zero.status_interval_sec, 0.0)
+
+            # Supervisor validation & forwarding of --status-interval-sec
+            sup_bad = _ap.Namespace(
+                gpus="0",
+                backend="metal",
+                auth_token="tok",
+                coordinator="http://127.0.0.1:13100",
+                work_dir=str(td_p / "sup_bad"),
+                worker_id="w-bad",
+                team=None,
+                batch_per_thread=None,
+                num_threads=None,
+                steps_per_call=4096,
+                lease_seeds=None,
+                checkpoint_interval_sec=300.0,
+                heartbeat_interval_sec=60.0,
+                status_interval_sec=-5.0,
+                min_power_limit_watts=None,
+                min_raw_bps=None,
+                throughput_probe_sec=5.0,
+                release_on_stop=False,
+                allow_insecure_http=True,
+            )
+            with self.assertRaises(ValueError):
+                c131.run_multi_gpu_supervisor(sup_bad)
+
+            sup_2g = _ap.Namespace(**{**vars(sup_bad), "gpus": "0,1", "status_interval_sec": 12.5})
+            spawned_si = []
+            p0, p1 = mock.MagicMock(), mock.MagicMock()
+            p0.poll.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p1.poll.return_value = 0
+            p0.wait.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p1.wait.return_value = 0
+            err_sup = io.StringIO()
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **_kw: spawned_si.append(list(cmd)) or (p0 if len(spawned_si) == 1 else p1)), \
+                 mock.patch.object(c131, "CoordinatorClient") as m_cli_si, \
+                 mock.patch.object(time, "sleep"), \
+                 mock.patch.object(sys, "stderr", err_sup):
+                m_cli_si.return_value.status.return_value = {"solved": False}
+                c131.run_multi_gpu_supervisor(sup_2g)
+            self.assertEqual(len(spawned_si), 2)
+            idx_si = spawned_si[0].index("--status-interval-sec")
+            self.assertEqual(spawned_si[0][idx_si + 1], "12.5")
+            self.assertIn("Launching 2 Metal GPU worker(s)", err_sup.getvalue())
+
+            # Multi-GPU supervisor with status_interval_sec=-0.0 normalizes to 0.0 and suppresses banner
+            sup_2g_quiet = _ap.Namespace(**{**vars(sup_bad), "gpus": "0,1", "status_interval_sec": -0.0})
+            spawned_q = []
+            err_sup_q = io.StringIO()
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **_kw: spawned_q.append(list(cmd)) or (p0 if len(spawned_q) == 1 else p1)), \
+                 mock.patch.object(c131, "CoordinatorClient") as m_cli_q, \
+                 mock.patch.object(time, "sleep"), \
+                 mock.patch.object(sys, "stderr", err_sup_q):
+                m_cli_q.return_value.status.return_value = {"solved": False}
+                c131.run_multi_gpu_supervisor(sup_2g_quiet)
+            self.assertEqual(len(spawned_q), 2)
+            idx_sq = spawned_q[0].index("--status-interval-sec")
+            self.assertEqual(spawned_q[0][idx_sq + 1], "0.0")
+            self.assertNotIn("Launching", err_sup_q.getvalue())
+
+            # Legacy Namespace omitting status_interval_sec still works and defaults to 30.0
+            ns_legacy = _ap.Namespace(**{k: v for k, v in vars(sup_bad).items() if k != "status_interval_sec"})
+            created_leg = []
+            orig_cls = c131.DistributedLeaseWorker
+
+            def _cap_leg_safe(*a, **kw):
+                created_leg.append(kw.get("status_interval_sec"))
+                w_obj = orig_cls(*a, **kw)
+                w_obj.run = lambda **_rkw: {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": 0}
+                return w_obj
+
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=1), \
+                 mock.patch.object(c131, "DistributedLeaseWorker", side_effect=_cap_leg_safe), \
+                 mock.patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(c131.run_multi_gpu_supervisor(ns_legacy), 0)
+            self.assertEqual(created_leg, [c131.DEFAULT_STATUS_INTERVAL_SEC])
+
+            # CLI parser forwards --status-interval-sec to run_multi_gpu_supervisor
+            parsed_cli_si = []
+            with mock.patch.object(c131, "run_multi_gpu_supervisor", side_effect=lambda a: parsed_cli_si.append(a.status_interval_sec) or 0):
+                self.assertEqual(
+                    c131.main(["worker", "--coordinator", "https://coord.example.com", "--work-dir", str(td_p / "cli_si"), "--status-interval-sec", "15"]),
+                    0,
+                )
+            self.assertEqual(parsed_cli_si, [15.0])
+
+            # Single-GPU supervisor forwards status_interval_sec to DistributedLeaseWorker
+            sup_1g = _ap.Namespace(**{**vars(sup_bad), "gpus": "0", "status_interval_sec": 7.5})
+            created_si = []
+            orig_cls = c131.DistributedLeaseWorker
+
+            def _cap_worker(*a, **kw):
+                created_si.append(kw.get("status_interval_sec"))
+                w_obj = orig_cls(*a, **kw)
+                w_obj.run = lambda **_rkw: {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": 0}
+                return w_obj
+
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=1), \
+                 mock.patch.object(c131, "DistributedLeaseWorker", side_effect=_cap_worker), \
+                 mock.patch.object(sys, "stdout", io.StringIO()):
+                rc_1g = c131.run_multi_gpu_supervisor(sup_1g)
+            self.assertEqual(rc_1g, 0)
+            self.assertEqual(created_si, [7.5])
+
+            # 3. End-to-end StoreAndForwardSpooler.pending_dps + DistributedLeaseWorker stderr logging
+            w = 4
+            std_tbl = tuple(s131.build_eccp131_table())
+            secret_auth = "SECRET_FLEET_TOKEN_987654321"
+            with c131.CoordinatorState(
+                td_p / "coord_log",
+                w=w,
+                auth_token=secret_auth,
+                allow_public_workers=True,
+                default_lease_seeds=12,
+                max_lease_seeds=128,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                tx = _build_wire_transport_if_tcp_sandboxed(srv)
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.03}, daemon=True)
+                thr.start()
+                url = f"http://127.0.0.1:{srv.server_address[1]}"
+                try:
+                    cli = c131.CoordinatorClient(url, auth_token=secret_auth, transport=tx, allow_insecure_http=True)
+
+                    # 3a. StoreAndForwardSpooler.pending_dps tracking across enqueue, reload, quarantine, upload
+                    sp_dir = td_p / "spool_track"
+                    l_sp = cli.acquire_lease("sp-w", requested_seeds=10)["lease"]
+                    d0 = _find_first_real_dp(l_sp["seed_lo"], std_tbl, w=w)
+                    d1 = _find_first_real_dp(l_sp["seed_lo"] + 1, std_tbl, w=w)
+                    sp1 = c131.StoreAndForwardSpooler(sp_dir, cli)
+                    self.assertEqual(sp1.pending_dps, 0)
+                    m0 = sp1.enqueue_dps(l_sp["lease_id"], l_sp["lease_token"], [d0], l_sp["seed_lo"] + 1)
+                    sp1.enqueue_dps(l_sp["lease_id"], l_sp["lease_token"], [d1], l_sp["seed_lo"] + 2)
+                    self.assertEqual(sp1.pending_dps, 2)
+                    # Reload from disk preserves pending_dps
+                    sp2 = c131.StoreAndForwardSpooler(sp_dir, cli)
+                    self.assertEqual(sp2.pending_dps, 2)
+                    # Corrupt first segment -> quarantined on flush, second uploaded -> pending_dps == 0
+                    b0 = bytearray(m0.with_suffix(".dpbin").read_bytes())
+                    b0[3] ^= 0xFF
+                    m0.with_suffix(".dpbin").write_bytes(bytes(b0))
+                    self.assertEqual(sp2.flush_pending(), 1)
+                    self.assertEqual(sp2.pending_dps, 0)
+                    self.assertEqual(sp2.uploaded_dps, 1)
+                    cli.release(l_sp["lease_id"], l_sp["lease_token"], seed_cursor=l_sp["seed_hi"])
+
+                    # 3b. Quiet mode (status_interval_sec=0.0) writes nothing to stderr or stdout
+                    out_q, err_q = io.StringIO(), io.StringIO()
+                    w_quiet = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_quiet",
+                        worker_id="quiet-w",
+                        team="QuietTeam",
+                        auth_token=secret_auth,
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=32,
+                        lease_seeds=16,
+                        status_interval_sec=0.0,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    with mock.patch.object(sys, "stdout", out_q), mock.patch.object(sys, "stderr", err_q):
+                        w_quiet.run(max_batches=2, release_on_stop=True)
+                    self.assertEqual(out_q.getvalue(), "")
+                    self.assertEqual(err_q.getvalue(), "")
+
+                    # 3c. Live stderr progress logging + lease rotation + graceful stop + secret redaction
+                    out_v, err_v = io.StringIO(), io.StringIO()
+                    w_verb = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_verb",
+                        worker_id="euler",
+                        team="GoldPear",
+                        auth_token=secret_auth,
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=40,
+                        lease_seeds=6,  # forces mid-run lease rotation!
+                        spool_flush_dps=1,
+                        status_interval_sec=0.005,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+
+                    # Wrap engine step so it pauses slightly to trigger periodic status lines and stops cleanly
+                    orig_ef = w_verb.engine_factory
+                    step_n = {"n": 0}
+
+                    def _paced_ef(**kw):
+                        eng = orig_ef(**kw)
+                        orig_step = eng.step
+
+                        def _step_wrap(*a, **skw):
+                            step_n["n"] += 1
+                            time.sleep(0.008)
+                            res_s = orig_step(*a, **skw)
+                            if step_n["n"] >= 5:
+                                w_verb.request_stop()
+                            return res_s
+
+                        eng.step = _step_wrap
+                        return eng
+
+                    issued_tokens: list[str] = []
+                    orig_acq = w_verb.client.acquire_lease
+
+                    def _cap_acq(*a, **akw):
+                        r_acq = orig_acq(*a, **akw)
+                        if isinstance(r_acq, dict) and isinstance(r_acq.get("lease"), dict):
+                            tok_v = r_acq["lease"].get("lease_token")
+                            if tok_v:
+                                issued_tokens.append(str(tok_v))
+                        return r_acq
+
+                    w_verb.client.acquire_lease = _cap_acq
+                    w_verb.engine_factory = _paced_ef
+                    with mock.patch.object(sys, "stdout", out_v), mock.patch.object(sys, "stderr", err_v):
+                        res_v = w_verb.run(max_batches=20, release_on_stop=True)
+                    self.assertTrue(res_v["stopped"])
+                    self.assertGreaterEqual(res_v["batches_ran"], 5)
+                    self.assertEqual(out_v.getvalue(), "")
+                    logs_v = err_v.getvalue()
+                    self.assertIn("Connected to http://127.0.0.1:", logs_v)
+                    self.assertIn("worker=euler | team=GoldPear", logs_v)
+                    self.assertIn("euler[gpu0] | Searching: 2t x B=2 (4 walks)", logs_v)
+                    self.assertIn("Rotated to lease=", logs_v)
+                    self.assertIn("equiv) | steps ", logs_v)
+                    self.assertIn("Stop requested - releasing lease & flushing DPs...", logs_v)
+                    self.assertIn("euler[gpu0] | Stopped | steps ", logs_v)
+                    # Secret redaction check: auth_token & every issued plaintext lease_token must NEVER appear!
+                    self.assertGreaterEqual(len(issued_tokens), 2)
+                    self.assertNotIn(secret_auth, logs_v)
+                    for tok_plain in issued_tokens:
+                        self.assertNotIn(tok_plain, logs_v)
+
+                    # 3d. Network failure/recovery deduplication: empty flush_pending must NOT falsely claim restored!
+                    err_net = io.StringIO()
+                    w_net = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_net",
+                        worker_id="net-gpu0",
+                        auth_token=secret_auth,
+                        status_interval_sec=1.0,
+                        engine_factory=c131.CpuSimulatedWalkEngine,
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    with mock.patch.object(sys, "stderr", err_net):
+                        w_net._record_net_failure()
+                        w_net._record_net_failure()  # second consecutive failure must NOT spam!
+                        w_net._next_net_retry_t = 0.0
+                        # 0 pending files -> flush_pending returns 0 -> MUST NOT emit "restored"!
+                        self.assertTrue(w_net._try_upload_spool_nonblocking())
+                        self.assertTrue(w_net._net_down_logged)
+                        self.assertNotIn("restored", err_net.getvalue())
+                        # Actual success -> emits restored once!
+                        w_net._record_net_success()
+                        w_net._record_net_success()
+                    net_logs = err_net.getvalue()
+                    self.assertEqual(net_logs.count("Coordinator unreachable"), 1)
+                    self.assertEqual(net_logs.count("Coordinator connection restored"), 1)
+                    # Worker ID ending with -gpu0 should NOT be duplicated as net-gpu0[gpu0]
+                    self.assertIn("[eccp131] net-gpu0 | ", net_logs)
+                    self.assertNotIn("net-gpu0[gpu0]", net_logs)
+
+                    # 3e. Broken stderr pipe, closed stderr (ValueError), and sys.stderr is None never crash or pollute stdout!
+                    class _BrokenErr:
+                        def write(self, _s):
+                            raise BrokenPipeError(32, "Broken pipe")
+
+                        def flush(self):
+                            raise BrokenPipeError(32, "Broken pipe")
+
+                    w_pipe = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_pipe",
+                        worker_id="pipe-w",
+                        auth_token=secret_auth,
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=16,
+                        lease_seeds=10,
+                        status_interval_sec=0.001,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    with mock.patch.object(sys, "stderr", _BrokenErr()):
+                        res_pipe = w_pipe.run(max_batches=2, release_on_stop=True)
+                    self.assertEqual(res_pipe["batches_ran"], 2)
+
+                    # sys.stderr is None MUST NOT leak logs into sys.stdout!
+                    out_none = io.StringIO()
+                    with mock.patch.object(sys, "stdout", out_none), mock.patch.object(sys, "stderr", None):
+                        res_none = w_pipe.run(max_batches=1, release_on_stop=True)
+                    self.assertEqual(res_none["batches_ran"], 1)
+                    self.assertEqual(out_none.getvalue(), "")
+
+                    # Closed sys.stderr (ValueError) MUST NOT abort finally: slot checkpoint save on stop!
+                    closed_err = io.StringIO()
+                    closed_err.close()
+                    w_closed = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_closed",
+                        worker_id="closed-w",
+                        auth_token=secret_auth,
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=16,
+                        lease_seeds=10,
+                        status_interval_sec=0.001,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    w_closed_orig_ef = w_closed.engine_factory
+
+                    def _stop_after_one(**kw):
+                        eng = w_closed_orig_ef(**kw)
+                        orig_st = eng.step
+
+                        def _st(*a, **skw):
+                            r = orig_st(*a, **skw)
+                            w_closed.request_stop()
+                            return r
+
+                        eng.step = _st
+                        return eng
+
+                    w_closed.engine_factory = _stop_after_one
+                    with mock.patch.object(sys, "stderr", closed_err):
+                        res_cl = w_closed.run(max_batches=5, release_on_stop=False)
+                    self.assertTrue(res_cl["stopped"])
+                    self.assertTrue(w_closed.slot_ckpt_path.exists())
+                    self.assertTrue(w_closed.lease_meta_path.exists())
+
+                    # 3f. Resumed checkpoint logging (subtracts start_steps) + incompatible geometry fallback
+                    prior_steps = json.loads(w_closed.slot_ckpt_path.read_text(encoding="utf-8"))["steps_done"]
+                    self.assertGreater(prior_steps, 0)
+                    err_res = io.StringIO()
+                    w_res = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_closed",
+                        worker_id="closed-w",
+                        auth_token=secret_auth,
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=16,
+                        lease_seeds=10,
+                        status_interval_sec=1.0,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    with mock.patch.object(sys, "stderr", err_res):
+                        w_res.run(max_batches=1, release_on_stop=False)
+                    after_steps = json.loads(w_res.slot_ckpt_path.read_text(encoding="utf-8"))["steps_done"]
+                    delta_res = after_steps - prior_steps
+                    self.assertGreater(delta_res, 0)
+                    self.assertIn("resumed)", err_res.getvalue())
+                    self.assertIn(f"steps {delta_res} |", err_res.getvalue())
+
+                    # Change geometry -> incompatible checkpoint fallback logs fresh!
+                    err_inc = io.StringIO()
+                    w_inc = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_closed",
+                        worker_id="closed-w",
+                        auth_token=secret_auth,
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=16,
+                        lease_seeds=10,
+                        status_interval_sec=1.0,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    with mock.patch.object(sys, "stderr", err_inc):
+                        w_inc.run(max_batches=1, release_on_stop=True)
+                    self.assertIn("Saved slot checkpoint incompatible", err_inc.getvalue())
+                    self.assertIn("fresh)", err_inc.getvalue())
+
+                    # 3g. GPU boot self-test logging with control-char sanitization + WarpSpec/power/probe
+                    err_gpu = io.StringIO()
+                    w_gpu = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_gpu_log",
+                        worker_id="gpu-log-w",
+                        auth_token=secret_auth,
+                        status_interval_sec=1.0,
+                        transport=tx,
+                        allow_insecure_http=True,
+                        backend="cuda",
+                    )
+                    fake_health = {
+                        "backend": "cuda",
+                        "device_id": 0,
+                        "device_name": "RTX 5090\x1b[31m\nBad",
+                        "is_warpspec": True,
+                        "power_limit_watts": 600.0,
+                        "measured_raw_bps": 34.21,
+                        "batch_per_thread": 12,
+                        "num_threads": 81600,
+                        "stopped": False,
+                    }
+
+                    with mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"), \
+                         mock.patch.object(c131, "check_spot_gpu_health", return_value=fake_health), \
+                         mock.patch.object(w_gpu, "_acquire_one_lease", side_effect=lambda **_kw: (w_gpu.request_stop(), (None, None))[1]), \
+                         mock.patch.object(sys, "stderr", err_gpu):
+                        w_gpu.run()
+                    gpu_logs = err_gpu.getvalue()
+                    self.assertIn("running boot self-test...", gpu_logs)
+                    self.assertIn("GPU 0 ready: RTX 5090?[31m?Bad (CUDA) | C11 self-test OK | WarpSpec | power=600W | probe=34.21 B/s", gpu_logs)
+                    self.assertNotIn("\x1b", gpu_logs)
+
+                    # 3h. Startup stop during client.status() failure exits cleanly (no crash!)
+                    err_st_stop = io.StringIO()
+                    w_st_stop = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_st_stop",
+                        worker_id="st-stop-w",
+                        status_interval_sec=1.0,
+                        engine_factory=c131.CpuSimulatedWalkEngine,
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+
+                    def _fail_and_stop():
+                        w_st_stop.request_stop()
+                        raise TimeoutError("simulated timeout")
+
+                    with mock.patch.object(w_st_stop.client, "status", side_effect=_fail_and_stop), \
+                         mock.patch.object(sys, "stderr", err_st_stop):
+                        res_st_stop = w_st_stop.run()
+                    self.assertTrue(res_st_stop["stopped"])
+                    self.assertIn("Stopped before connecting", err_st_stop.getvalue())
+
+                    # 3i. Spooler pending_dps backfill after discover OSError + quarantine unlink OSError
+                    sp_os_dir = td_p / "spool_oserr"
+                    l_os = cli.acquire_lease("sp-os", requested_seeds=10)["lease"]
+                    d_os = _find_first_real_dp(l_os["seed_lo"], std_tbl, w=w)
+                    sp_os1 = c131.StoreAndForwardSpooler(sp_os_dir, cli)
+                    sp_os1.enqueue_dps(l_os["lease_id"], l_os["lease_token"], [d_os], l_os["seed_lo"] + 1)
+                    self.assertEqual(sp_os1.pending_dps, 1)
+                    # Simulate transient OSError during discover -> pending_dps starts 0, backfilled during failed flush!
+                    with mock.patch.object(Path, "read_text", side_effect=OSError("transient EIO")):
+                        sp_os2 = c131.StoreAndForwardSpooler(sp_os_dir, cli)
+                    self.assertEqual(sp_os2.pending_dps, 0)
+                    with mock.patch.object(cli, "submit_dpbin", side_effect=TimeoutError("offline")):
+                        with self.assertRaises(TimeoutError):
+                            sp_os2.flush_pending(max_retries=0)
+                    self.assertEqual(sp_os2.pending_dps, 1)
+                    # Now upload succeeds -> pending_dps returns to 0
+                    self.assertEqual(sp_os2.flush_pending(max_retries=0), 1)
+                    self.assertEqual(sp_os2.pending_dps, 0)
+                    # Quarantine unlink OSError after bin_path already moved MUST still clear pending_dps!
+                    d_os2 = _find_first_real_dp(l_os["seed_lo"] + 1, std_tbl, w=w)
+                    m_qun = sp_os2.enqueue_dps(l_os["lease_id"], l_os["lease_token"], [d_os2], l_os["seed_lo"] + 2)
+                    self.assertEqual(sp_os2.pending_dps, 1)
+                    orig_unlink = Path.unlink
+
+                    def _fail_meta_unlink(self_p, *a, **kw):
+                        if self_p == m_qun:
+                            raise OSError("simulated unlink EACCES")
+                        return orig_unlink(self_p, *a, **kw)
+
+                    with mock.patch.object(Path, "unlink", _fail_meta_unlink):
+                        with sp_os2._lock:
+                            self.assertFalse(
+                                sp_os2._quarantine_rejected_segment_unlocked(
+                                    m_qun, m_qun.with_suffix(".dpbin"), "bad-test"
+                                )
+                            )
+                    self.assertEqual(sp_os2.pending_dps, 0)
+                    cli.release(l_os["lease_id"], l_os["lease_token"], seed_cursor=l_os["seed_hi"])
+
+                    # 3i-b. Recovery via acquire_lease and heartbeat 404/409 clears _net_down_logged immediately
+                    err_acq_rec = io.StringIO()
+                    with mock.patch.object(sys, "stderr", err_acq_rec):
+                        w_net._record_net_failure()
+                        l_rec, _ = w_net._acquire_one_lease(campaign=cli.status()["campaign"])
+                    self.assertIsNotNone(l_rec)
+                    self.assertFalse(w_net._net_down_logged)
+                    self.assertEqual(w_net._net_fail_count, 0)
+                    self.assertIn("Coordinator connection restored", err_acq_rec.getvalue())
+                    cli.release(l_rec.lease_id, l_rec.lease_token, seed_cursor=l_rec.seed_hi)
+
+                    # Heartbeat 404/409 from reachable coordinator clears _net_down_logged & drops expired lease!
+                    err_hb_rec = io.StringIO()
+                    w_hb_rec = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_hb_rec",
+                        worker_id="hb-rec-w",
+                        auth_token=secret_auth,
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=8,
+                        lease_seeds=10,
+                        heartbeat_interval_sec=1e-6,
+                        status_interval_sec=1.0,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    hb_rec_orig = w_hb_rec.client.heartbeat
+                    acq_rec_orig = w_hb_rec.client.acquire_lease
+                    hb_calls_r = {"n": 0}
+                    state_before_repl: list[tuple[bool, int]] = []
+
+                    def _hb_404_once(lid_h, ltok_h, **hkw):
+                        hb_calls_r["n"] += 1
+                        if hb_calls_r["n"] == 1:
+                            w_hb_rec._record_net_failure()
+                            w_hb_rec._next_net_retry_t = 0.0
+                            raise c131.CoordinatorHTTPError(404, "POST", "/api/v1/heartbeat", '{"error":"expired"}')
+                        return hb_rec_orig(lid_h, ltok_h, **hkw)
+
+                    def _observe_before_repl(*a, **akw):
+                        if hb_calls_r["n"] >= 1:
+                            state_before_repl.append((w_hb_rec._net_down_logged, w_hb_rec._net_fail_count))
+                        return acq_rec_orig(*a, **akw)
+
+                    with mock.patch.object(w_hb_rec.client, "heartbeat", side_effect=_hb_404_once), \
+                         mock.patch.object(w_hb_rec.client, "acquire_lease", side_effect=_observe_before_repl), \
+                         mock.patch.object(sys, "stderr", err_hb_rec):
+                        w_hb_rec.run(max_batches=2, release_on_stop=True)
+                    hb_logs = err_hb_rec.getvalue()
+                    self.assertGreaterEqual(hb_calls_r["n"], 1)
+                    self.assertEqual(state_before_repl, [(False, 0)])
+                    self.assertFalse(w_hb_rec._net_down_logged)
+                    self.assertEqual(w_hb_rec._net_fail_count, 0)
+                    self.assertIn("Coordinator connection restored", hb_logs)
+                    self.assertIn("Dropped 1 expired lease(s)", hb_logs)
+
+                    # 3j. Already-solved campaign logs clean message
+                    err_sol = io.StringIO()
+                    w_sol = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=td_p / "w_sol",
+                        worker_id="sol-w",
+                        status_interval_sec=1.0,
+                        engine_factory=c131.CpuSimulatedWalkEngine,
+                        transport=tx,
+                        allow_insecure_http=True,
+                    )
+                    with mock.patch.object(w_sol.client, "status", return_value={"solved": True}), \
+                         mock.patch.object(sys, "stderr", err_sol):
+                        res_sol = w_sol.run()
+                    self.assertTrue(res_sol["solved"])
+                    self.assertIn("Campaign already solved", err_sol.getvalue())
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

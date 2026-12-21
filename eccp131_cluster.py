@@ -4068,9 +4068,15 @@ class StoreAndForwardSpooler:
         self._lock = threading.Lock()
         self._seq_by_lease: dict[str, int] = {}
         self._file_id_by_lease: dict[str, int] = {}
+        self._pending_dps_by_file: dict[str, int] = {}
         self.uploaded_dps = 0
         self.campaign_solved = False
         self._discover_existing_sequences()
+
+    @property
+    def pending_dps(self) -> int:
+        with self._lock:
+            return sum(self._pending_dps_by_file.values())
 
     def _discover_existing_sequences(self) -> None:
         paired_bins: set[Path] = set()
@@ -4099,6 +4105,9 @@ class StoreAndForwardSpooler:
                     self._seq_by_lease[lid] = seq
                 if fid > self._file_id_by_lease.get(lid, 0):
                     self._file_id_by_lease[lid] = fid
+                raw_cnt = doc.get("count")
+                if bin_p.exists() and type(raw_cnt) is int and raw_cnt > 0:
+                    self._pending_dps_by_file[meta_p.name] = raw_cnt
             except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 self._quarantine_rejected_segment_unlocked(meta_p, bin_p, f"Corrupt spool metadata: {exc}")
             except OSError:
@@ -4158,6 +4167,7 @@ class StoreAndForwardSpooler:
                     mode=0o600,
                     compact=True,
                 )
+                self._pending_dps_by_file[meta_path.name] = len(sub_dps)
                 last_meta = meta_path
         return last_meta
 
@@ -4199,11 +4209,16 @@ class StoreAndForwardSpooler:
                     os.replace(dst_meta, meta_path)
                 except OSError:
                     pass
-            return not meta_path.exists()
+            removed = not meta_path.exists()
+            if removed:
+                self._pending_dps_by_file.pop(meta_path.name, None)
+            return removed
         if wrote_enriched_meta:
             try:
                 meta_path.unlink(missing_ok=True)
             except OSError:
+                if not bin_path.exists():
+                    self._pending_dps_by_file.pop(meta_path.name, None)
                 return False
         q_metas = sorted(qdir.glob("spool_*.json"))
         for old_m in q_metas[:-16]:
@@ -4212,7 +4227,10 @@ class StoreAndForwardSpooler:
                 old_m.unlink(missing_ok=True)
             except OSError:
                 pass
-        return not meta_path.exists()
+        removed = not meta_path.exists()
+        if removed or not bin_path.exists():
+            self._pending_dps_by_file.pop(meta_path.name, None)
+        return removed
 
     def _lease_spool_metas_unlocked(self, lid: str) -> list[Path]:
         prefix = f"spool_{lid}"
@@ -4232,6 +4250,7 @@ class StoreAndForwardSpooler:
         for mp in remaining:
             bp = mp.with_suffix(".dpbin")
             if not bp.exists():
+                self._pending_dps_by_file.pop(mp.name, None)
                 try:
                     mp.unlink(missing_ok=True)
                     changed = True
@@ -4283,13 +4302,19 @@ class StoreAndForwardSpooler:
             while True:
                 metas = sorted(self.spool_dir.glob("spool_*.json"))
                 if not metas:
+                    self._pending_dps_by_file.clear()
                     break
+                live_meta_names = {m.name for m in metas}
+                for stale_name in [k for k in self._pending_dps_by_file if k not in live_meta_names]:
+                    self._pending_dps_by_file.pop(stale_name, None)
                 progressed = False
                 for meta_path in metas:
                     if not meta_path.exists():
+                        self._pending_dps_by_file.pop(meta_path.name, None)
                         continue
                     bin_path = meta_path.with_suffix(".dpbin")
                     if not bin_path.exists():
+                        self._pending_dps_by_file.pop(meta_path.name, None)
                         meta_path.unlink(missing_ok=True)
                         progressed = True
                         continue
@@ -4320,6 +4345,7 @@ class StoreAndForwardSpooler:
                         if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt < 1:
                             raise ValueError("Invalid count")
                         count_val = int(raw_cnt)
+                        self._pending_dps_by_file[meta_path.name] = count_val
                     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                         if self._quarantine_rejected_segment_unlocked(meta_path, bin_path, f"Corrupt spool metadata: {exc}"):
                             progressed = True
@@ -4340,6 +4366,7 @@ class StoreAndForwardSpooler:
                             if res.get("solved"):
                                 self.campaign_solved = True
                             self.uploaded_dps += count_val
+                            self._pending_dps_by_file.pop(meta_path.name, None)
                             bin_path.unlink(missing_ok=True)
                             meta_path.unlink(missing_ok=True)
                             sent_batches += 1
@@ -4770,6 +4797,92 @@ class SpotGpuHealthError(RuntimeError):
 
 EXIT_CODE_GPU_HEALTH_FAILED = 78  # EX_CONFIG: fail-fast exit code for spot fleet orchestrators
 VALID_GPU_BACKENDS = ("auto", "cuda", "metal")
+DEFAULT_STATUS_INTERVAL_SEC = 30.0
+
+
+def _sanitize_log_text(text: str, max_len: int = 128) -> str:
+    """Keep single-line printable ASCII only so logs never inject control/ANSI escapes."""
+    s = str(text)[:max_len]
+    return "".join(ch if 0x20 <= ord(ch) <= 0x7E else "?" for ch in s)
+
+
+def _safe_coord_url_for_log(url: str) -> str:
+    """Format a coordinator URL for stderr logs with userinfo, query, and fragment stripped."""
+    raw = str(url)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        parsed = None
+        host = ""
+        port = None
+    host_fmt = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    port_fmt = f":{port}" if port is not None else ""
+    path = parsed.path.rstrip("/") if parsed is not None else ""
+    if parsed is not None and parsed.scheme and host_fmt:
+        out = f"{parsed.scheme}://{host_fmt}{port_fmt}{path}"
+    else:
+        out = raw.split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
+    return _sanitize_log_text(out, max_len=256)
+
+
+def _fmt_steps_short(steps: int | float) -> str:
+    try:
+        v = float(steps)
+    except (TypeError, ValueError, OverflowError):
+        return "0"
+    if not math.isfinite(v) or v <= 0.0:
+        return "0"
+    if v >= 1e12:
+        return f"{v / 1e12:.2f}T"
+    if v >= 1e9:
+        return f"{v / 1e9:.2f}B"
+    if v >= 1e6:
+        return f"{v / 1e6:.2f}M"
+    if v >= 1e3:
+        return f"{v / 1e3:.1f}K"
+    return f"{int(v)}"
+
+
+def _fmt_rate_short(steps_per_sec: float) -> str:
+    try:
+        v = float(steps_per_sec)
+    except (TypeError, ValueError, OverflowError):
+        return "0 /s"
+    if not math.isfinite(v) or v <= 0.0:
+        return "0 /s"
+    if v >= 1e12:
+        return f"{v / 1e12:.2f} T/s"
+    if v >= 1e9:
+        return f"{v / 1e9:.2f} B/s"
+    if v >= 1e6:
+        return f"{v / 1e6:.2f} M/s"
+    if v >= 1e3:
+        return f"{v / 1e3:.1f} K/s"
+    return f"{v:.0f} /s"
+
+
+def _fmt_uptime(seconds: float) -> str:
+    try:
+        v = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return "0s"
+    if not math.isfinite(v) or v <= 0.0:
+        return "0s"
+    s = int(v)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        m, sec = divmod(s, 60)
+        return f"{m}m{sec:02d}s"
+    if s < 86400:
+        h, rem = divmod(s, 3600)
+        return f"{h}h{rem // 60:02d}m"
+    d, rem = divmod(s, 86400)
+    h = rem // 3600
+    m = (rem % 3600) // 60
+    return f"{d}d{h:02d}h{m:02d}m"
 
 
 def resolve_gpu_backend(backend: str = "auto") -> str:
@@ -4833,9 +4946,10 @@ def _validate_worker_config(
     min_power_limit_watts: float | None = None,
     min_raw_bps: float | None = None,
     throughput_probe_sec: float = 5.0,
+    status_interval_sec: float | None = None,
     worker_id: str | None = None,
     team: str | None = None,
-) -> tuple[float, float, float, float | None, float | None, float, str | None]:
+) -> tuple[float, float, float, float | None, float | None, float, float | None, str | None]:
     if batch_per_thread is not None and (
         type(batch_per_thread) is not int or not (1 <= batch_per_thread <= solver_mod.INT32_MAX)
     ):
@@ -4877,12 +4991,21 @@ def _validate_worker_config(
             inclusive_min=True,
         )
     )
+    status_sec = _validate_positive_finite(
+        "status_interval_sec",
+        status_interval_sec,
+        min_val=0.0,
+        allow_none=True,
+        inclusive_min=True,
+    )
+    if status_sec == 0.0:
+        status_sec = 0.0
     if worker_id is not None:
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id must be None or a non-empty string")
         CoordinatorState._validate_worker_id(worker_id.strip()[:128])
     norm_team = CoordinatorState._validate_team(team)
-    return ckpt_sec, hb_sec, flush_sec, min_pwr, min_bps, probe_sec, norm_team
+    return ckpt_sec, hb_sec, flush_sec, min_pwr, min_bps, probe_sec, status_sec, norm_team
 
 
 def check_spot_gpu_health(
@@ -5156,6 +5279,7 @@ class DistributedLeaseWorker:
         min_power_limit_watts: float | None = None,
         min_raw_bps: float | None = None,
         throughput_probe_sec: float = 5.0,
+        status_interval_sec: float | None = None,
         engine_factory=None,
         transport=None,
         allow_insecure_http: bool = False,
@@ -5172,6 +5296,7 @@ class DistributedLeaseWorker:
             min_power_limit_watts,
             min_raw_bps,
             throughput_probe_sec,
+            status_sec,
             norm_team,
         ) = _validate_worker_config(
             batch_per_thread=batch_per_thread,
@@ -5185,6 +5310,7 @@ class DistributedLeaseWorker:
             min_power_limit_watts=min_power_limit_watts,
             min_raw_bps=min_raw_bps,
             throughput_probe_sec=throughput_probe_sec,
+            status_interval_sec=status_interval_sec,
             worker_id=worker_id,
             team=team,
         )
@@ -5219,6 +5345,11 @@ class DistributedLeaseWorker:
         self.min_power_limit_watts = min_power_limit_watts
         self.min_raw_bps = min_raw_bps
         self.throughput_probe_sec = throughput_probe_sec
+        self.status_interval_sec = (
+            float(status_sec)
+            if status_sec is not None
+            else (DEFAULT_STATUS_INTERVAL_SEC if engine_factory is None else 0.0)
+        )
         self.engine_factory = engine_factory
 
         self.spooler = StoreAndForwardSpooler(self.work_dir / f"spool_gpu{device_id}", self.client)
@@ -5227,6 +5358,23 @@ class DistributedLeaseWorker:
         self._stop_event = threading.Event()
         self._next_net_retry_t = 0.0
         self._net_fail_count = 0
+        self._net_down_logged = False
+
+    def _worker_tag(self) -> str:
+        wid = _sanitize_log_text(self.worker_id, max_len=128)
+        sfx = f"-gpu{self.device_id}"
+        return wid if wid.endswith(sfx) else f"{wid}[gpu{self.device_id}]"
+
+    def _log(self, msg: str) -> None:
+        if self.status_interval_sec <= 0.0:
+            return
+        err = sys.stderr
+        if err is None:
+            return
+        try:
+            print(f"[eccp131] {msg}", file=err, flush=True)
+        except (OSError, ValueError):
+            pass
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -5235,14 +5383,29 @@ class DistributedLeaseWorker:
         self._net_fail_count += 1
         delay = min(30.0, 0.5 * (2 ** min(self._net_fail_count - 1, 6)))
         self._next_net_retry_t = time.monotonic() + delay
+        if not self._net_down_logged:
+            self._net_down_logged = True
+            self._log(
+                f"{self._worker_tag()} | Coordinator unreachable; spooling DPs locally and retrying in background"
+            )
+
+    def _record_net_success(self) -> None:
+        self._net_fail_count = 0
+        self._next_net_retry_t = 0.0
+        if self._net_down_logged:
+            self._net_down_logged = False
+            self._log(
+                f"{self._worker_tag()} | Coordinator connection restored "
+                f"(DPs uploaded: {self.spooler.uploaded_dps:,})"
+            )
 
     def _try_upload_spool_nonblocking(self) -> bool:
         if time.monotonic() < self._next_net_retry_t:
             return False
         try:
-            self.spooler.flush_pending(max_retries=0)
-            self._net_fail_count = 0
-            self._next_net_retry_t = 0.0
+            sent = self.spooler.flush_pending(max_retries=0)
+            if sent > 0:
+                self._record_net_success()
             return True
         except CoordinatorHTTPError as exc:
             if exc.status_code == 403:
@@ -5321,7 +5484,14 @@ class DistributedLeaseWorker:
         if acq is None or acq.get("solved") or acq.get("lease") is None:
             self.spooler.campaign_solved = True
             return None, (acq.get("campaign") if isinstance(acq, dict) else campaign)
-        return LeaseSeedAllocator(acq["lease"]), acq["campaign"]
+        self._record_net_success()
+        lease_alloc = LeaseSeedAllocator(acq["lease"])
+        if retry_transient:
+            self._log(
+                f"{self._worker_tag()} | Rotated to lease={lease_alloc.lease_id[:8]} "
+                f"({lease_alloc.remaining:,} seeds)"
+            )
+        return lease_alloc, acq["campaign"]
 
     def _release_saved_leases_best_effort(self, entries) -> None:
         for entry in entries:
@@ -5541,26 +5711,47 @@ class DistributedLeaseWorker:
 
     def run(self, max_batches: int | None = None, release_on_stop: bool = False) -> dict:
         """Run the continuous lease-walk-spool loop until solved, stopped (`SIGTERM`), or `max_batches`."""
+        safe_url = _safe_coord_url_for_log(self.client.base_url)
+        tag_id = self._worker_tag()
+        if self._stop_event.is_set():
+            self._log(f"{tag_id} | Stopped before connecting")
+            return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         st0 = None
         for attempt in range(4):
             try:
                 st0 = self.client.status()
                 break
             except Exception:
-                if attempt == 3 or self._stop_event.is_set():
+                if self._stop_event.is_set():
+                    self._log(f"{tag_id} | Stopped before connecting")
+                    return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+                if attempt == 3:
                     raise
-                time.sleep(0.5 * (2 ** attempt))
+                if attempt == 0:
+                    self._log(f"{tag_id} | Waiting for coordinator {safe_url} (retrying...)")
+                if self._stop_event.wait(0.5 * (2 ** attempt)):
+                    self._log(f"{tag_id} | Stopped before connecting")
+                    return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         if st0 is None or st0.get("solved"):
+            self._log(f"{tag_id} | Campaign already solved on {safe_url}")
             return {"solved": True, "batches_ran": 0, "uploaded_dps": 0}
         campaign = st0["campaign"]
         q_point = (int(campaign["q_point_x_hex"], 16), int(campaign["q_point_y_hex"], 16))
         tag = bytes.fromhex(campaign["tag_hex"])
 
         if self._stop_event.is_set():
+            self._log(f"{tag_id} | Stopped before starting search")
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+        team_part = f" | team={_sanitize_log_text(self.team, max_len=64)}" if self.team else ""
         if self.engine_factory is None:
             resolved_backend = resolve_gpu_backend(self.backend)
             self._resolved_backend = resolved_backend
+            backend_label = "Metal" if resolved_backend == "metal" else "CUDA"
+            self._log(
+                f"Connected to {safe_url} | w={int(campaign['w'])} | "
+                f"worker={_sanitize_log_text(self.worker_id)}{team_part} | "
+                f"GPU {self.device_id} ({backend_label}) - running boot self-test..."
+            )
             health = check_spot_gpu_health(
                 device_id=self.device_id,
                 w=int(campaign["w"]),
@@ -5583,24 +5774,53 @@ class DistributedLeaseWorker:
                 self._gpu_device_name = str(health["device_name"])[:128]
             if isinstance(health.get("is_warpspec"), bool):
                 self._gpu_is_warpspec = health["is_warpspec"]
+            if not health.get("stopped") and not self._stop_event.is_set():
+                dev_nm = _sanitize_log_text(self._gpu_device_name or f"{backend_label} GPU")
+                extras: list[str] = []
+                if self._gpu_is_warpspec:
+                    extras.append("WarpSpec")
+                if health.get("power_limit_watts") is not None:
+                    extras.append(f"power={health['power_limit_watts']:.0f}W")
+                if health.get("measured_raw_bps") is not None:
+                    extras.append(f"probe={_fmt_rate_short(float(health['measured_raw_bps']) * 1e9)}")
+                extra_str = (" | " + " | ".join(extras)) if extras else ""
+                self._log(
+                    f"GPU {self.device_id} ready: {dev_nm} ({backend_label}) | "
+                    f"C11 self-test OK{extra_str}"
+                )
+        else:
+            self._log(
+                f"Connected to {safe_url} | w={int(campaign['w'])} | "
+                f"worker={_sanitize_log_text(self.worker_id)}{team_part} | "
+                f"device {self.device_id}"
+            )
         if self._stop_event.is_set():
+            self._log(f"{tag_id} | Stopped before starting search")
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
         try:
-            self.spooler.flush_pending()
+            flushed_boot = self.spooler.flush_pending()
+            if flushed_boot > 0:
+                self._log(
+                    f"{tag_id} | Flushed {flushed_boot} previously spooled batch(es) "
+                    f"({self.spooler.uploaded_dps:,} DPs uploaded)"
+                )
         except Exception:
             pass
         if self.spooler.campaign_solved:
+            self._log(f"{tag_id} | Campaign already solved!")
             return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
         batches_ran = 0
         multi, resumed = self._try_resume_saved_leases(campaign)
         if self.spooler.campaign_solved:
+            self._log(f"{tag_id} | Campaign already solved!")
             return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         if multi is None:
             self._clear_worker_checkpoint()
             first_lease, camp_new = self._acquire_one_lease(campaign=campaign)
             if first_lease is None or self.spooler.campaign_solved:
+                self._log(f"{tag_id} | Campaign already solved!")
                 return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
             if camp_new is not None:
                 campaign = camp_new
@@ -5618,6 +5838,9 @@ class DistributedLeaseWorker:
                 engine_ctx.load_slot_checkpoint(self.slot_ckpt_path)
             except (ValueError, OSError):
                 # Incompatible slot grid (e.g. changed --batch-per-thread): release & start clean
+                self._log(
+                    f"{tag_id} | Saved slot checkpoint incompatible with current geometry; starting fresh lease"
+                )
                 if engine_ctx is not None:
                     try:
                         engine_ctx.close()
@@ -5631,21 +5854,46 @@ class DistributedLeaseWorker:
                 self._clear_worker_checkpoint()
                 first_lease, _ = self._acquire_one_lease(campaign=campaign)
                 if first_lease is None or self.spooler.campaign_solved:
+                    self._log(f"{tag_id} | Campaign already solved!")
                     return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
                 multi = MultiLeaseSeedAllocator(
                     [first_lease],
                     lambda: self._acquire_one_lease(campaign=campaign, retry_transient=True)[0],
                 )
                 engine_ctx = self._build_engine(campaign, rng_t=multi, init_walks=True)
+                resumed = False
         else:
             engine_ctx = self._build_engine(campaign, rng_t=multi, init_walks=True)
 
+        run_start_t = time.monotonic()
+        start_steps = 0
+        final_steps_done = 0
         with engine_ctx as engine:
-            last_ckpt_t = time.monotonic()
-            last_hb_t = time.monotonic()
-            last_spool_t = time.monotonic()
+            run_start_t = time.monotonic()
+            last_ckpt_t = run_start_t
+            last_hb_t = run_start_t
+            last_spool_t = run_start_t
+            last_status_t = run_start_t
+            start_steps = int(getattr(engine, "steps_done", 0))
+            last_status_steps = start_steps
+            final_steps_done = start_steps
             unreported_steps = 0
             staged_dps: list[dict] = []
+
+            n_thr = getattr(engine, "num_threads", self._resolved_num_threads)
+            b_thr = getattr(engine, "batch_per_thread", self._resolved_batch_per_thread)
+            tot_w = getattr(engine, "total_walks", (n_thr * b_thr) if (n_thr is not None and b_thr is not None) else None)
+            if n_thr is not None and b_thr is not None and tot_w is not None:
+                geom_str = f"{n_thr:,}t x B={b_thr} ({tot_w:,} walks)"
+            elif tot_w is not None:
+                geom_str = f"{tot_w:,} walks"
+            else:
+                geom_str = "active"
+            cur_l0 = multi.current
+            self._log(
+                f"{tag_id} | Searching: {geom_str} | "
+                f"lease={cur_l0.lease_id[:8]} ({cur_l0.remaining:,} seeds left, {'resumed' if resumed else 'fresh'})"
+            )
 
             def _flush_staged_dps(try_upload: bool = True) -> None:
                 nonlocal unreported_steps, last_spool_t
@@ -5716,8 +5964,7 @@ class DistributedLeaseWorker:
                                 )
                                 if s_rep:
                                     unreported_steps -= s_rep
-                                self._net_fail_count = 0
-                                self._next_net_retry_t = 0.0
+                                self._record_net_success()
                                 alive_leases.append(l_obj)
                                 if hb.get("solved"):
                                     self.spooler.campaign_solved = True
@@ -5725,7 +5972,8 @@ class DistributedLeaseWorker:
                                 if exc.status_code == 403:
                                     raise
                                 if exc.status_code in (404, 409):
-                                    # Lease expired/revoked on coordinator: drop it and evict its in-flight slots!
+                                    # Coordinator responded; lease expired/revoked -> drop it & evict in-flight slots!
+                                    self._record_net_success()
                                     expired_leases.append(l_obj)
                                     continue
                                 self._record_net_failure()
@@ -5746,6 +5994,9 @@ class DistributedLeaseWorker:
                                     alive_leases.append(repl_l)
                             multi.leases = alive_leases
                             if expired_leases and not self.spooler.campaign_solved and not self._stop_event.is_set():
+                                self._log(
+                                    f"{tag_id} | Dropped {len(expired_leases)} expired lease(s); refreshing affected walk slots"
+                                )
                                 exp_ranges = [(exp_l.seed_lo, exp_l.seed_hi) for exp_l in expired_leases]
                                 if hasattr(engine, "replace_active_seeds_in_ranges"):
                                     try:
@@ -5765,7 +6016,35 @@ class DistributedLeaseWorker:
                         _flush_staged_dps(try_upload=False)
                         self._save_worker_checkpoint(engine, multi, campaign["cfg_digest_hex"])
                         last_ckpt_t = now_m
+
+                    if self.status_interval_sec > 0.0:
+                        now_s = time.monotonic()
+                        dt_s = now_s - last_status_t
+                        if dt_s >= self.status_interval_sec:
+                            cur_steps = int(getattr(engine, "steps_done", 0))
+                            d_steps = max(0, cur_steps - last_status_steps)
+                            sess_steps = max(0, cur_steps - start_steps)
+                            raw_rate = d_steps / dt_s if dt_s > 0.0 else 0.0
+                            eq_rate = raw_rate * math.sqrt(2.0)
+                            queued_dps = len(staged_dps) + self.spooler.pending_dps
+                            q_str = f" (+{queued_dps:,} queued)" if queued_dps > 0 else ""
+                            self._log(
+                                f"{tag_id} | {_fmt_rate_short(raw_rate)} ({_fmt_rate_short(eq_rate)} equiv) | "
+                                f"steps {_fmt_steps_short(sess_steps)} | "
+                                f"DPs {self.spooler.uploaded_dps:,} uploaded{q_str} | "
+                                f"up {_fmt_uptime(now_s - run_start_t)}"
+                            )
+                            last_status_t = now_s
+                            last_status_steps = cur_steps
             finally:
+                final_steps_done = int(getattr(engine, "steps_done", start_steps))
+                if self._stop_event.is_set() and not self.spooler.campaign_solved and sys.exc_info()[0] is None:
+                    stop_act = (
+                        "releasing lease & flushing DPs"
+                        if release_on_stop
+                        else "saving slot checkpoint & flushing DPs"
+                    )
+                    self._log(f"{tag_id} | Stop requested - {stop_act}...")
                 # Preemption & mid-run error durability order:
                 # 1. Spool any staged in-RAM DPs and save volatile GPU walk slots to local disk FIRST!
                 # 2. Best-effort flush spooled .dpbin segments and heartbeat/release leases.
@@ -5813,6 +6092,25 @@ class DistributedLeaseWorker:
                                     unreported_steps -= s_rep
                             except Exception:
                                 pass
+
+        total_dt = max(0.0, time.monotonic() - run_start_t)
+        sess_steps = max(0, final_steps_done - start_steps)
+        avg_rate = (sess_steps / total_dt) if total_dt > 0.0 else 0.0
+        if self.spooler.campaign_solved:
+            self._log(
+                f"{tag_id} | Campaign SOLVED! | steps {_fmt_steps_short(sess_steps)} | "
+                f"DPs {self.spooler.uploaded_dps:,} uploaded | avg {_fmt_rate_short(avg_rate)} | "
+                f"up {_fmt_uptime(total_dt)}"
+            )
+        else:
+            rem_q = self.spooler.pending_dps
+            q_sfx = f" (+{rem_q:,} spooled locally)" if rem_q > 0 else ""
+            end_word = "Stopped" if self._stop_event.is_set() else "Finished"
+            self._log(
+                f"{tag_id} | {end_word} | steps {_fmt_steps_short(sess_steps)} | "
+                f"DPs {self.spooler.uploaded_dps:,} uploaded{q_sfx} | avg {_fmt_rate_short(avg_rate)} | "
+                f"up {_fmt_uptime(total_dt)}"
+            )
 
         return {
             "solved": self.spooler.campaign_solved,
@@ -5870,7 +6168,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     resolved_backend = resolve_gpu_backend(req_backend)
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
     # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
-    norm_team = _validate_worker_config(
+    raw_status_interval = getattr(args, "status_interval_sec", DEFAULT_STATUS_INTERVAL_SEC)
+    _, _, _, _, _, _, status_sec_val, norm_team = _validate_worker_config(
         batch_per_thread=args.batch_per_thread,
         num_threads=args.num_threads,
         steps_per_call=args.steps_per_call,
@@ -5880,9 +6179,15 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         min_power_limit_watts=args.min_power_limit_watts,
         min_raw_bps=getattr(args, "min_raw_bps", None),
         throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
+        status_interval_sec=raw_status_interval,
         worker_id=args.worker_id,
         team=getattr(args, "team", None),
-    )[-1]
+    )
+    eff_status_interval_sec = (
+        DEFAULT_STATUS_INTERVAL_SEC
+        if status_sec_val is None
+        else (0.0 if status_sec_val == 0.0 else float(status_sec_val))
+    )
     spec = args.gpus.strip().lower()
     explicit_ids = None if spec == "all" else parse_gpu_targets(args.gpus, backend=resolved_backend)
     dev_cnt = gpu_device_count_for_backend(resolved_backend)
@@ -5925,6 +6230,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             min_power_limit_watts=args.min_power_limit_watts,
             min_raw_bps=getattr(args, "min_raw_bps", None),
             throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
+            status_interval_sec=eff_status_interval_sec,
             allow_insecure_http=args.allow_insecure_http,
             backend=resolved_backend,
         )
@@ -5981,6 +6287,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             str(args.checkpoint_interval_sec),
             "--heartbeat-interval-sec",
             str(args.heartbeat_interval_sec),
+            "--status-interval-sec",
+            str(eff_status_interval_sec),
         ]
         if norm_team is not None:
             cmd.append(f"--team={norm_team}")
@@ -6021,6 +6329,19 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _forward_stop)
 
     try:
+        if eff_status_interval_sec > 0.0 and not stopping:
+            err = sys.stderr
+            if err is not None:
+                try:
+                    print(
+                        f"[eccp131] Launching {len(gpu_ids)} {backend_label} GPU worker(s) "
+                        f"(gpus={','.join(str(g) for g in gpu_ids)}) | "
+                        f"coordinator={_safe_coord_url_for_log(args.coordinator)}",
+                        file=err,
+                        flush=True,
+                    )
+                except (OSError, ValueError):
+                    pass
         for gid in gpu_ids:
             if stopping:
                 break
@@ -6193,6 +6514,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")
     ap_w.add_argument("--checkpoint-interval-sec", type=float, default=300.0, help="Rolling GPU slot checkpoint interval in seconds (default: 300)")
     ap_w.add_argument("--heartbeat-interval-sec", type=float, default=60.0, help="Coordinator lease heartbeat interval in seconds (default: 60)")
+    ap_w.add_argument("--status-interval-sec", type=float, default=DEFAULT_STATUS_INTERVAL_SEC, help=f"Periodic worker progress log interval on stderr in seconds (0 to disable, default: {int(DEFAULT_STATUS_INTERVAL_SEC)})")
     ap_w.add_argument("--min-power-limit-watts", type=float, default=None, help="Require GPU power limit >= watts at boot (e.g. 580 for 600W RTX 5090)")
     ap_w.add_argument("--min-raw-bps", type=float, default=None, help="Require full-GPU sustained raw throughput >= billions of steps/sec at boot (e.g. 32.0 for RTX 5090, 13.0 for RTX 5070 Ti; exits 78 on failure)")
     ap_w.add_argument("--throughput-probe-sec", type=float, default=5.0, help="Timed full-GPU throughput probe duration in seconds when --min-raw-bps is set (default: 5.0)")
