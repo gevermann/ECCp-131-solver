@@ -1244,8 +1244,11 @@ class EccP131SolverTests(unittest.TestCase):
                     return {"t": 100 + i, "active": 1, "steps": 0, "x": x, "y": y,
                             "branch_j": j, "snap_x": s131._snap_tag(xm, j)}
             with mock.patch.object(s131, "EccP131CudaSolver", ZeroWorkStub):
-                with self.assertRaises(RuntimeError):
-                    s131.benchmark_eccp131()
+                with self.assertRaisesRegex(RuntimeError, "unexpected General self-test"):
+                    s131.benchmark_eccp131(backend="cuda")
+            with mock.patch.object(s131, "EccP131MetalSolver", ZeroWorkStub):
+                with self.assertRaisesRegex(RuntimeError, "unexpected General self-test"):
+                    s131.benchmark_eccp131(backend="metal")
 
             # Streaming checkpoint recovery must stay O(1) memory (<1 MB peak on a 5.5 MB log)
             import tracemalloc
@@ -2819,6 +2822,33 @@ class EccP131SolverTests(unittest.TestCase):
             rec_b = int(lib.eccp131_cuda_recommended_batch_for_device(0))
             self.assertEqual(rec_b, 16 if cc == 89 else 12)
             self.assertEqual(int(lib.eccp131_cuda_recommended_batch_for_device(999)), 0)
+
+    def test_metal_helper_validation(self):
+        """Validate Metal helper APIs and backend argument checks across all platforms."""
+        class _FakeMetalLib:
+            def __init__(self, b_ret):
+                self._b_ret = b_ret
+                self.seen_dev = None
+
+            def eccp131_metal_recommended_batch_for_device(self, dev):
+                self.seen_dev = dev
+                return self._b_ret
+
+        lib_ok = _FakeMetalLib(32)
+        self.assertEqual(s131.eccp131_metal_recommended_batch_for_device(0, lib=lib_ok), 32)
+        self.assertEqual(lib_ok.seen_dev, 0)
+        self.assertEqual(s131.eccp131_metal_recommended_batch_for_device(None, lib=lib_ok), 32)
+        self.assertEqual(lib_ok.seen_dev, -1)
+        with self.assertRaises(ValueError):
+            s131.eccp131_metal_recommended_batch_for_device(99, lib=_FakeMetalLib(0))
+        with self.assertRaises(ValueError):
+            s131.eccp131_metal_recommended_batch_for_device(-1, lib=lib_ok)
+        with self.assertRaises(ValueError):
+            s131.eccp131_metal_recommended_batch_for_device(True, lib=lib_ok)
+        with self.assertRaises(ValueError):
+            s131.benchmark_eccp131(backend="opencl")
+        self.assertEqual(s131.EccP131MetalSolver._abi_prefix, "eccp131_metal")
+        self.assertFalse(s131.EccP131MetalSolver._has_warpspec)
 
 
 if __name__ == "__main__":

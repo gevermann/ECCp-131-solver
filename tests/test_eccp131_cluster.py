@@ -2799,6 +2799,113 @@ class EccP131ClusterTests(unittest.TestCase):
                 self.assertEqual(lb_leg["workers"][0]["handle"], "legacy-w")
                 self.assertIsNone(lb_leg["workers"][0]["team"])
 
+    def test_metal_backend_routing_and_supervisor_forwarding(self):
+        """Verify auto/cuda/metal backend resolution, parse_gpu_targets, Metal power-limit
+        rejection, and multi-GPU supervisor --backend forwarding on all platforms."""
+        import argparse as _ap
+
+        with self.assertRaises(ValueError):
+            c131.resolve_gpu_backend("vulkan")
+        with self.assertRaises(ValueError):
+            c131.parse_gpu_targets("0", backend="bogus")
+        with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=1), \
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=1):
+            self.assertEqual(c131.resolve_gpu_backend("auto"), "cuda")
+            self.assertEqual(c131.resolve_gpu_backend("metal"), "metal")
+            self.assertEqual(c131.parse_gpu_targets("all", backend="auto"), [0])
+        with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=2):
+            self.assertEqual(c131.resolve_gpu_backend("auto"), "metal")
+            self.assertEqual(c131.parse_gpu_targets("all", backend="auto"), [0, 1])
+            self.assertEqual(c131.parse_gpu_targets("all", backend="metal"), [0, 1])
+            with self.assertRaises(RuntimeError):
+                c131.parse_gpu_targets("all", backend="cuda")
+        with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=0):
+            with mock.patch.object(c131.sys, "platform", "darwin"):
+                self.assertEqual(c131.resolve_gpu_backend("auto"), "metal")
+            with mock.patch.object(c131.sys, "platform", "linux"):
+                self.assertEqual(c131.resolve_gpu_backend("auto"), "cuda")
+            with self.assertRaises(RuntimeError):
+                c131.parse_gpu_targets("all", backend="auto")
+            with self.assertRaises(RuntimeError):
+                c131.parse_gpu_targets("all", backend="metal")
+
+        # --min-power-limit-watts fails fast with SpotGpuHealthError on Metal (no nvidia-smi call)
+        with mock.patch.object(c131.subprocess, "check_output") as m_smi:
+            with self.assertRaises(c131.SpotGpuHealthError):
+                c131.check_spot_gpu_health(0, min_power_limit_watts=100.0, backend="metal")
+            self.assertEqual(m_smi.call_count, 0)
+
+        # Supervisor fails fast (exit 78, 0 children spawned) when 0 GPUs exist or Metal + --min-power-limit-watts
+        with tempfile.TemporaryDirectory() as td:
+            sup_m = _ap.Namespace(
+                gpus="all",
+                backend="auto",
+                auth_token="tok",
+                coordinator="http://127.0.0.1:13100",
+                work_dir=str(Path(td) / "sup_m"),
+                worker_id="mac-node",
+                team="AppleTeam",
+                batch_per_thread=None,
+                num_threads=None,
+                steps_per_call=4096,
+                lease_seeds=None,
+                checkpoint_interval_sec=300.0,
+                heartbeat_interval_sec=60.0,
+                min_power_limit_watts=None,
+                min_raw_bps=None,
+                throughput_probe_sec=5.0,
+                release_on_stop=False,
+                allow_insecure_http=True,
+            )
+            sup_zero = _ap.Namespace(**{**vars(sup_m), "gpus": "0,1", "backend": "metal"})
+            with mock.patch.object(s131, "eccp131_metal_device_count", return_value=0), \
+                 mock.patch.object(subprocess, "Popen") as m_zero_pop:
+                self.assertEqual(c131.run_multi_gpu_supervisor(sup_zero), c131.EXIT_CODE_GPU_HEALTH_FAILED)
+                self.assertEqual(m_zero_pop.call_count, 0)
+
+            sup_zero_all = _ap.Namespace(**{**vars(sup_m), "gpus": "all", "backend": "metal"})
+            with mock.patch.object(s131, "eccp131_metal_device_count", return_value=0), \
+                 mock.patch.object(subprocess, "Popen") as m_zero_all_pop:
+                self.assertEqual(c131.run_multi_gpu_supervisor(sup_zero_all), c131.EXIT_CODE_GPU_HEALTH_FAILED)
+                self.assertEqual(m_zero_all_pop.call_count, 0)
+
+            sup_pwr_metal = _ap.Namespace(**{**vars(sup_m), "gpus": "0,1", "backend": "metal", "min_power_limit_watts": 100.0})
+            with mock.patch.object(s131, "eccp131_metal_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen") as m_pwr_pop:
+                self.assertEqual(c131.run_multi_gpu_supervisor(sup_pwr_metal), c131.EXIT_CODE_GPU_HEALTH_FAILED)
+                self.assertEqual(m_pwr_pop.call_count, 0)
+
+            # CoordinatorState preserves gpu_info["backend"] in lease metadata
+            with c131.CoordinatorState(Path(td) / "coord_meta", w=8, allow_public_workers=True) as cm:
+                res_m = cm.acquire_lease(
+                    "mac-w", requested_seeds=100,
+                    gpu_info={"device_id": 0, "device_name": "Apple M6", "backend": "metal", "total_walks": 524288, "is_warpspec": False},
+                )
+                lid = res_m["lease"]["lease_id"]
+                self.assertEqual(cm.leases[lid]["gpu_info"]["backend"], "metal")
+                self.assertEqual(cm.leases[lid]["gpu_info"]["device_name"], "Apple M6")
+
+            spawned_m = []
+            p0, p1 = mock.MagicMock(), mock.MagicMock()
+            p0.poll.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p1.poll.return_value = 0
+            p0.wait.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p1.wait.return_value = 0
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **_kw: spawned_m.append(list(cmd)) or (p0 if len(spawned_m) == 1 else p1)), \
+                 mock.patch.object(c131, "CoordinatorClient") as m_cli_m, \
+                 mock.patch.object(time, "sleep"):
+                m_cli_m.return_value.status.return_value = {"solved": False}
+                c131.run_multi_gpu_supervisor(sup_m)
+            self.assertEqual(len(spawned_m), 2)
+            self.assertIn("--backend", spawned_m[0])
+            idx_b = spawned_m[0].index("--backend")
+            self.assertEqual(spawned_m[0][idx_b + 1], "metal")
+
 
 if __name__ == "__main__":
     unittest.main()
