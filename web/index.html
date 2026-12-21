@@ -58,7 +58,11 @@
       background: var(--accent-dim);
       color: var(--accent);
       border: 1px solid rgba(52, 211, 153, 0.35);
+      cursor: pointer;
+      transition: filter 0.15s ease, border-color 0.15s ease;
     }
+    .pill:hover { filter: brightness(1.15); border-color: rgba(52, 211, 153, 0.7); }
+    .pill:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
     .pill.demo { background: rgba(251, 191, 36, 0.14); color: var(--amber); border-color: rgba(251, 191, 36, 0.4); }
     .pill.err { background: rgba(248, 113, 113, 0.14); color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
@@ -156,6 +160,16 @@
       border: 1px solid rgba(56, 189, 248, 0.3);
     }
     .badge.team { background: rgba(52, 211, 153, 0.12); color: var(--accent); border-color: rgba(52, 211, 153, 0.3); }
+    a.badge.cta {
+      text-decoration: none;
+      padding: 4px 10px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    a.badge.cta:hover { background: rgba(52, 211, 153, 0.24); border-color: var(--accent); }
+    a.inline-link { color: var(--cyan); text-decoration: none; font-family: var(--mono); font-size: 0.84rem; }
+    a.inline-link:hover { text-decoration: underline; }
     .live-dot {
       display: inline-block;
       width: 7px;
@@ -263,7 +277,7 @@
         </p>
       </div>
       <div class="status-wrap">
-        <div id="status-pill" class="pill"><span class="dot"></span><span id="status-text">CONNECTING</span></div>
+        <button id="status-pill" type="button" class="pill" title="Auto-refreshes every 10s — click to refresh now"><span class="dot"></span><span id="status-text">CONNECTING</span></button>
         <div id="meta-note" class="meta-note">Loading live telemetry...</div>
       </div>
     </header>
@@ -318,12 +332,13 @@
         <div>
           <div class="section-title">
             <span>Founding Compute Sponsors</span>
-            <span class="badge team">OPEN SLOT</span>
+            <a class="badge team cta" href="mailto:sponsors@eccp131.org?subject=ECCp-131%20Founding%20Compute%20Sponsor">OPEN SLOT &middot; SPONSOR &rarr;</a>
           </div>
           <p>
             Running a Blackwell or Ada cluster burn-in? Replace throwaway <code>gpu-burn</code> heat with a
             100% deterministic, bit-exact integer/L2/ECC stress test &mdash; and put your team at the top of
-            the scoreboard and final IACR ePrint write-up.
+            the scoreboard and final IACR ePrint write-up. Contact
+            <a class="inline-link" href="mailto:sponsors@eccp131.org?subject=ECCp-131%20Founding%20Compute%20Sponsor">sponsors@eccp131.org</a>.
           </p>
         </div>
         <div class="sponsor-highlights">
@@ -879,13 +894,20 @@
         state.pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
       }
 
-      async function poll() {
+      async function poll(manual) {
         if (state.demo) {
           renderData(makeDemoData());
           return;
         }
         if (state.pollInFlight) return;
+        if (state.pollTimer !== null) {
+          clearTimeout(state.pollTimer);
+          state.pollTimer = null;
+        }
         state.pollInFlight = true;
+        if (manual) {
+          el("status-text").textContent = "REFRESHING...";
+        }
         const mySeq = ++state.pollSeq;
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
         const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), POLL_TIMEOUT_MS) : null;
@@ -992,6 +1014,7 @@
       });
       ["in-handle", "in-team", "in-coord"].forEach((id) => el(id).addEventListener("input", updateJoinCmd));
       el("copy-btn").addEventListener("click", copyJoinCommand);
+      el("status-pill").addEventListener("click", () => poll(true));
       document.addEventListener("visibilitychange", () => {
         if (!state.demo && !document.hidden) poll();
       });
