@@ -200,6 +200,31 @@
     pre.cmd { margin: 0; font-family: var(--mono); font-size: 0.82rem; color: #c7f9e5; white-space: pre-wrap; overflow-wrap: anywhere; }
     .cmd-note { margin-top: 8px; font-family: var(--mono); font-size: 0.76rem; color: var(--muted); }
     .cmd-note.warn { color: var(--amber); }
+    .setup-box {
+      margin-top: 12px;
+      background: rgba(8, 12, 18, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .setup-box[hidden] { display: none; }
+    .setup-title {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--cyan);
+      margin: 0 0 8px;
+      font-weight: 600;
+    }
+    .setup-grid {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 6px 14px;
+      font-size: 0.82rem;
+    }
+    .setup-k { color: var(--muted); font-weight: 600; white-space: nowrap; }
+    .setup-v { font-family: var(--mono); color: var(--text); overflow-wrap: anywhere; }
+    @media (max-width: 640px) { .setup-grid { grid-template-columns: 1fr; gap: 2px; } .setup-k { margin-top: 6px; } }
     .copy-btn {
       position: absolute;
       top: 10px;
@@ -331,7 +356,8 @@
         <span>Join the Search in 30 Seconds</span>
         <div class="tabs">
           <button id="join-docker" class="tab-btn active" type="button" aria-pressed="true">Docker (Linux / WSL2)</button>
-          <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai / RunPod Args</button>
+          <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai</button>
+          <button id="join-runpod" class="tab-btn" type="button" aria-pressed="false">RunPod</button>
           <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source</button>
         </div>
       </div>
@@ -349,6 +375,10 @@
       <div class="cmd-wrap">
         <button id="copy-btn" class="copy-btn" type="button">Copy</button>
         <pre id="join-cmd" class="cmd"></pre>
+      </div>
+      <div id="join-steps" class="setup-box" hidden>
+        <div id="join-steps-title" class="setup-title"></div>
+        <div id="join-steps-grid" class="setup-grid"></div>
       </div>
       <div id="join-note" class="cmd-note"></div>
     </section>
@@ -721,6 +751,29 @@
         renderLeaderboard(d);
       }
 
+      function renderJoinSteps(title, rows) {
+        const box = el("join-steps");
+        const titleEl = el("join-steps-title");
+        const gridEl = el("join-steps-grid");
+        gridEl.replaceChildren();
+        if (!rows || !rows.length) {
+          box.hidden = true;
+          return;
+        }
+        titleEl.textContent = title;
+        rows.forEach(([k, v]) => {
+          const dk = document.createElement("div");
+          dk.className = "setup-k";
+          dk.textContent = k;
+          const dv = document.createElement("div");
+          dv.className = "setup-v";
+          dv.textContent = v;
+          gridEl.appendChild(dk);
+          gridEl.appendChild(dv);
+        });
+        box.hidden = false;
+      }
+
       function updateJoinCmd() {
         const handle = sanitizeToken(el("in-handle").value, 48) || "my-gpu";
         const team = sanitizeToken(el("in-team").value, 64);
@@ -729,6 +782,7 @@
         const qCoord = shellQuote(coord);
         const teamFlag = team ? ` --team=${shellQuote(team)}` : "";
         const insecureFlag = isInsecureRemoteHttp(coord) ? " --allow-insecure-http" : "";
+        const workerArgs = `--coordinator=${qCoord} --worker-id=${qHandle}${teamFlag}${insecureFlag} --gpus all`;
         const noteEl = el("join-note");
         noteEl.className = "cmd-note";
 
@@ -738,7 +792,8 @@
           cmd =
             `docker run --gpus all --rm -v eccp131_work:/work \\\n` +
             `  ghcr.io/gevermann/eccp131-worker:latest \\\n` +
-            `  --coordinator=${qCoord} --worker-id=${qHandle}${teamFlag}${insecureFlag} --gpus all`;
+            `  ${workerArgs}`;
+          renderJoinSteps("", null);
           if (isLoopbackUrl(coord)) {
             noteEl.className = "cmd-note warn";
             note = "Note: localhost/127.0.0.1 inside Docker refers to the container itself — use your public https:// coordinator URL (or --network=host on Linux).";
@@ -746,14 +801,33 @@
             note = "Requires NVIDIA driver R570+ (linux/amd64; CUDA 12.8 fatbin sm_80..sm_120). Named volume eccp131_work automatically inherits non-root UID 10001 permissions.";
           }
         } else if (state.joinTab === "vast") {
-          cmd = `--coordinator=${qCoord} --worker-id=${qHandle}${teamFlag}${insecureFlag} --gpus all`;
-          note = "Image: ghcr.io/gevermann/eccp131-worker:latest (ENTRYPOINT already runs worker --work-dir /work). Auto-selects B=12 on Blackwell, B=16 on Ada; optionally append --min-raw-bps 12.5 for RTX 5070 Ti/5080/5090 fleets (exits 78 if throttled).";
+          cmd =
+            `vastai create instance <OFFER_ID> \\\n` +
+            `  --image ghcr.io/gevermann/eccp131-worker:latest \\\n` +
+            `  --disk 10 \\\n` +
+            `  --args ${workerArgs}`;
+          renderJoinSteps("Or Vast.ai Web UI (Templates → New Template)", [
+            ["Image Path/Tag", "ghcr.io/gevermann/eccp131-worker:latest"],
+            ["Launch Mode", "Docker Entrypoint (NOT SSH or Jupyter)"],
+            ["Docker Entrypoint Args", workerArgs],
+            ["Disk & Offer Filter", "10 GB disk · CUDA >= 12.8 (driver R570+)"]
+          ]);
+          note = "Omit --ssh/--jupyter so Vast runs our built-in non-root ENTRYPOINT directly (--args must be last). Auto-selects B=12 on Blackwell, B=16 on Ada; optionally append --min-raw-bps 12.5 for RTX 5070 Ti/5080/5090 fleets (exits 78 if throttled).";
+        } else if (state.joinTab === "runpod") {
+          cmd = workerArgs;
+          renderJoinSteps("RunPod Pod / Template Fields", [
+            ["Container Image", "ghcr.io/gevermann/eccp131-worker:latest"],
+            ["Docker Entrypoint", "Leave blank (uses built-in worker entrypoint)"],
+            ["Container Start Args", workerArgs],
+            ["Disk & GPU Filter", "10 GB container disk · CUDA >= 12.8 (driver R570+)"]
+          ]);
+          note = "Paste the args above into Container Start Command / Args. Auto-selects B=12 on Blackwell, B=16 on Ada; check Pod Logs to verify live throughput.";
         } else {
           cmd =
             `git clone https://github.com/gevermann/ECCp-131-solver.git && cd ECCp-131-solver && make && \\\n` +
             `python3 -O -u eccp131_cluster.py worker \\\n` +
-            `  --coordinator=${qCoord} --work-dir ~/.eccp131_worker \\\n` +
-            `  --worker-id=${qHandle}${teamFlag}${insecureFlag} --gpus all`;
+            `  --work-dir ~/.eccp131_worker ${workerArgs}`;
+          renderJoinSteps("", null);
           note = "Compiles native C11 + CUDA libraries locally for your exact GPU architecture (requires nvcc 12.8+ or 13.x).";
         }
         el("join-cmd").textContent = cmd;
@@ -905,10 +979,10 @@
         el("tab-teams").setAttribute("aria-pressed", "false");
         if (state.data) renderLeaderboard(state.data);
       });
-      ["docker", "vast", "source"].forEach((t) => {
+      ["docker", "vast", "runpod", "source"].forEach((t) => {
         el("join-" + t).addEventListener("click", () => {
           state.joinTab = t;
-          ["docker", "vast", "source"].forEach((k) => {
+          ["docker", "vast", "runpod", "source"].forEach((k) => {
             const btn = el("join-" + k);
             btn.classList.toggle("active", k === t);
             btn.setAttribute("aria-pressed", k === t ? "true" : "false");
