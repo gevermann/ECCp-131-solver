@@ -405,11 +405,26 @@
         return Math.max(0, Math.min(1, -Math.expm1(-r2)));
       }
 
+      function apiOrigin() {
+        const host = (window.location.hostname || "").toLowerCase();
+        if (
+          host === "eccp131.org" ||
+          host === "www.eccp131.org" ||
+          host.endsWith(".pages.dev") ||
+          host.endsWith(".workers.dev")
+        ) {
+          return "https://coord.eccp131.org";
+        }
+        return "";
+      }
+
       function defaultCoordUrl() {
+        const api = apiOrigin();
+        if (api) return api;
         if (window.location.protocol === "http:" || window.location.protocol === "https:") {
           return window.location.origin;
         }
-        return "https://coord.eccp131.example";
+        return "https://coord.eccp131.org";
       }
 
       function sanitizeToken(raw, maxLen) {
@@ -801,9 +816,9 @@
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
         const abortTimer = ctrl ? setTimeout(() => ctrl.abort(), POLL_TIMEOUT_MS) : null;
         try {
-          const opts = { cache: "no-store" };
+          const opts = {};
           if (ctrl) opts.signal = ctrl.signal;
-          const resp = await fetch("/api/v1/leaderboard?limit=50", opts);
+          const resp = await fetch(apiOrigin() + "/api/v1/leaderboard?limit=50", opts);
           if (!resp.ok) throw new Error("HTTP " + resp.status);
           const data = await resp.json();
           if (mySeq === state.pollSeq) renderData(data);
