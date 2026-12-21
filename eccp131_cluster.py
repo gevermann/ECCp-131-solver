@@ -3525,13 +3525,27 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
                         raise ValueError("cors_origin must be '*' or a strict RFC 6454 http(s):// origin")
                 norm_cors = c
         dash_bytes: bytes | None = None
+        static_pages: dict[str, bytes] = {}
         if dashboard_html_path is not None:
             dp = Path(dashboard_html_path)
             try:
                 if dp.is_file() and not dp.is_symlink() and dp.stat().st_size <= 1_048_576:
                     dash_bytes = dp.read_bytes()
+                    static_pages["/"] = dash_bytes
+                    static_pages["/index.html"] = dash_bytes
             except OSError:
                 dash_bytes = None
+            if dash_bytes is not None:
+                for slug, fname in (("math", "math.html"), ("gpu", "gpu.html")):
+                    sp = dp.parent / fname
+                    try:
+                        if sp.is_file() and not sp.is_symlink() and sp.stat().st_size <= 1_048_576:
+                            page_bytes = sp.read_bytes()
+                            static_pages[f"/{slug}"] = page_bytes
+                            static_pages[f"/{slug}/"] = page_bytes
+                            static_pages[f"/{fname}"] = page_bytes
+                    except OSError:
+                        pass
         if ":" in str(server_address[0]):
             self.address_family = socket.AF_INET6
         self.coord = coord
@@ -3543,6 +3557,7 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
         self.trust_proxy_headers = bool(trust_proxy_headers)
         self.cors_origin = norm_cors
         self.dashboard_html_bytes = dash_bytes
+        self.static_html_pages = static_pages
         super().__init__(server_address, _CoordinatorRequestHandler)
 
     def process_request(self, request, client_address) -> None:
@@ -3787,8 +3802,8 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                         return
                 lb = self.server.coord.get_leaderboard(limit=lim)
                 self._send_json(HTTPStatus.OK, lb, allow_cors=True, cache_control="public, max-age=5")
-            elif parsed.path in ("/", "/index.html") and self.server.dashboard_html_bytes is not None:
-                self._send_html(HTTPStatus.OK, self.server.dashboard_html_bytes)
+            elif parsed.path in self.server.static_html_pages:
+                self._send_html(HTTPStatus.OK, self.server.static_html_pages[parsed.path])
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
         except ServerBusyError as exc:
@@ -6167,7 +6182,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--public-workers", action="store_true", help="Allow unauthenticated public contributors with C11 spot-replay auditing")
     ap_c.add_argument("--trust-proxy-headers", action="store_true", help="Trust X-Forwarded-For / X-Real-IP from loopback reverse proxies (127.0.0.1 / ::1)")
     ap_c.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header for read-only GET /api/v1/status & /api/v1/leaderboard (e.g. https://eccp131.org or '*')")
-    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/index.html dashboard on GET /")
+    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/ HTML pages (/, /math, /gpu)")
     ap_c.add_argument("--base-seed", type=int, default=1, help="Initial 64-bit walk seed offset (default: 1)")
     ap_c.add_argument("--lease-seeds", type=int, default=1 << 22, help="Default seeds allocated per lease (default: 4,194,304)")
     ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")
