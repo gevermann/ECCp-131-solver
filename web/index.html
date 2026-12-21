@@ -378,10 +378,10 @@
       </div>
       <div class="join-grid">
         <label class="field">Your Handle (no spaces)
-          <input id="in-handle" class="txt" type="text" value="satoshi-gpu" maxlength="48" autocomplete="off" spellcheck="false" />
+          <input id="in-handle" class="txt" type="text" value="" maxlength="48" autocomplete="off" spellcheck="false" />
         </label>
         <label class="field">Team / Organization (optional)
-          <input id="in-team" class="txt" type="text" value="TeamHN" maxlength="64" autocomplete="off" spellcheck="false" />
+          <input id="in-team" class="txt" type="text" value="" maxlength="64" autocomplete="off" spellcheck="false" />
         </label>
         <label class="field">Coordinator URL
           <input id="in-coord" class="txt" type="text" value="" maxlength="160" autocomplete="off" spellcheck="false" />
@@ -981,6 +981,47 @@
         setCopyFeedback("Selected");
       }
 
+      const MATHEMATICIANS = [
+        "euler", "gauss", "pollard", "noether", "riemann", "galois", "fermat",
+        "ramanujan", "hilbert", "weil", "grothendieck", "serre", "tate",
+        "mordell", "wiles", "mirzakhani", "lovelace", "turing", "knuth",
+        "hypatia", "kovalevskaya", "cauchy", "lagrange", "jacobi", "legendre",
+        "dirichlet", "dedekind", "kronecker", "cantor", "abel", "weierstrass",
+        "koblitz", "miller", "shanks", "lenstra", "schoof"
+      ];
+      const TEAM_DEFAULTS = [
+        // Colors
+        "Crimson", "Cobalt", "Emerald", "Amber", "Indigo", "Saffron", "Teal",
+        "Coral", "Violet", "Ochre", "Cerulean", "Vermilion",
+        // Fruits
+        "Mango", "Fig", "Yuzu", "Pomegranate", "Persimmon", "Apricot",
+        "Kumquat", "Lychee", "Guava", "Tangerine", "Quince", "Papaya",
+        // Cities
+        "Kyoto", "Lisbon", "Zurich", "Reykjavik", "Oslo", "Prague", "Vienna",
+        "Seville", "Montreal", "Melbourne", "Helsinki", "Antwerp", "Bologna", "Bergen"
+      ];
+
+      function randInt(max) {
+        if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+          const buf = new Uint32Array(1);
+          window.crypto.getRandomValues(buf);
+          return buf[0] % max;
+        }
+        return Math.floor(Math.random() * max);
+      }
+
+      function randomDefaultHandle() {
+        const name = MATHEMATICIANS[randInt(MATHEMATICIANS.length)];
+        const suffix = String(100 + randInt(900));
+        return `${name}-${suffix}`;
+      }
+
+      function randomDefaultTeam() {
+        return TEAM_DEFAULTS[randInt(TEAM_DEFAULTS.length)];
+      }
+
+      el("in-handle").value = randomDefaultHandle();
+      el("in-team").value = randomDefaultTeam();
       el("in-coord").value = defaultCoordUrl();
       updateJoinCmd();
       renderCurve(0, DEFAULT_EXP_STEPS, DEFAULT_MED_STEPS);
