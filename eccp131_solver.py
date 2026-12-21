@@ -1625,6 +1625,7 @@ class AsyncDpSink:
 
 
 _ECCP131_LIB = None
+_ECCP131_METAL_LIB = None
 
 
 def load_eccp131_cuda_lib():
@@ -1847,8 +1848,160 @@ def eccp131_cuda_has_device() -> bool:
     return eccp131_cuda_device_count() > 0
 
 
-class EccP131CudaSolver:
-    """High-throughput standalone CUDA solver for Certicom ECCp-131."""
+def load_eccp131_metal_lib():
+    global _ECCP131_METAL_LIB
+    if _ECCP131_METAL_LIB is not None:
+        return _ECCP131_METAL_LIB
+    with _LIB_LOAD_LOCK:
+        if _ECCP131_METAL_LIB is None:
+            lib = ctypes.CDLL(str(NATIVE_DIR / "libeccp131_metal.dylib"))
+            try:
+                lib.eccp131_metal_abi_version.argtypes = []
+                lib.eccp131_metal_abi_version.restype = ctypes.c_uint32
+                lib.eccp131_metal_walk_config.argtypes = []
+                lib.eccp131_metal_walk_config.restype = ctypes.c_uint64
+                lib.eccp131_metal_params_size.argtypes = []
+                lib.eccp131_metal_params_size.restype = ctypes.c_uint32
+            except AttributeError as exc:
+                raise RuntimeError("libeccp131_metal.dylib missing ABI symbols; run `make metal`") from exc
+            abi = lib.eccp131_metal_abi_version()
+            wcfg = lib.eccp131_metal_walk_config()
+            psz = lib.eccp131_metal_params_size()
+            if abi != 1 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
+                raise RuntimeError(
+                    f"libeccp131_metal.dylib ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
+                    f"params_size={psz}; expected abi=1, walk_config={WALK_CONFIG_MAGIC:#x}, "
+                    f"params_size={ctypes.sizeof(EccP131Params)})"
+                )
+            lib.eccp131_metal_device_count.argtypes = []
+            lib.eccp131_metal_device_count.restype = ctypes.c_int
+            lib.eccp131_metal_has_device.argtypes = []
+            lib.eccp131_metal_has_device.restype = ctypes.c_int
+            lib.eccp131_metal_recommended_threads.argtypes = []
+            lib.eccp131_metal_recommended_threads.restype = ctypes.c_uint32
+            lib.eccp131_metal_recommended_threads_for_device.argtypes = [ctypes.c_int]
+            lib.eccp131_metal_recommended_threads_for_device.restype = ctypes.c_uint32
+            lib.eccp131_metal_recommended_batch.argtypes = []
+            lib.eccp131_metal_recommended_batch.restype = ctypes.c_uint32
+            lib.eccp131_metal_recommended_batch_for_device.argtypes = [ctypes.c_int]
+            lib.eccp131_metal_recommended_batch_for_device.restype = ctypes.c_uint32
+            lib.eccp131_metal_context_device_id.argtypes = [ctypes.c_void_p]
+            lib.eccp131_metal_context_device_id.restype = ctypes.c_int
+            lib.eccp131_metal_is_phase_aligned.argtypes = [ctypes.c_void_p]
+            lib.eccp131_metal_is_phase_aligned.restype = ctypes.c_int
+            lib.eccp131_metal_cycle_escapes.argtypes = [ctypes.c_void_p]
+            lib.eccp131_metal_cycle_escapes.restype = ctypes.c_uint64
+            lib.eccp131_metal_set_cycle_escapes.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            lib.eccp131_metal_set_cycle_escapes.restype = ctypes.c_int
+            lib.eccp131_metal_export_slots.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.eccp131_metal_export_slots.restype = ctypes.c_int
+            lib.eccp131_metal_import_slots.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.eccp131_metal_import_slots.restype = ctypes.c_int
+            lib.eccp131_metal_create.argtypes = [
+                ctypes.POINTER(EccP131Params),
+                ctypes.POINTER(TableEntry131),
+            ]
+            lib.eccp131_metal_create.restype = ctypes.c_void_p
+            lib.eccp131_metal_create_on_device.argtypes = [
+                ctypes.POINTER(EccP131Params),
+                ctypes.POINTER(TableEntry131),
+                ctypes.c_int,
+            ]
+            lib.eccp131_metal_create_on_device.restype = ctypes.c_void_p
+            lib.eccp131_metal_set_slot.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint8, ctypes.c_uint8,
+            ]
+            lib.eccp131_metal_set_slot.restype = ctypes.c_int
+            lib.eccp131_metal_get_slot.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8),
+            ]
+            lib.eccp131_metal_get_slot.restype = ctypes.c_int
+            lib.eccp131_metal_init_slots_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.eccp131_metal_init_slots_batch.restype = ctypes.c_int
+            lib.eccp131_metal_events_ptr.argtypes = [ctypes.c_void_p]
+            lib.eccp131_metal_events_ptr.restype = ctypes.c_void_p
+            lib.eccp131_metal_device_name.argtypes = [ctypes.c_void_p]
+            lib.eccp131_metal_device_name.restype = ctypes.c_char_p
+            lib.eccp131_metal_run.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.eccp131_metal_run.restype = ctypes.c_uint64
+            lib.eccp131_metal_destroy.argtypes = [ctypes.c_void_p]
+            lib.eccp131_metal_destroy.restype = None
+            _ECCP131_METAL_LIB = lib
+        return _ECCP131_METAL_LIB
+
+
+def eccp131_metal_device_count() -> int:
+    if sys.platform != "darwin":
+        return 0
+    if not (NATIVE_DIR / "libeccp131_metal.dylib").exists():
+        return 0
+    try:
+        lib = load_eccp131_metal_lib()
+    except OSError:
+        return 0
+    return max(0, int(lib.eccp131_metal_device_count()))
+
+
+def eccp131_metal_recommended_batch_for_device(device_id: int | None = None, lib=None) -> int:
+    if device_id is not None and (type(device_id) is not int or not (0 <= device_id <= INT32_MAX)):
+        raise ValueError(f"device_id must be None or an int in [0, {INT32_MAX}]")
+    if lib is None:
+        lib = load_eccp131_metal_lib()
+    c_dev = -1 if device_id is None else device_id
+    rec_b = int(lib.eccp131_metal_recommended_batch_for_device(c_dev))
+    if rec_b <= 0:
+        raise ValueError(f"Invalid or unavailable Metal device_id={device_id}")
+    return rec_b
+
+
+def eccp131_metal_has_device() -> bool:
+    return eccp131_metal_device_count() > 0
+
+
+class _EccP131GpuSolverBase:
+    """Shared GPU solver driver for CUDA and Apple Silicon Metal backends."""
+
+    _abi_prefix: str = "eccp131_cuda"
+    _backend_name: str = "CUDA"
+    _default_device_name: str = "CUDA GPU"
+    _has_warpspec: bool = True
+
+    @classmethod
+    def _load_backend_lib(cls):
+        raise NotImplementedError
+
+    @classmethod
+    def _recommended_batch_for_device(cls, device_id: int | None, lib) -> int:
+        raise NotImplementedError
+
+    def _abi_fn(self, suffix: str):
+        return getattr(self.lib, f"{self._abi_prefix}_{suffix}")
 
     def __init__(self, w: int = DEFAULT_DP_WIDTH, num_threads: int | None = None,
                  batch_per_thread: int | None = None,
@@ -1860,15 +2013,15 @@ class EccP131CudaSolver:
             raise TypeError("track_collisions must be a bool")
         if device_id is not None and (type(device_id) is not int or not (0 <= device_id <= INT32_MAX)):
             raise ValueError(f"device_id must be None or an int in [0, {INT32_MAX}]")
-        self.lib = load_eccp131_cuda_lib()
+        self.lib = self._load_backend_lib()
         c_dev = -1 if device_id is None else device_id
         if num_threads is None:
-            rec_thr = int(self.lib.eccp131_cuda_recommended_threads_for_device(c_dev))
+            rec_thr = int(self._abi_fn("recommended_threads_for_device")(c_dev))
             if rec_thr <= 0:
-                raise ValueError(f"Invalid or unavailable CUDA device_id={device_id}")
+                raise ValueError(f"Invalid or unavailable {self._backend_name} device_id={device_id}")
             num_threads = rec_thr
         if batch_per_thread is None:
-            batch_per_thread = eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=self.lib)
+            batch_per_thread = self._recommended_batch_for_device(device_id=device_id, lib=self.lib)
         if type(w) is not int or not (1 <= w <= 63):
             raise ValueError("w must be an int in [1, 63]")
         if type(num_threads) is not int or not (1 <= num_threads <= UINT32_MAX):
@@ -1901,7 +2054,7 @@ class EccP131CudaSolver:
             if (dp_sink.w != w or dp_sink.q_point != q_point or dp_sink.tag != tag or
                     tuple(tuple(r) for r in dp_sink.table) != tuple(table)):
                 raise ValueError(
-                    "dp_sink configuration (w, q_point, tag, table) does not match EccP131CudaSolver"
+                    f"dp_sink configuration (w, q_point, tag, table) does not match {type(self).__name__}"
                 )
 
         self._step_lock = threading.Lock()
@@ -1935,16 +2088,16 @@ class EccP131CudaSolver:
             num_steps=1,
             max_events=max_events,
         )
-        self.ctx = self.lib.eccp131_cuda_create_on_device(ctypes.byref(self.params), self.table_arr, c_dev)
+        self.ctx = self._abi_fn("create_on_device")(ctypes.byref(self.params), self.table_arr, c_dev)
         if not self.ctx:
-            raise RuntimeError(f"eccp131_cuda_create_on_device failed (device_id={c_dev})")
+            raise RuntimeError(f"{self._abi_prefix}_create_on_device failed (device_id={c_dev})")
         try:
-            self.device_id = int(self.lib.eccp131_cuda_context_device_id(self.ctx))
-            ev_ptr = self.lib.eccp131_cuda_events_ptr(self.ctx)
+            self.device_id = int(self._abi_fn("context_device_id")(self.ctx))
+            ev_ptr = self._abi_fn("events_ptr")(self.ctx)
             self._events = (EccP131Event * max_events).from_address(ev_ptr)
-            raw_name = self.lib.eccp131_cuda_device_name(self.ctx)
-            self.device_name = raw_name.decode("utf-8", errors="replace") if raw_name else "CUDA GPU"
-            self.is_warpspec = bool(self.lib.eccp131_cuda_is_warpspec(self.ctx))
+            raw_name = self._abi_fn("device_name")(self.ctx)
+            self.device_name = raw_name.decode("utf-8", errors="replace") if raw_name else self._default_device_name
+            self.is_warpspec = bool(self._abi_fn("is_warpspec")(self.ctx)) if self._has_warpspec else False
 
             self.steps_done = 0
             self.abandoned = 0
@@ -1981,7 +2134,7 @@ class EccP131CudaSolver:
         with self._lock:
             if not self.ctx:
                 return False
-            return bool(self.lib.eccp131_cuda_is_phase_aligned(self.ctx))
+            return bool(self._abi_fn("is_phase_aligned")(self.ctx))
 
     @property
     def solution(self) -> int | None:
@@ -2016,7 +2169,7 @@ class EccP131CudaSolver:
                                steps: int = 0, active: int = 1,
                                branch_j: int | None = None, snap_x: int | None = None):
         if not self.ctx:
-            raise RuntimeError("EccP131CudaSolver is closed")
+            raise RuntimeError(f"{type(self).__name__} is closed")
         if type(idx) is not int or not (0 <= idx < self.total_walks):
             raise ValueError(f"idx must be in [0, {self.total_walks - 1}]")
         if type(x) is not int or not (0 <= x < ECCP131_P):
@@ -2046,12 +2199,12 @@ class EccP131CudaSolver:
 
         xm = U160.from_int_28(xm_int)
         ym = U160.from_int_28(ym_int)
-        rc = self.lib.eccp131_cuda_set_slot(
+        rc = self._abi_fn("set_slot")(
             self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
             seed_t, steps, snap_x, active, branch_j,
         )
         if rc != 0:
-            raise RuntimeError(f"eccp131_cuda_set_slot failed for slot {idx}")
+            raise RuntimeError(f"{self._abi_prefix}_set_slot failed for slot {idx}")
         seeds, act = self._ensure_slot_tracking_unlocked()
         if idx < len(seeds):
             seeds[idx] = seed_t
@@ -2124,7 +2277,7 @@ class EccP131CudaSolver:
         if gpu_count > 0:
             raw_arr = (ctypes.c_char * (gpu_count * req_sz)).from_buffer(buf)
             out_inf = ctypes.c_uint32(0)
-            rc = self.lib.eccp131_cuda_init_slots_batch(
+            rc = self._abi_fn("init_slots_batch")(
                 self.ctx,
                 ctypes.byref(raw_arr),
                 gpu_count,
@@ -2134,7 +2287,7 @@ class EccP131CudaSolver:
                 ctypes.byref(out_inf),
             )
             if rc != 0:
-                raise RuntimeError("eccp131_cuda_init_slots_batch failed")
+                raise RuntimeError(f"{self._abi_prefix}_init_slots_batch failed")
             seeds, act = self._ensure_slot_tracking_unlocked()
             for idx, t in gpu_pairs:
                 seeds[idx] = t
@@ -2145,12 +2298,12 @@ class EccP131CudaSolver:
                 t_c, st_c, sn_c = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
                 act_c, br_c = ctypes.c_uint8(0), ctypes.c_uint8(0)
                 for idx, t in gpu_pairs:
-                    if self.lib.eccp131_cuda_get_slot(
+                    if self._abi_fn("get_slot")(
                         self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
                         ctypes.byref(t_c), ctypes.byref(st_c), ctypes.byref(sn_c),
                         ctypes.byref(act_c), ctypes.byref(br_c),
                     ) != 0:
-                        raise RuntimeError(f"eccp131_cuda_get_slot failed for slot {idx}")
+                        raise RuntimeError(f"{self._abi_prefix}_get_slot failed for slot {idx}")
                     if act_c.value == 0:
                         act[idx] = 0
                         fallback_pairs.append((idx, t))
@@ -2190,20 +2343,20 @@ class EccP131CudaSolver:
             raise ValueError(f"idx must be in [0, {self.total_walks - 1}]")
         with self._lock:
             if not self.ctx:
-                raise RuntimeError("EccP131CudaSolver is closed")
+                raise RuntimeError(f"{type(self).__name__} is closed")
             xm, ym = U160(), U160()
             t = ctypes.c_uint64(0)
             steps = ctypes.c_uint64(0)
             snap_x = ctypes.c_uint64(0)
             active = ctypes.c_uint8(0)
             branch_j = ctypes.c_uint8(0)
-            rc = self.lib.eccp131_cuda_get_slot(
+            rc = self._abi_fn("get_slot")(
                 self.ctx, idx, ctypes.byref(xm), ctypes.byref(ym),
                 ctypes.byref(t), ctypes.byref(steps), ctypes.byref(snap_x),
                 ctypes.byref(active), ctypes.byref(branch_j),
             )
             if rc != 0:
-                raise RuntimeError(f"eccp131_cuda_get_slot failed for slot {idx}")
+                raise RuntimeError(f"{self._abi_prefix}_get_slot failed for slot {idx}")
             return {
                 "x": (xm.to_int_28() * ECCP131_R_INV) % ECCP131_P,
                 "y": (ym.to_int_28() * ECCP131_R_INV) % ECCP131_P,
@@ -2238,7 +2391,7 @@ class EccP131CudaSolver:
         with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 if self.rng_t is None:
                     raise ValueError("rng_t is required for replace_active_seeds_in_ranges")
                 seeds, act = self._ensure_slot_tracking_unlocked()
@@ -2267,12 +2420,12 @@ class EccP131CudaSolver:
                     ym0 = U160()
                     pending_set = set(self._pending_refills)
                     for idx in target_indices[exhausted_at:]:
-                        rc = self.lib.eccp131_cuda_set_slot(
+                        rc = self._abi_fn("set_slot")(
                             self.ctx, idx, ctypes.byref(xm0), ctypes.byref(ym0),
                             seeds[idx], 0, 0, 0, 0,
                         )
                         if rc != 0:
-                            raise RuntimeError(f"eccp131_cuda_set_slot failed for slot {idx}")
+                            raise RuntimeError(f"{self._abi_prefix}_set_slot failed for slot {idx}")
                         act[idx] = 0
                         if idx not in pending_set:
                             self._pending_refills.append(idx)
@@ -2423,7 +2576,7 @@ class EccP131CudaSolver:
         with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 sink_ref = self.dp_sink
                 if sink_ref is None and self._unprocessed_dps:
                     self._drain_unprocessed_dps_unlocked()
@@ -2439,13 +2592,13 @@ class EccP131CudaSolver:
 
                 with self._lock:
                     if not self.ctx:
-                        raise RuntimeError("EccP131CudaSolver is closed")
+                        raise RuntimeError(f"{type(self).__name__} is closed")
                     n = self.total_walks
                     slot_buf = bytearray(64 * n)
                     c_buf = ctypes.c_char * (64 * n)
                     raw = c_buf.from_buffer(slot_buf)
                     base_addr = ctypes.addressof(raw)
-                    rc = self.lib.eccp131_cuda_export_slots(
+                    rc = self._abi_fn("export_slots")(
                         self.ctx,
                         ctypes.c_void_p(base_addr),
                         ctypes.c_void_p(base_addr + 16 * n),
@@ -2455,8 +2608,8 @@ class EccP131CudaSolver:
                         ctypes.c_void_p(base_addr + 56 * n),
                     )
                     if rc != 0:
-                        raise RuntimeError("eccp131_cuda_export_slots failed")
-                    self.cycle_escapes = int(self.lib.eccp131_cuda_cycle_escapes(self.ctx))
+                        raise RuntimeError(f"{self._abi_prefix}_export_slots failed")
+                    self.cycle_escapes = int(self._abi_fn("cycle_escapes")(self.ctx))
                     steps_done = self.steps_done
                     abandoned = self.abandoned
                     cycle_escapes = self.cycle_escapes
@@ -2533,7 +2686,7 @@ class EccP131CudaSolver:
         with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 n = self.total_walks
                 exp_digest = _solver_config_digest(self.w, self.q_point, self.tag, tuple(self.table))
 
@@ -2594,11 +2747,11 @@ class EccP131CudaSolver:
 
             with self._lock:
                 if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 c_buf = ctypes.c_char * slots_sz
                 raw = c_buf.from_buffer(slot_buf)
                 base_addr = ctypes.addressof(raw)
-                rc = self.lib.eccp131_cuda_import_slots(
+                rc = self._abi_fn("import_slots")(
                     self.ctx,
                     ctypes.c_void_p(base_addr),
                     ctypes.c_void_p(base_addr + 16 * n),
@@ -2610,9 +2763,9 @@ class EccP131CudaSolver:
                 if rc == -2:
                     raise ValueError(f"Slot checkpoint contains invalid or off-curve GPU slot state in {src}")
                 if rc != 0:
-                    raise RuntimeError("eccp131_cuda_import_slots failed")
-                if self.lib.eccp131_cuda_set_cycle_escapes(self.ctx, cycle_escapes) != 0:
-                    raise RuntimeError("eccp131_cuda_set_cycle_escapes failed")
+                    raise RuntimeError(f"{self._abi_prefix}_import_slots failed")
+                if self._abi_fn("set_cycle_escapes")(self.ctx, cycle_escapes) != 0:
+                    raise RuntimeError(f"{self._abi_prefix}_set_cycle_escapes failed")
                 self.steps_done = steps_done
                 self.abandoned = abandoned
                 self.cycle_escapes = cycle_escapes
@@ -2646,7 +2799,7 @@ class EccP131CudaSolver:
         with self._get_step_lock():
             with self._lock:
                 if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 if num_steps == 0:
                     return []
                 has_sink = (self.dp_sink is not None)
@@ -2657,26 +2810,26 @@ class EccP131CudaSolver:
 
             with self._lock:
                 if not self.ctx:
-                    raise RuntimeError("EccP131CudaSolver is closed")
+                    raise RuntimeError(f"{type(self).__name__} is closed")
                 if auto_replace and self._pending_refills:
                     self._drain_pending_refills_unlocked()
 
                 out_ev = ctypes.c_uint32(0)
                 out_err = ctypes.c_int(0)
-                ran = int(self.lib.eccp131_cuda_run(
+                ran = int(self._abi_fn("run")(
                     self.ctx, num_steps, ctypes.byref(out_ev), ctypes.byref(out_err)
                 ))
                 self.steps_done += ran
                 if out_err.value == -3:
-                    raise ValueError(f"eccp131_cuda_run rejected invalid num_steps={num_steps}")
+                    raise ValueError(f"{self._abi_prefix}_run rejected invalid num_steps={num_steps}")
                 if out_err.value != 0:
                     self._close_unlocked()
-                    raise RuntimeError(f"eccp131_cuda_run failed (err={out_err.value})")
-                self.cycle_escapes = int(self.lib.eccp131_cuda_cycle_escapes(self.ctx))
+                    raise RuntimeError(f"{self._abi_prefix}_run failed (err={out_err.value})")
+                self.cycle_escapes = int(self._abi_fn("cycle_escapes")(self.ctx))
 
                 # Phase 1: copy all GPU events into Python memory before any callback/replay
                 # so exceptions cannot silently discard remaining events in the GPU buffer.
-                # (Short-cycle escapes are handled 100% on-GPU by eccp131_escape_cycles_kernel.)
+                # (Short-cycle escapes are handled 100% on-GPU by escape_cycles kernels.)
                 _, act_arr = self._ensure_slot_tracking_unlocked()
                 for k in range(out_ev.value):
                     ev = self._events[k]
@@ -2711,7 +2864,7 @@ class EccP131CudaSolver:
                 # Phase 3: drain refills (if rng_t raises, remaining refills & DPs are preserved)
                 if auto_replace and self._pending_refills:
                     if not self.ctx:
-                        raise RuntimeError("EccP131CudaSolver is closed")
+                        raise RuntimeError(f"{type(self).__name__} is closed")
                     self._drain_pending_refills_unlocked()
 
                 found = list(self._pending_dps)
@@ -2723,7 +2876,7 @@ class EccP131CudaSolver:
         if ctx:
             self.ctx = None
             self._events = None
-            self.lib.eccp131_cuda_destroy(ctx)
+            self._abi_fn("destroy")(ctx)
 
     def close(self):
         lock = getattr(self, "_lock", None)
@@ -2737,9 +2890,45 @@ class EccP131CudaSolver:
         self.close()
 
 
+class EccP131CudaSolver(_EccP131GpuSolverBase):
+    """High-throughput standalone CUDA solver for Certicom ECCp-131."""
+
+    _abi_prefix = "eccp131_cuda"
+    _backend_name = "CUDA"
+    _default_device_name = "CUDA GPU"
+    _has_warpspec = True
+
+    @classmethod
+    def _load_backend_lib(cls):
+        return load_eccp131_cuda_lib()
+
+    @classmethod
+    def _recommended_batch_for_device(cls, device_id: int | None, lib) -> int:
+        return eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=lib)
+
+
+class EccP131MetalSolver(_EccP131GpuSolverBase):
+    """Native Apple Silicon Metal GPU solver for Certicom ECCp-131 (100% bit-identical to CUDA)."""
+
+    _abi_prefix = "eccp131_metal"
+    _backend_name = "Metal"
+    _default_device_name = "Apple Metal GPU"
+    _has_warpspec = False
+
+    @classmethod
+    def _load_backend_lib(cls):
+        return load_eccp131_metal_lib()
+
+    @classmethod
+    def _recommended_batch_for_device(cls, device_id: int | None, lib) -> int:
+        return eccp131_metal_recommended_batch_for_device(device_id=device_id, lib=lib)
+
+
 def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: float = 0.0,
-                      w: int = DEFAULT_DP_WIDTH):
+                      w: int = DEFAULT_DP_WIDTH, backend: str = "auto"):
     """Validate bit-exactness on real Certicom ECCp-131 and benchmark end-to-end GPU throughput."""
+    if backend not in ("auto", "cuda", "metal"):
+        raise ValueError("backend must be one of 'auto', 'cuda', 'metal'")
     if type(iters) is not int or iters < 1:
         raise ValueError("iters must be an int >= 1")
     if isinstance(min_seconds, bool) or not isinstance(min_seconds, (int, float)):
@@ -2759,17 +2948,26 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
     warmup_seconds = warm_sec_f
     if type(w) is not int or not (1 <= w <= 63):
         raise ValueError("w must be an int in [1, 63]")
+    if backend == "auto":
+        if eccp131_cuda_has_device():
+            backend = "cuda"
+        elif eccp131_metal_has_device():
+            backend = "metal"
+        else:
+            raise RuntimeError("No CUDA or Metal GPU device available for benchmark")
     table = build_eccp131_table()
     W_VAL = w
+    solver_cls = EccP131MetalSolver if backend == "metal" else EccP131CudaSolver
+    backend_tag = "METAL" if backend == "metal" else "CUDA"
 
-    def _verify_bench_slot(s: EccP131CudaSolver, idx: int, seed_t: int, fast: bool) -> None:
+    def _verify_bench_slot(s: _EccP131GpuSolverBase, idx: int, seed_t: int, target_steps: int, fast: bool) -> None:
         st = s.get_walk_state(idx)
         k = st["steps"]
-        if not (1 <= k <= 300):
-            raise RuntimeError(f"expected walk {idx} steps in [1, 300], got {k}")
+        if not (1 <= k <= target_steps):
+            raise RuntimeError(f"expected walk {idx} steps in [1, {target_steps}], got {k}")
         if st["active"] == 1:
-            if k != 300:
-                raise RuntimeError(f"expected active walk {idx} at step 300, got {k}")
+            if k != target_steps:
+                raise RuntimeError(f"expected active walk {idx} at step {target_steps}, got {k}")
         else:
             is_dp = (_to_mont(st["x"]) & ((1 << W_VAL) - 1)) == 0
             hit_max = (k == s.max_len)
@@ -2780,47 +2978,68 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
         if ref is None or (st["x"], st["y"], st["branch_j"], st["snap_x"]) != (ref[0], ref[1], ref[4], ref[5]):
             raise RuntimeError(f"mismatch on walk {idx} at step {k}: got {st}, expected {ref}")
 
-    with EccP131CudaSolver(w=W_VAL, num_threads=11, batch_per_thread=3,
-                           rng_t=itertools.count(100).__next__) as s:
+    with solver_cls(w=W_VAL, num_threads=11, batch_per_thread=3,
+                    rng_t=itertools.count(100).__next__) as s:
         s.step(300, auto_replace=False)
         if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 30 * 300):
             raise RuntimeError(f"unexpected General self-test steps_done={s.steps_done}")
         for idx in range(33):
-            _verify_bench_slot(s, idx, 100 + idx, fast=False)
-    print(f"PASS [ECCP131-CUDA w={W_VAL}] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)")
+            _verify_bench_slot(s, idx, 100 + idx, 300, fast=False)
+    print(f"PASS [ECCP131-{backend_tag} w={W_VAL}] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)")
 
-    # Also validate WarpSpec 15+1 fast path (1 full CTA = 480 threads x B=12 = 5,760 walks)
-    sample_ids = [0, 1, 31, 384, 479, 480 * 5 + 479, 480 * 6 + 0, 480 * 11 + 479]
-    with EccP131CudaSolver(w=W_VAL, num_threads=480, batch_per_thread=12,
-                           rng_t=itertools.count(500).__next__) as s:
-        s.step(300, auto_replace=False)
-        if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 5750 * 300):
-            raise RuntimeError(f"expected ~{5760 * 300} WarpSpec steps_done, got {s.steps_done}")
-        for idx in sample_ids:
-            _verify_bench_slot(s, idx, 500 + idx, fast=True)
-        mode_tag = "WarpSpec 15+1 M=3" if s.is_warpspec else "General fallback"
-    print(f"PASS [ECCP131-CUDA {mode_tag}] sampled {len(sample_ids)}/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference")
+    if backend == "metal":
+        sample_ids = [0, 1, 31, 63, 64, 255, 256 * 7 + 19, 256 * 15 + 255]
+        with EccP131MetalSolver(w=W_VAL, num_threads=256, batch_per_thread=16,
+                                rng_t=itertools.count(500).__next__) as s:
+            s.step(1100, auto_replace=False)
+            if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 4000 * 1100):
+                raise RuntimeError(f"expected ~{4096 * 1100} Metal steps_done, got {s.steps_done}")
+            for idx in sample_ids:
+                _verify_bench_slot(s, idx, 500 + idx, 1100, fast=True)
+        print(f"PASS [ECCP131-METAL Phase-Locked Ping-Pong] sampled {len(sample_ids)}/4,096 walks (256t x B=16, table=256) x 1,100 steps bit-identical to reference")
 
-    cuda_lib = load_eccp131_cuda_lib()
-    rec_thr = int(cuda_lib.eccp131_cuda_recommended_threads())
-    rec_b = eccp131_cuda_recommended_batch_for_device(device_id=None, lib=cuda_lib)
-    print(f"Auto-recommended production config: {rec_thr} threads x B={rec_b} ({rec_thr * rec_b:,} walks)", flush=True)
-    k_default = DEFAULT_STEPS_PER_CALL
-    configs = [
-        (rec_thr, 12, k_default),
-        (rec_thr, 14, k_default),
-        (rec_thr, 16, k_default),
-    ]
+        metal_lib = load_eccp131_metal_lib()
+        rec_thr = int(metal_lib.eccp131_metal_recommended_threads())
+        rec_b = eccp131_metal_recommended_batch_for_device(device_id=None, lib=metal_lib)
+        print(f"Auto-recommended production config: {rec_thr} threads x B={rec_b} ({rec_thr * rec_b:,} walks)", flush=True)
+        k_default = DEFAULT_STEPS_PER_CALL
+        configs = [
+            (rec_thr, 24, k_default),
+            (rec_thr, 32, k_default),
+            (rec_thr, 40, k_default),
+        ]
+    else:
+        # Also validate WarpSpec 15+1 fast path (1 full CTA = 480 threads x B=12 = 5,760 walks)
+        sample_ids = [0, 1, 31, 384, 479, 480 * 5 + 479, 480 * 6 + 0, 480 * 11 + 479]
+        with EccP131CudaSolver(w=W_VAL, num_threads=480, batch_per_thread=12,
+                               rng_t=itertools.count(500).__next__) as s:
+            s.step(300, auto_replace=False)
+            if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 5750 * 300):
+                raise RuntimeError(f"expected ~{5760 * 300} WarpSpec steps_done, got {s.steps_done}")
+            for idx in sample_ids:
+                _verify_bench_slot(s, idx, 500 + idx, 300, fast=True)
+            mode_tag = "WarpSpec 15+1 M=3" if s.is_warpspec else "General fallback"
+        print(f"PASS [ECCP131-CUDA {mode_tag}] sampled {len(sample_ids)}/5,760 walks (480t x B=12, table=256) x 300 steps bit-identical to reference")
+
+        cuda_lib = load_eccp131_cuda_lib()
+        rec_thr = int(cuda_lib.eccp131_cuda_recommended_threads())
+        rec_b = eccp131_cuda_recommended_batch_for_device(device_id=None, lib=cuda_lib)
+        print(f"Auto-recommended production config: {rec_thr} threads x B={rec_b} ({rec_thr * rec_b:,} walks)", flush=True)
+        k_default = DEFAULT_STEPS_PER_CALL
+        configs = [
+            (rec_thr, 12, k_default),
+            (rec_thr, 14, k_default),
+            (rec_thr, 16, k_default),
+        ]
+
     for (n_thr, b_thr, k_steps) in configs:
         with tempfile.TemporaryDirectory(prefix="eccp131_bench_") as tmpdir:
             ckpt_path = os.path.join(tmpdir, f"bench_b{b_thr}.dpbin")
             t_init0 = time.perf_counter()
             with AsyncDpSink(table, W_VAL, checkpoint_path=ckpt_path, track_collisions=False) as sink:
-                with EccP131CudaSolver(w=W_VAL, num_threads=n_thr, batch_per_thread=b_thr,
-                                       init_walks=True, dp_sink=sink) as s:
+                with solver_cls(w=W_VAL, num_threads=n_thr, batch_per_thread=b_thr,
+                                init_walks=True, dp_sink=sink) as s:
                     init_dt = time.perf_counter() - t_init0
-                    # Start directly at phase 0 so split Fast/Snap + catch-up escapes + DP refills
-                    # keep 100% of active slots phase-locked at steps % (SNAP_MASK + 1) == 0.
                     if warmup_seconds > 0.0:
                         t_w0 = time.perf_counter()
                         while (time.perf_counter() - t_w0) < warmup_seconds:
@@ -2847,9 +3066,9 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
                     rate = steps / dt
                     eff = rate * (2.0 ** 0.5)
                     act_pct = 100.0 * steps / max(1, expected)
-                    mode = "WarpSpec" if s.is_warpspec else "General"
+                    mode = "PingPong" if backend == "metal" else ("WarpSpec" if s.is_warpspec else "General")
                     print(
-                        f"  ECCp-131 CUDA [{mode}] ({s.device_name}, {n_thr}t x B={b_thr}, "
+                        f"  ECCp-131 {backend_tag} [{mode}] ({s.device_name}, {n_thr}t x B={b_thr}, "
                         f"init={init_dt:.2f}s, {ran_iters}x{k_steps} steps, {dt:.2f}s): "
                         f"{rate / 1e9:6.2f} B steps/s  (equiv {eff / 1e9:6.2f} B plain steps/s, "
                         f"active={act_pct:.3f}%, dps={dps}, escapes={esc_delta})",
@@ -2858,11 +3077,13 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA solver")
+    ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA / Apple Metal solver")
     ap.add_argument("--bench", action="store_true", help="Run validation and end-to-end throughput sweep (default)")
+    ap.add_argument("--backend", choices=("auto", "cuda", "metal"), default="auto",
+                    help="GPU backend to benchmark (default: auto — CUDA if available, else Apple Silicon Metal)")
     ap.add_argument("--iters", type=int, default=16, help=f"Minimum {DEFAULT_STEPS_PER_CALL}-step benchmark iterations per config (default: 16)")
     ap.add_argument("--seconds", type=float, default=0.0, help="Minimum measured wall-clock seconds per config")
     ap.add_argument("--warmup-seconds", type=float, default=0.0, help="Thermal pre-warm seconds per config before timing")
     ap.add_argument("--w", type=int, default=DEFAULT_DP_WIDTH, help=f"Distinguished-point bit width (default: {DEFAULT_DP_WIDTH})")
     args = ap.parse_args()
-    benchmark_eccp131(iters=args.iters, min_seconds=args.seconds, warmup_seconds=args.warmup_seconds, w=args.w)
+    benchmark_eccp131(iters=args.iters, min_seconds=args.seconds, warmup_seconds=args.warmup_seconds, w=args.w, backend=args.backend)
