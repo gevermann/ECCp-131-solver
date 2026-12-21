@@ -8,6 +8,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -1297,13 +1298,19 @@ class EccP131ClusterTests(unittest.TestCase):
                     flaky_calls = {"n": 0}
                     orig_acq = c131.CoordinatorClient.acquire_lease
 
-                    def _flaky_acquire(self_cli, worker_id, requested_seeds=None, gpu_info=None):
+                    def _flaky_acquire(self_cli, worker_id, requested_seeds=None, gpu_info=None, team=None):
                         flaky_calls["n"] += 1
                         if flaky_calls["n"] == 2:
                             raise c131.CoordinatorHTTPError(503, "POST", "/api/v1/lease", '{"error":"transient busy"}')
                         if flaky_calls["n"] >= 4:
                             raise c131.CoordinatorHTTPError(403, "POST", "/api/v1/lease", '{"error":"simulated auth revoke"}')
-                        return orig_acq(self_cli, worker_id, requested_seeds=requested_seeds, gpu_info=gpu_info)
+                        return orig_acq(
+                            self_cli,
+                            worker_id,
+                            requested_seeds=requested_seeds,
+                            gpu_info=gpu_info,
+                            team=team,
+                        )
 
                     with mock.patch.object(c131.CoordinatorClient, "acquire_lease", _flaky_acquire):
                         w_p07 = c131.DistributedLeaseWorker(
@@ -1498,7 +1505,8 @@ class EccP131ClusterTests(unittest.TestCase):
                         self.assertEqual(r_dup["confirmed_cursor"], l_dup["seed_lo"] + 4)
                     self.assertEqual(coord.store.total_records, recs_before)
                     rel_dup = pub_cli.release(l_dup["lease_id"], l_dup["lease_token"], seed_cursor=l_dup["seed_hi"])
-                    self.assertEqual(rel_dup["reclaimed_seeds"], 46)
+                    # [seed_lo+4, seed_hi-1) = 45 seeds reclaimed (already-submitted dp_hi excluded to block cross-lease replay!)
+                    self.assertEqual(rel_dup["reclaimed_seeds"], 45)
 
                     # P3-02: Sequence-gap recovery after transient heartbeat failure during 422 quarantine!
                     l_gap = priv_cli.acquire_lease("priv-gap", requested_seeds=20)["lease"]
@@ -2204,6 +2212,592 @@ class EccP131ClusterTests(unittest.TestCase):
             self.assertEqual(set(first_bids.keys()), {"$75.5k", "$75.9k", "$500", "$1000k", "$1000.001k"})
             self.assertLess(first_bids["$75.5k"], first_bids["$75.9k"])
             self.assertTrue(len(parsed["fleet_supply"]) > 0)
+
+    def test_team_leaderboard_dashboard_cors_and_cheater_scrubbing(self):
+        """Verify --team attribution, verified-DP leaderboard ranking, non-retroactive team
+        switching, automatic cheater scrubbing from individual & team boards, birthday CDF
+        math, dashboard HTML security headers, optional CORS, restart persistence, and CLI."""
+        import argparse as _ap
+
+        # 1. Team validation
+        self.assertIsNone(c131.CoordinatorState._validate_team(None))
+        self.assertIsNone(c131.CoordinatorState._validate_team("   "))
+        self.assertEqual(c131.CoordinatorState._validate_team("  TeamHN-5090  "), "TeamHN-5090")
+        for bad_team in ("bad team", "line\nbreak", "x" * 65, 123, True):
+            with self.assertRaises(ValueError):
+                c131.CoordinatorState._validate_team(bad_team)
+
+        w = 6
+        std_tbl = s131.build_eccp131_table()
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "coord"
+            # Invalid CORS origins must be rejected
+            with c131.CoordinatorState(data_dir, w=w, auth_token="fleet-lb", admin_token="adm-lb", allow_public_workers=True) as c_tmp:
+                for bad_cors in ("ftp://bad.example", "https://a.com\r\nX-Inject: 1", "https://a.com b", 123):
+                    with self.assertRaises(ValueError):
+                        c131.CoordinatorHTTPServer(("127.0.0.1", 0), c_tmp, cors_origin=bad_cors)
+
+            with c131.CoordinatorState(
+                data_dir,
+                w=w,
+                auth_token="fleet-lb",
+                admin_token="adm-lb",
+                allow_public_workers=True,
+                audit_samples_untrusted=1,
+                audit_rate_untrusted=1.0,
+                max_strikes=1,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(
+                    ("127.0.0.1", 0),
+                    coord,
+                    cors_origin="https://eccp131.org",
+                    dashboard_html_path=c131.DEFAULT_DASHBOARD_HTML,
+                )
+                port = srv.server_address[1]
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr.start()
+                url = f"http://127.0.0.1:{port}"
+                try:
+                    transport = _build_wire_transport_if_tcp_sandboxed(srv)
+
+                    def raw_tx(m, p, b, h, t):
+                        if transport is not None:
+                            cli_s, srv_s = socket.socketpair()
+                            try:
+                                cli_s.settimeout(t)
+                                srv.process_request(srv_s, ("127.0.0.1", 0))
+                                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=t)
+                                conn.sock = cli_s
+                                cli_s = None
+                                try:
+                                    req_h = dict(h or {})
+                                    if b is not None and "Content-Length" not in req_h:
+                                        req_h["Content-Length"] = str(len(b))
+                                    conn.request(m, p, body=b, headers=req_h)
+                                    resp = conn.getresponse()
+                                    return int(resp.status), dict(resp.getheaders()), resp.read()
+                                finally:
+                                    conn.close()
+                            finally:
+                                if cli_s is not None:
+                                    cli_s.close()
+                        req = urllib.request.Request(url + p, data=b, method=m, headers=h or {})
+                        try:
+                            with urllib.request.urlopen(req, timeout=t) as resp:
+                                return int(resp.status), dict(resp.headers.items()), resp.read()
+                        except urllib.error.HTTPError as exc:
+                            return int(exc.code), dict(exc.headers.items()), exc.read()
+
+                    trusted_cli = c131.CoordinatorClient(url, auth_token="fleet-lb", transport=transport, allow_insecure_http=True)
+                    public_cli = c131.CoordinatorClient(url, transport=transport, allow_insecure_http=True)
+
+                    # Trusted sponsor worker submits 2 real DPs on SponsorA
+                    l_sp = trusted_cli.acquire_lease("sponsor-gpu0", requested_seeds=100, team="SponsorA")["lease"]
+                    dp_s1 = _find_first_real_dp(l_sp["seed_lo"], std_tbl, w=w)
+                    dp_s2 = _find_first_real_dp(l_sp["seed_lo"] + 1, std_tbl, w=w)
+                    raw_sp = c131.pack_dpbin_record(dp_s1) + c131.pack_dpbin_record(dp_s2)
+                    trusted_cli.submit_dpbin(l_sp["lease_id"], l_sp["lease_token"], 1, raw_sp, steps_delta=100)
+
+                    # Public worker alice submits 1 real DP on TeamHN, then switches to TeamB for 1 real DP
+                    l_a1 = public_cli.acquire_lease("alice", requested_seeds=50, team="TeamHN")["lease"]
+                    dp_a1 = _find_first_real_dp(l_a1["seed_lo"], std_tbl, w=w)
+                    public_cli.submit_dpbin(l_a1["lease_id"], l_a1["lease_token"], 1, c131.pack_dpbin_record(dp_a1), steps_delta=999_999)
+                    public_cli.release(l_a1["lease_id"], l_a1["lease_token"], seed_cursor=l_a1["seed_lo"] + 1)
+
+                    l_a2 = public_cli.acquire_lease("alice", requested_seeds=50, team="TeamB")["lease"]
+                    dp_a2 = _find_first_real_dp(l_a2["seed_lo"], std_tbl, w=w)
+                    public_cli.submit_dpbin(l_a2["lease_id"], l_a2["lease_token"], 1, c131.pack_dpbin_record(dp_a2), steps_delta=50)
+
+                    # Public cheater submits 1 valid DP on TeamHN, then gets caught forging a second DP!
+                    l_ch = public_cli.acquire_lease("evil-bot", requested_seeds=50, team="TeamHN")["lease"]
+                    dp_c1 = _find_first_real_dp(l_ch["seed_lo"], std_tbl, w=w)
+                    public_cli.submit_dpbin(l_ch["lease_id"], l_ch["lease_token"], 1, c131.pack_dpbin_record(dp_c1), steps_delta=50)
+                    lb_pre = public_cli.leaderboard(limit=10)
+                    teams_pre = {t["team"]: t for t in lb_pre["teams"]}
+                    self.assertEqual(teams_pre["TeamHN"]["dps_accepted"], 2)  # alice (1) + evil-bot (1)
+
+                    # Forged DP with wrong step count triggers immediate sync audit failure + ban + scrubbing!
+                    bad_dp = dict(dp_c1)
+                    bad_dp["t"] = l_ch["seed_lo"] + 1
+                    bad_dp["steps"] = 1
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_ch:
+                        public_cli.submit_dpbin(l_ch["lease_id"], l_ch["lease_token"], 2, c131.pack_dpbin_record(bad_dp), steps_delta=50)
+                    self.assertEqual(ctx_ch.exception.status_code, 422)
+
+                    # Verify leaderboard scrubbed evil-bot from BOTH worker & TeamHN totals, and ranks by verified DPs!
+                    lb = public_cli.leaderboard(limit=10)
+                    self.assertEqual(lb["total_verified_dps"], 4)  # 2 SponsorA + 1 alice/TeamHN + 1 alice/TeamB (cheater tombstoned!)
+                    self.assertEqual(lb["estimated_unique_steps"], 4 * (1 << w))
+                    exp_prob = -math.expm1(-((4 * (1 << w)) ** 2) / float(s131.ECCP131_N))
+                    self.assertAlmostEqual(lb["collision_probability"], exp_prob, places=15)
+                    self.assertNotIn("solution_hex", lb)
+                    handles = [r["handle"] for r in lb["workers"]]
+                    self.assertNotIn("evil-bot", handles)
+                    self.assertEqual(set(handles), {"sponsor-gpu0", "alice"})
+                    for wr in lb["workers"]:
+                        self.assertNotIn("client_ip", wr)
+                        self.assertNotIn("lease_token", wr)
+                    teams_map = {t["team"]: t for t in lb["teams"]}
+                    self.assertEqual(teams_map["SponsorA"]["dps_accepted"], 2)
+                    self.assertEqual(teams_map["TeamHN"]["dps_accepted"], 1)  # alice's DP preserved; evil-bot scrubbed!
+                    self.assertEqual(teams_map["TeamB"]["dps_accepted"], 1)   # non-retroactive team switch!
+
+                    # Query limit=1 and invalid limit=0 / limit=abc / oversized / duplicate
+                    lb1 = public_cli.leaderboard(limit=1)
+                    self.assertEqual(len(lb1["workers"]), 1)
+                    self.assertEqual(len(lb1["teams"]), 1)
+                    code_bad1, _, _ = raw_tx("GET", "/api/v1/leaderboard?limit=0", None, {}, 5.0)
+                    code_bad2, _, _ = raw_tx("GET", "/api/v1/leaderboard?limit=abc", None, {}, 5.0)
+                    code_bad3, _, _ = raw_tx("GET", "/api/v1/leaderboard?limit=" + ("9" * 5000), None, {}, 5.0)
+                    code_bad4, _, _ = raw_tx("GET", "/api/v1/leaderboard?limit=abc&limit=10", None, {}, 5.0)
+                    self.assertEqual(code_bad1, 400)
+                    self.assertEqual(code_bad2, 400)
+                    self.assertEqual(code_bad3, 400)
+                    self.assertEqual(code_bad4, 400)
+
+                    # CORS headers + public cache-control on GET /api/v1/leaderboard & OPTIONS preflight;
+                    # absent on POST /api/v1/lease and absent on authenticated GET /api/v1/status!
+                    code_g, hdrs_g, _ = raw_tx("GET", "/api/v1/leaderboard", None, {}, 5.0)
+                    hdrs_g_lc = {k.lower(): v for k, v in hdrs_g.items()}
+                    self.assertEqual(code_g, 200)
+                    self.assertEqual(hdrs_g_lc.get("access-control-allow-origin"), "https://eccp131.org")
+                    self.assertEqual(hdrs_g_lc.get("vary"), "Origin")
+                    self.assertIn("max-age=5", hdrs_g_lc.get("cache-control", ""))
+                    code_opt, hdrs_opt, _ = raw_tx("OPTIONS", "/api/v1/leaderboard", None, {}, 5.0)
+                    hdrs_opt_lc = {k.lower(): v for k, v in hdrs_opt.items()}
+                    self.assertEqual(code_opt, 204)
+                    self.assertEqual(hdrs_opt_lc.get("access-control-allow-origin"), "https://eccp131.org")
+                    self.assertNotIn("access-control-allow-credentials", hdrs_opt_lc)
+                    self.assertNotIn("access-control-allow-headers", hdrs_opt_lc)
+                    code_st_auth, hdrs_st_auth, _ = raw_tx("GET", "/api/v1/status", None, {"Authorization": "Bearer adm-lb"}, 5.0)
+                    hdrs_st_lc = {k.lower(): v for k, v in hdrs_st_auth.items()}
+                    self.assertEqual(code_st_auth, 200)
+                    self.assertNotIn("access-control-allow-origin", hdrs_st_lc)
+                    self.assertEqual(hdrs_st_lc.get("cache-control"), "no-store")
+                    code_p, hdrs_p, _ = raw_tx("POST", "/api/v1/lease", b"{}", {"Content-Type": "application/json"}, 5.0)
+                    hdrs_p_lc = {k.lower(): v for k, v in hdrs_p.items()}
+                    self.assertNotIn("access-control-allow-origin", hdrs_p_lc)
+
+                    # Static dashboard HTML served cleanly on GET / with strict security headers including frame-ancestors
+                    code_h, hdrs_h, body_h = raw_tx("GET", "/", None, {}, 5.0)
+                    hdrs_h_lc = {k.lower(): v for k, v in hdrs_h.items()}
+                    self.assertEqual(code_h, 200)
+                    self.assertIn("text/html", hdrs_h_lc.get("content-type", ""))
+                    self.assertEqual(hdrs_h_lc.get("x-frame-options"), "DENY")
+                    self.assertEqual(hdrs_h_lc.get("x-content-type-options"), "nosniff")
+                    self.assertIn("default-src 'none'", hdrs_h_lc.get("content-security-policy", ""))
+                    self.assertIn("frame-ancestors 'none'", hdrs_h_lc.get("content-security-policy", ""))
+                    self.assertIn(b"Certicom ECCp-131 Distributed Search", body_h)
+
+                    # End-to-end DistributedLeaseWorker with team="TeamRun"
+                    w_team = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=Path(td) / "wd_team",
+                        worker_id="team-runner",
+                        team="TeamRun",
+                        auth_token="fleet-lb",
+                        batch_per_thread=2,
+                        num_threads=2,
+                        steps_per_call=128,
+                        engine_factory=c131.CpuSimulatedWalkEngine,
+                        transport=transport,
+                        allow_insecure_http=True,
+                    )
+                    w_team.run(max_batches=2, release_on_stop=True)
+                    lb_after_run = public_cli.leaderboard(limit=20)
+                    self.assertIn("TeamRun", {t["team"] for t in lb_after_run["teams"]})
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=5)
+
+            # Persistence across coordinator restart + disabled dashboard / disabled CORS checks
+            with c131.CoordinatorState(data_dir, w=w, auth_token="fleet-lb", admin_token="adm-lb", allow_public_workers=True) as coord2:
+                lb2 = coord2.get_leaderboard(limit=20)
+                t2 = {t["team"]: t["dps_accepted"] for t in lb2["teams"]}
+                self.assertEqual(t2["SponsorA"], 2)
+                self.assertEqual(t2["TeamHN"], 1)
+                self.assertEqual(t2["TeamB"], 1)
+                self.assertIn("TeamRun", t2)
+
+                srv_nodash = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord2, cors_origin=None, dashboard_html_path=None)
+                port2 = srv_nodash.server_address[1]
+                thr2 = threading.Thread(target=srv_nodash.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr2.start()
+                try:
+                    tx2_wire = _build_wire_transport_if_tcp_sandboxed(srv_nodash)
+                    if tx2_wire is not None:
+                        c_root, _ = tx2_wire("GET", "/", None, {}, 5.0)
+                        c_opt2, _ = tx2_wire("OPTIONS", "/api/v1/leaderboard", None, {}, 5.0)
+                    else:
+                        def _req2(m, p):
+                            req = urllib.request.Request(f"http://127.0.0.1:{port2}" + p, method=m)
+                            try:
+                                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                                    return int(resp.status)
+                            except urllib.error.HTTPError as exc:
+                                return int(exc.code)
+                        c_root = _req2("GET", "/")
+                        c_opt2 = _req2("OPTIONS", "/api/v1/leaderboard")
+                    self.assertEqual(c_root, 404)
+                    self.assertEqual(c_opt2, 405)
+                finally:
+                    srv_nodash.shutdown()
+                    srv_nodash.server_close()
+                    thr2.join(timeout=5)
+
+            # Multi-GPU supervisor validates --team upfront and forwards it to child GPU processes
+            sup_base = _ap.Namespace(
+                gpus="0,1",
+                auth_token="tok",
+                coordinator="http://127.0.0.1:13100",
+                work_dir=str(Path(td) / "sup_t"),
+                worker_id="node-t",
+                team="bad team",
+                batch_per_thread=None,
+                num_threads=None,
+                steps_per_call=4096,
+                lease_seeds=None,
+                checkpoint_interval_sec=300.0,
+                heartbeat_interval_sec=60.0,
+                min_power_limit_watts=None,
+                min_raw_bps=None,
+                throughput_probe_sec=5.0,
+                release_on_stop=False,
+                allow_insecure_http=True,
+            )
+            with mock.patch.object(subprocess, "Popen") as m_bad_t:
+                with self.assertRaises(ValueError):
+                    c131.run_multi_gpu_supervisor(sup_base)
+            self.assertEqual(m_bad_t.call_count, 0)
+
+            sup_ok = _ap.Namespace(**{**vars(sup_base), "worker_id": "-lead-id", "team": "-SponsorX"})
+            spawned_t = []
+            p0, p1 = mock.MagicMock(), mock.MagicMock()
+            p0.poll.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p1.poll.return_value = 0
+            p0.wait.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            p1.wait.return_value = 0
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_cuda_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **_kw: spawned_t.append(list(cmd)) or (p0 if len(spawned_t) == 1 else p1)), \
+                 mock.patch.object(c131, "CoordinatorClient") as m_cli_t, \
+                 mock.patch.object(time, "sleep"):
+                m_cli_t.return_value.status.return_value = {"solved": False}
+                c131.run_multi_gpu_supervisor(sup_ok)
+            self.assertIn("--team=-SponsorX", spawned_t[0])
+            self.assertIn("--worker-id=-lead-id-gpu0", spawned_t[0])
+
+    def test_week1_audit_regressions_anti_farm_sybil_eviction_resume_and_cors(self):
+        """Regression suite covering Pass 1 Week 1 adversarial findings:
+        P0-1 (cross-lease high-seed replay prevention + duplicate DP reconciliation),
+        P1-1 (Sybil ban-flood protects positive-DP public contributors),
+        P1-2 (team eviction purges worker team_dps + 64-team public worker cap),
+        P1-3 (leaderboard cache invalidation),
+        P1-4 (resumed lease updates --team via heartbeat without losing GPU work),
+        P2-2 (strict RFC 6454 cors_origin validation),
+        P2-3/P2-4 (async audit & C11 cheated scrubbing + max_strikes>1 + last_seen reset),
+        and legacy coordinator_state.json backwards compatibility + leaderboard CLI."""
+        w = 4
+        std_tbl = tuple(s131.build_eccp131_table())
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+
+            # 1. P0-1a: Untrusted cherry-pick high-seed (t = seed_hi - 1) submit -> release -> re-acquire
+            #    MUST NOT re-allocate t = seed_hi - 1 (while reclaiming [cur, hi-1) intact!)
+            with c131.CoordinatorState(
+                td_p / "p0_reclaim", w=w, auth_token="tok-p0", allow_public_workers=True,
+                audit_samples_untrusted=1, audit_rate_untrusted=1.0,
+            ) as c_p0:
+                l1 = c_p0.acquire_lease("farmer", requested_seeds=20, team="TeamFarm")["lease"]
+                hi_seed = l1["seed_hi"] - 1
+                dp_hi = _find_first_real_dp(hi_seed, std_tbl, w=w)
+                c_p0.submit_dpbin(l1["lease_id"], l1["lease_token"], 1, c131.pack_dpbin_record(dp_hi), steps_delta=50)
+                rel = c_p0.release_lease(l1["lease_id"], l1["lease_token"])
+                # [seed_lo+2, seed_hi-1) = 17 seeds reclaimed (hi_seed excluded!)
+                self.assertEqual(rel["reclaimed_seeds"], 17)
+                l2 = c_p0.acquire_lease("farmer", requested_seeds=20, team="TeamFarm")["lease"]
+                self.assertFalse(l2["seed_lo"] <= hi_seed < l2["seed_hi"])
+                with self.assertRaises(c131.BatchValidationError):
+                    c_p0.submit_dpbin(l2["lease_id"], l2["lease_token"], 1, c131.pack_dpbin_record(dp_hi), steps_delta=50)
+
+                # 1b. P1-1 (Pass 2): Checkerboard 1-seed sliver poisoning on a 4096-seed lease
+                #     exercises BOTH _sparse seen_seeds_from AND sliver discarding so next worker isn't bricked!
+                l_sliv = c_p0.acquire_lease("sliver-attacker", requested_seeds=4096, team="TeamSliv")["lease"]
+                tr_sliv = c_p0._untrusted_lease_seeds[l_sliv["lease_id"]]
+                self.assertIsNotNone(tr_sliv._sparse)  # stays sparse on 4096-seed lease with few DPs
+                # Submit 4 checkerboard DPs at seed_lo+10, +12, +14, +16 (above confirmed_cursor=seed_lo+8)
+                cb_dps = [_find_first_real_dp(l_sliv["seed_lo"] + 10 + 2 * k, std_tbl, w=w) for k in range(4)]
+                c_p0.submit_dpbin(
+                    l_sliv["lease_id"], l_sliv["lease_token"], 1,
+                    b"".join(c131.pack_dpbin_record(d) for d in cb_dps), steps_delta=40,
+                )
+                self.assertIsNotNone(tr_sliv._sparse)  # confirms _sparse branch of seen_seeds_from is tested!
+                self.assertEqual(len(tr_sliv.seen_seeds_from(l_sliv["seed_lo"] + 8)), 4)
+                c_p0.release_lease(l_sliv["lease_id"], l_sliv["lease_token"])
+                # Next honest worker requesting 4096 seeds must NOT get 1-seed slivers; gets full remaining tail!
+                l_next = c_p0.acquire_lease("honest-next", requested_seeds=4096, team="TeamNext")["lease"]
+                self.assertGreater(l_next["seed_hi"] - l_next["seed_lo"], 4000)
+                c_p0.release_lease(l_next["lease_id"], l_next["lease_token"])
+
+                # 1c. Pass 3 P1-1: 17 DPs spaced 4097 apart on a 131,072-seed lease MUST NOT leave
+                #     16 4096-seed slivers that brick the next honest public worker requesting 131,072 seeds!
+                l_big = c_p0.acquire_lease("sliv-4096", requested_seeds=131_072, team="TeamSliv")["lease"]
+                big_dps = [_find_first_real_dp(l_big["seed_lo"] + 4097 * k, std_tbl, w=w) for k in range(1, 18)]
+                c_p0.submit_dpbin(
+                    l_big["lease_id"], l_big["lease_token"], 1,
+                    b"".join(c131.pack_dpbin_record(d) for d in big_dps), steps_delta=170,
+                )
+                c_p0.release_lease(l_big["lease_id"], l_big["lease_token"])
+                l_hon_big = c_p0.acquire_lease("honest-big", requested_seeds=131_072, team="TeamNext")["lease"]
+                self.assertGreaterEqual(l_hon_big["seed_hi"] - l_hon_big["seed_lo"], 131_072 // 4)
+                c_p0.release_lease(l_hon_big["lease_id"], l_hon_big["lease_token"])
+
+                # 2. P0-1b: Trusted crash-replay submitting duplicate DP in a subsequent batch triggers
+                #    RadixDpStore on_duplicate_records reconciliation!
+                lt1 = c_p0.acquire_lease("trusted-w", requested_seeds=10, bearer_token="tok-p0", team="SponsorT")["lease"]
+                dp_t = _find_first_real_dp(lt1["seed_lo"], std_tbl, w=w)
+                c_p0.submit_dpbin(lt1["lease_id"], lt1["lease_token"], 1, c131.pack_dpbin_record(dp_t), steps_delta=10)
+                # Simulate worker crash before slot checkpoint -> re-runs seed_lo and uploads duplicate DP in batch 2
+                c_p0.submit_dpbin(lt1["lease_id"], lt1["lease_token"], 2, c131.pack_dpbin_record(dp_t), steps_delta=10)
+                c_p0.flush_background_tasks()
+                lb_dup = c_p0.get_leaderboard(limit=20)
+                t_map = {t["team"]: t for t in lb_dup["teams"]}
+                w_map = {wk["handle"]: wk for wk in lb_dup["workers"]}
+                self.assertEqual(lb_dup["total_verified_dps"], 22)  # 4 + 17 sliv + 1 trusted-w (farmer banned, duplicate reconciled!)
+                self.assertNotIn("farmer", w_map)
+                self.assertNotIn("TeamFarm", t_map)
+                self.assertEqual(w_map["trusted-w"]["dps_accepted"], 1)
+                self.assertEqual(t_map["SponsorT"]["dps_accepted"], 1)
+                self.assertLessEqual(w_map["trusted-w"]["share_pct"], 100.0)
+                self.assertLessEqual(t_map["SponsorT"]["share_pct"], 100.0)
+
+                # P1-3 + P2-2: Leaderboard 2s cache hit, caller dict-mutation isolation, & invalidation on new DP
+                lb_c1 = c_p0.get_leaderboard(limit=20)
+                lb_c1["workers"][0]["handle"] = "MUTATED-BY-CALLER"
+                lb_c2 = c_p0.get_leaderboard(limit=20)
+                self.assertEqual(lb_c2["generated_at_unix"], lb_c1["generated_at_unix"])  # cache hit
+                self.assertNotEqual(lb_c2["workers"][0]["handle"], "MUTATED-BY-CALLER")  # isolated copy
+                dp_t2 = _find_first_real_dp(lt1["seed_lo"] + 1, std_tbl, w=w)
+                c_p0.submit_dpbin(lt1["lease_id"], lt1["lease_token"], 3, c131.pack_dpbin_record(dp_t2), steps_delta=10)
+                lb_c3 = c_p0.get_leaderboard(limit=20)
+                self.assertEqual(lb_c3["total_verified_dps"], 23)  # cache invalidated immediately on DP ingest!
+
+            # 3. P1-1 + P1-2: Sybil ban-flood protects positive-DP contributors; team eviction purges team_dps;
+            #    and public workers are capped at MAX_PUBLIC_TEAMS_PER_WORKER distinct teams!
+            with c131.CoordinatorState(td_p / "p1_evict", w=w, auth_token="tok-ev", allow_public_workers=True) as c_ev:
+                with c_ev._lock:
+                    c_ev.workers["public:honest-top"] = {
+                        "worker_key": "public:honest-top",
+                        "worker_id": "honest-top",
+                        "team": "TeamHonest",
+                        "team_dps": {"TeamHonest": 500},
+                        "trusted": False,
+                        "strikes": 0,
+                        "banned": False,
+                        "dps_accepted": 500,
+                        "steps_reported": 5000,
+                        "batches_accepted": 10,
+                        "last_seen": 100.0,  # Very old inactive contributor
+                    }
+                    # Inject 5000 fresher banned zero-DP Sybils
+                    for i in range(5000):
+                        wk = f"public:sybil-ban-{i}"
+                        c_ev.workers[wk] = {
+                            "worker_key": wk,
+                            "worker_id": f"sybil-ban-{i}",
+                            "team": None,
+                            "team_dps": {},
+                            "trusted": False,
+                            "strikes": 1,
+                            "banned": True,
+                            "dps_accepted": 0,
+                            "steps_reported": 0,
+                            "batches_accepted": 0,
+                            "last_seen": 1_000_000.0 + i,
+                        }
+                    c_ev._prune_tables_unlocked()
+                    self.assertIn("public:honest-top", c_ev.workers)
+                    banned_rem = sum(1 for v in c_ev.workers.values() if v.get("banned"))
+                    self.assertLessEqual(banned_rem, 4096)
+
+                    # P1-2a: Team eviction (>4096) purges evicted team from worker team_dps!
+                    c_ev.workers["public:w-evteam"] = {
+                        "worker_key": "public:w-evteam",
+                        "worker_id": "w-evteam",
+                        "team": "TeamTiny",
+                        "team_dps": {"TeamTiny": 1},
+                        "trusted": False,
+                        "strikes": 0,
+                        "banned": False,
+                        "dps_accepted": 1,
+                        "steps_reported": 10,
+                        "batches_accepted": 1,
+                        "last_seen": 200.0,
+                    }
+                    c_ev.teams["TeamTiny"] = {"team": "TeamTiny", "dps_accepted": 1, "batches_accepted": 1, "last_seen": 1.0}
+                    for i in range(4100):
+                        c_ev.teams[f"TeamBig{i}"] = {"team": f"TeamBig{i}", "dps_accepted": 100, "batches_accepted": 1, "last_seen": 1000.0 + i}
+                    c_ev._prune_tables_unlocked()
+                    self.assertNotIn("TeamTiny", c_ev.teams)
+                    self.assertNotIn("TeamTiny", c_ev.workers["public:w-evteam"]["team_dps"])
+
+                    # P1-2b: Public worker capped at MAX_PUBLIC_TEAMS_PER_WORKER distinct teams
+                    c_ev.workers["public:hopper"] = {
+                        "worker_key": "public:hopper",
+                        "worker_id": "hopper",
+                        "team": "T0",
+                        "team_dps": {f"T{i}": 1 for i in range(c131.MAX_PUBLIC_TEAMS_PER_WORKER)},
+                        "trusted": False,
+                        "strikes": 0,
+                        "banned": False,
+                        "dps_accepted": c131.MAX_PUBLIC_TEAMS_PER_WORKER,
+                        "steps_reported": 0,
+                        "batches_accepted": 1,
+                        "last_seen": time.time(),
+                    }
+                with self.assertRaises(ValueError):
+                    c_ev.acquire_lease("hopper", requested_seeds=10, team="T-Overflow")
+                # Also enforce MAX_PUBLIC_TEAMS_PER_WORKER on heartbeat team update!
+                l_hop = c_ev.acquire_lease("hopper", requested_seeds=10, team="T0")["lease"]
+                with self.assertRaises(ValueError):
+                    c_ev.heartbeat_lease(l_hop["lease_id"], l_hop["lease_token"], team="T-Overflow")
+
+            # 4. P1-4 + P2-2 + P2-3 + P2-4: Resume --team update via heartbeat, strict CORS validation,
+            #    async audit scrub + team last_seen reset, max_strikes > 1, legacy state reload, CLI leaderboard
+            with c131.CoordinatorState(
+                td_p / "p14_async", w=w, auth_token="tok-14", allow_public_workers=True,
+                audit_samples_untrusted=1, audit_rate_untrusted=1.0,
+                sync_audit_max_steps=1, max_strikes=2,
+            ) as c_a:
+                # Strict RFC-6454 cors_origin rejections
+                for bad_cors in (
+                    "https://eccp131.org/",
+                    "https://eccp131.org:",
+                    "https://eccp131.org:0",
+                    "https://eccp131.org/path",
+                    "https://eccp131.org?a=1",
+                    "https://u:p@eccp131.org",
+                    "https://eccp131.org:99999",
+                    "https://a.com,https://b.com",
+                    "https://eccp131.org\x00",
+                    "ftp://eccp131.org",
+                ):
+                    with self.assertRaises(ValueError):
+                        c131.CoordinatorHTTPServer(("127.0.0.1", 0), c_a, cors_origin=bad_cors)
+
+                # Resumed worker updates team via heartbeat without discarding in-flight GPU walks
+                srv_a = c131.CoordinatorHTTPServer(("127.0.0.1", 0), c_a, cors_origin="https://eccp131.org")
+                thr_a = threading.Thread(target=srv_a.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr_a.start()
+                url_a = f"http://127.0.0.1:{srv_a.server_address[1]}"
+                try:
+                    tx_a = _build_wire_transport_if_tcp_sandboxed(srv_a)
+                    wd_res = td_p / "wd_resume_team"
+                    w1 = c131.DistributedLeaseWorker(
+                        coordinator_url=url_a, work_dir=wd_res, worker_id="resumer", team="OldTeam",
+                        auth_token="tok-14", batch_per_thread=2, num_threads=2, steps_per_call=128,
+                        engine_factory=c131.CpuSimulatedWalkEngine, transport=tx_a, allow_insecure_http=True,
+                    )
+                    w1.run(max_batches=1, release_on_stop=False)
+                    self.assertTrue(w1.lease_meta_path.exists())
+                    meta_doc = json.loads(w1.lease_meta_path.read_text(encoding="utf-8"))
+                    self.assertEqual(meta_doc.get("team"), "OldTeam")
+
+                    # Restart SAME work_dir with --team=NewTeam -> resumes lease via heartbeat, credits NewTeam!
+                    w2 = c131.DistributedLeaseWorker(
+                        coordinator_url=url_a, work_dir=wd_res, worker_id="resumer", team="NewTeam",
+                        auth_token="tok-14", batch_per_thread=2, num_threads=2, steps_per_call=128,
+                        engine_factory=c131.CpuSimulatedWalkEngine, transport=tx_a, allow_insecure_http=True,
+                    )
+                    w2.run(max_batches=1, release_on_stop=False)
+                    # Restart SAME work_dir with team=None (clearing prior team via heartbeat!)
+                    w3 = c131.DistributedLeaseWorker(
+                        coordinator_url=url_a, work_dir=wd_res, worker_id="resumer", team=None,
+                        auth_token="tok-14", batch_per_thread=2, num_threads=2, steps_per_call=128,
+                        engine_factory=c131.CpuSimulatedWalkEngine, transport=tx_a, allow_insecure_http=True,
+                    )
+                    w3.run(max_batches=1, release_on_stop=True)
+                    lb_res = c_a.get_leaderboard(limit=20)
+                    t_res = {t["team"]: t["dps_accepted"] for t in lb_res["teams"]}
+                    w_res = {wk["handle"]: wk for wk in lb_res["workers"]}
+                    self.assertIn("OldTeam", t_res)
+                    self.assertIn("NewTeam", t_res)
+                    self.assertIsNone(w_res["resumer"]["team"])
+
+                    # Async background audit failure (steps > sync_audit_max_steps=1) scrubs cheater & resets team last_seen!
+                    # Backdate OldTeam's honest worker so OldTeam is idle before cheater touches it
+                    with c_a._lock:
+                        c_a.workers["trusted:resumer"]["last_seen"] = 100.0
+                        c_a.workers["trusted:resumer"]["team_last_seen"]["OldTeam"] = 100.0
+                        c_a.teams["OldTeam"]["last_seen"] = 100.0
+                        c_a._invalidate_leaderboard_cache()
+                    la_ch = c_a.acquire_lease("async-cheater", requested_seeds=20, team="OldTeam")["lease"]
+                    dp_v = _find_first_real_dp(la_ch["seed_lo"], std_tbl, w=w)
+                    c_a.submit_dpbin(la_ch["lease_id"], la_ch["lease_token"], 1, c131.pack_dpbin_record(dp_v), steps_delta=50)
+                    c_a.flush_background_tasks()
+                    pre_strike_rid = c_a.store.total_records - 1
+                    # Submit forged DP with steps > sync_audit_max_steps=1 (triggers async audit!)
+                    dp_bad_async = dict(dp_v)
+                    dp_bad_async["t"] = la_ch["seed_lo"] + 1
+                    dp_bad_async["steps"] = max(2, int(dp_v["steps"]) + 5)
+                    c_a.submit_dpbin(la_ch["lease_id"], la_ch["lease_token"], 2, c131.pack_dpbin_record(dp_bad_async), steps_delta=50)
+                    c_a.flush_background_tasks()
+                    # max_strikes=2: strike 1 scrubs DPs, strips spans & resets OldTeam last_seen without banning yet
+                    with c_a._lock:
+                        w_ac = c_a.workers["public:async-cheater"]
+                        self.assertEqual(w_ac["strikes"], 1)
+                        self.assertFalse(w_ac["banned"])
+                        self.assertEqual(w_ac["dps_accepted"], 0)
+                        self.assertAlmostEqual(c_a.teams["OldTeam"]["last_seen"], 100.0, places=2)
+                    # Pass 2 P1-3: late duplicate callback for pre-strike rid MUST NOT deduct post-strike honest DPs!
+                    la_hon = c_a.acquire_lease("async-cheater", requested_seeds=20, team="OldTeam")["lease"]
+                    dp_hon = _find_first_real_dp(la_hon["seed_lo"], std_tbl, w=w)
+                    c_a.submit_dpbin(la_hon["lease_id"], la_hon["lease_token"], 1, c131.pack_dpbin_record(dp_hon), steps_delta=50)
+                    c_a._handle_duplicate_records_from_store([pre_strike_rid])
+                    with c_a._lock:
+                        self.assertEqual(c_a.workers["public:async-cheater"]["dps_accepted"], 1)
+                    # Strike 2 via C11 cheated=True rejection (invalid off-curve point) -> banned!
+                    raw_off = _pack_raw_dpbin_unchecked(la_hon["seed_lo"] + 1, 5, 1 << w, 0)
+                    with self.assertRaises(c131.BatchValidationError):
+                        c_a.submit_dpbin(la_hon["lease_id"], la_hon["lease_token"], 2, raw_off, steps_delta=10)
+                    with c_a._lock:
+                        self.assertTrue(c_a.workers["public:async-cheater"]["banned"])
+
+                    # CLI `leaderboard` subcommand outputs valid JSON
+                    buf_out = io.StringIO()
+                    with mock.patch.object(c131, "CoordinatorClient", return_value=c131.CoordinatorClient(url_a, transport=tx_a, allow_insecure_http=True)), \
+                         mock.patch.object(sys, "stdout", buf_out):
+                        rc_lb = c131.main(["leaderboard", "--coordinator", url_a, "--limit", "5", "--allow-insecure-http"])
+                    self.assertEqual(rc_lb, 0)
+                    parsed_cli_lb = json.loads(buf_out.getvalue())
+                    self.assertIn("teams", parsed_cli_lb)
+                    self.assertIn("workers", parsed_cli_lb)
+                finally:
+                    srv_a.shutdown()
+                    srv_a.server_close()
+                    thr_a.join(timeout=5)
+
+            # 5. Legacy pre-leaderboard coordinator_state.json loads cleanly
+            leg_dir = td_p / "legacy_state"
+            with c131.CoordinatorState(leg_dir, w=w, auth_token="tok-leg", allow_public_workers=True) as c_l1:
+                ll = c_l1.acquire_lease("legacy-w", requested_seeds=10, bearer_token="tok-leg")["lease"]
+                dp_l = _find_first_real_dp(ll["seed_lo"], std_tbl, w=w)
+                c_l1.submit_dpbin(ll["lease_id"], ll["lease_token"], 1, c131.pack_dpbin_record(dp_l), steps_delta=10)
+            st_doc = json.loads((leg_dir / "coordinator_state.json").read_text(encoding="utf-8"))
+            for k_rm in ("teams", "started_at", "recent_dp_buckets", "recent_dp_events", "dp_rec_spans"):
+                st_doc.pop(k_rm, None)
+            for wv in st_doc.get("workers", {}).values():
+                wv.pop("team", None)
+                wv.pop("team_dps", None)
+            (leg_dir / "coordinator_state.json").write_text(json.dumps(st_doc), encoding="utf-8")
+            with c131.CoordinatorState(leg_dir, w=w, auth_token="tok-leg", allow_public_workers=True) as c_l2:
+                lb_leg = c_l2.get_leaderboard(limit=10)
+                self.assertEqual(lb_leg["total_verified_dps"], 1)
+                self.assertEqual(lb_leg["workers"][0]["handle"], "legacy-w")
+                self.assertIsNone(lb_leg["workers"][0]["team"])
 
 
 if __name__ == "__main__":
