@@ -817,6 +817,9 @@
           }
         } else if (state.joinTab === "vast") {
           cmd =
+            `# 1. Find cheapest verified Blackwell/Ada offers (copy an ID from the output):\n` +
+            `vastai search offers "gpu_name in [RTX_5090,RTX_5080,RTX_5070_Ti,RTX_5070,RTX_4090] cuda_vers>=12.8 verified=true rentable=true" -o dph_total --limit 10\n\n` +
+            `# 2. Launch worker on <OFFER_ID> (add --bid_price <$/hr> for interruptible spot):\n` +
             `vastai create instance <OFFER_ID> \\\n` +
             `  --image ghcr.io/gevermann/eccp131-worker:latest \\\n` +
             `  --disk 10 \\\n` +
@@ -825,7 +828,7 @@
             ["Image Path/Tag", "ghcr.io/gevermann/eccp131-worker:latest"],
             ["Launch Mode", "Docker Entrypoint (NOT SSH or Jupyter)"],
             ["Docker Entrypoint Args", workerArgs],
-            ["Disk & Offer Filter", "10 GB disk · CUDA >= 12.8 (driver R570+)"]
+            ["Recommended GPUs", "RTX 5070 Ti / 5090 / 5080 / 5070 / 4090 · CUDA >= 12.8 (10 GB disk)"]
           ]);
           note = "Omit --ssh/--jupyter so Vast runs our built-in non-root ENTRYPOINT directly (--args must be last). Auto-selects B=12 on Blackwell, B=16 on Ada; optionally append --min-raw-bps 12.5 for RTX 5070 Ti/5080/5090 fleets (exits 78 if throttled).";
         } else if (state.joinTab === "runpod") {
@@ -834,7 +837,7 @@
             ["Container Image", "ghcr.io/gevermann/eccp131-worker:latest"],
             ["Docker Entrypoint", "Leave blank (uses built-in worker entrypoint)"],
             ["Container Start Args", workerArgs],
-            ["Disk & GPU Filter", "10 GB container disk · CUDA >= 12.8 (driver R570+)"]
+            ["Recommended GPUs", "RTX 5090 / 5080 / 5070 Ti / 4090 · CUDA >= 12.8 (10 GB disk)"]
           ]);
           note = "Paste the args above into Container Start Command / Args. Auto-selects B=12 on Blackwell, B=16 on Ada; check Pod Logs to verify live throughput.";
         } else {
