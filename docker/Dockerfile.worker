@@ -1,7 +1,7 @@
 # Multi-architecture linux/amd64 CUDA worker image for Certicom ECCp-131 distributed search.
-# Compiles a portable fatbin covering Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90),
-# and Blackwell (sm_100/120 + compute_120 PTX) into a minimal CUDA base image (~200 MB)
-# for fast pulls on Vast.ai, RunPod, Linux workstations, and Windows 11 WSL2.
+# Compiles a portable fatbin covering Pascal (sm_61), Volta (sm_70), Turing (sm_75),
+# Ampere (sm_80/86), Ada (sm_89), Hopper (sm_90), and Blackwell (sm_100/120 + compute_120 PTX)
+# into a minimal CUDA base image (~200 MB) for fast pulls on Vast.ai, RunPod, Linux, and WSL2.
 #
 # Defaults to CUDA 12.8.1 (Ubuntu 24.04) so contributors on any NVIDIA driver R570..R620+
 # can run without driver mismatches. To build on CUDA 13.3 (requires host driver R580+/R610+):
@@ -27,13 +27,16 @@ COPY Makefile ./
 COPY native/ native/
 
 # Ensure C/C++ toolchain & make exist, clean any stale objects, and compile portable
-# generic C11 libraries (no host -march=native) + 7-target CUDA fatbin (sm_80..sm_120 + PTX).
+# generic C11 libraries (no host -march=native) + multi-arch CUDA fatbin
+# (10 targets on CUDA 12.8: sm_61..sm_120 + PTX; 8 targets on CUDA 13+: sm_75..sm_120 + PTX).
 RUN (command -v make >/dev/null 2>&1 && command -v cc >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1) \
     || (apt-get update -qq && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*) \
     && make clean \
     && make cuda-fatbin ARCH_FLAGS=""
 
 FROM ${CUDA_RUNTIME_IMAGE} AS runtime
+
+ARG BUILD_VERSION=docker
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -53,6 +56,7 @@ WORKDIR /app
 # before .py files so Python-only releases reuse the ~15 MB native layer on docker pull.
 COPY --from=builder /src/native/libeccp131_cuda.so /src/native/libeccp131_cpu_replay.so /src/native/libeccp131_radix_store.so ./native/
 COPY eccp131_solver.py eccp131_cluster.py ./
+RUN printf '%s\n' "${BUILD_VERSION}" > /app/BUILD_VERSION
 
 USER worker
 

@@ -38,7 +38,9 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import queue
+import re
 import secrets
 import signal
 import socket
@@ -1811,6 +1813,58 @@ class _UntrustedLeaseSeedTracker:
         return out
 
 
+_ANSI_ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
+def _clean_telemetry_str(val: str, max_len: int) -> str:
+    stripped = _ANSI_ESC_RE.sub("", val)
+    return "".join(ch for ch in stripped if 0x20 <= ord(ch) <= 0x7E).strip()[:max_len]
+
+
+def _worker_build_version() -> str:
+    """Return embedded binary build version (from ECCP131_BUILD_VERSION or BUILD_VERSION),
+    or 'source' when running directly from a source checkout."""
+    ver = (os.environ.get("ECCP131_BUILD_VERSION") or "").strip()
+    if not ver:
+        vfile = solver_mod.ROOT_DIR / "BUILD_VERSION"
+        if vfile.is_file():
+            try:
+                with vfile.open("rb") as fh:
+                    ver = fh.read(256).decode("utf-8", errors="ignore").strip()
+            except OSError:
+                ver = ""
+    return _clean_telemetry_str(ver or "source", 64) or "source"
+
+
+def _sanitize_gpu_info(gpu_info: object) -> dict:
+    """Validate and sanitize worker-reported hardware metadata before persisting."""
+    if not isinstance(gpu_info, dict):
+        return {}
+    out: dict = {}
+    for k, max_len in (
+        ("device_name", 128),
+        ("backend", 16),
+        ("platform", 64),
+        ("worker_version", 64),
+    ):
+        v = gpu_info.get(k)
+        if isinstance(v, str):
+            clean = _clean_telemetry_str(v, max_len)
+            if clean:
+                out[k] = clean
+    if type(gpu_info.get("is_warpspec")) is bool:
+        out["is_warpspec"] = gpu_info["is_warpspec"]
+    for k, lo, hi in (
+        ("device_id", 0, 1024),
+        ("total_walks", 0, 100_000_000),
+        ("compute_cap", 1, 999),
+    ):
+        v = gpu_info.get(k)
+        if type(v) is int and lo <= v <= hi:
+            out[k] = v
+    return out
+
+
 class CoordinatorState:
     """Thread-safe campaign lease coordinator, two-tier spot-audit verifier, and RadixDpStore owner."""
 
@@ -2028,8 +2082,18 @@ class CoordinatorState:
             raise ValueError(f"Coordinator state config mismatch in {self.state_path}")
         self.next_seed = max(self.next_seed, int(doc["next_seed"]))
         self.reclaimed_ranges = [[int(a), int(b)] for a, b in doc.get("reclaimed_ranges", []) if int(a) < int(b)]
-        self.leases = dict(doc.get("leases", {}))
-        self.workers = dict(doc.get("workers", {}))
+        raw_leases = doc.get("leases", {})
+        self.leases = (
+            {k: v for k, v in raw_leases.items() if isinstance(k, str) and isinstance(v, dict)}
+            if isinstance(raw_leases, dict)
+            else {}
+        )
+        raw_workers = doc.get("workers", {})
+        self.workers = (
+            {k: v for k, v in raw_workers.items() if isinstance(k, str) and isinstance(v, dict)}
+            if isinstance(raw_workers, dict)
+            else {}
+        )
         raw_teams = doc.get("teams", {})
         self.teams = (
             {k: v for k, v in raw_teams.items() if isinstance(k, str) and isinstance(v, dict)}
@@ -2789,11 +2853,9 @@ class CoordinatorState:
                     wrec["team_dps"] = {}
                 wrec["last_seen"] = now
 
-            safe_gpu = {}
-            if isinstance(gpu_info, dict):
-                for k in ("device_name", "device_id", "total_walks", "is_warpspec", "backend"):
-                    if k in gpu_info and isinstance(gpu_info[k], (str, int, bool)):
-                        safe_gpu[k] = str(gpu_info[k])[:128] if isinstance(gpu_info[k], str) else gpu_info[k]
+            safe_gpu = _sanitize_gpu_info(gpu_info)
+            if safe_gpu:
+                wrec["last_gpu_info"] = dict(safe_gpu)
 
             lease_doc = {
                 "lease_id": lease_id,
@@ -3332,13 +3394,144 @@ class CoordinatorState:
                 "expires_at": float(info["expires_at"]),
             }
 
+    def _build_hardware_summary_unlocked(
+        self, max_profiles: int = 32, max_untrusted_zero_dp_profiles: int = 8
+    ) -> tuple[int, list[dict]]:
+        """Single-pass aggregation of active leases and privacy-safe hardware statistics
+        (GPU model, backend, OS/arch, compute cap) across non-banned workers.
+
+        Returns ``(active_leases_total, hardware_summary)``. Sanitizes legacy/persisted
+        metadata defensively and caps untrusted zero-DP profiles so a single public IP
+        cannot spam or evict verified/trusted hardware profiles."""
+
+        def _profile_key(g: dict) -> tuple[str, str, str, int | None, bool | None]:
+            dev = g.get("device_name") or "unknown"
+            be = g.get("backend") or "unknown"
+            plat = g.get("platform") or "unknown"
+            cc = g.get("compute_cap")
+            cc_v = cc if type(cc) is int else None
+            ws = g.get("is_warpspec")
+            ws_v = ws if type(ws) is bool else None
+            return (dev, be, plat, cc_v, ws_v)
+
+        agg: dict[tuple[str, str, str, int | None, bool | None], dict] = {}
+        profile_wkeys: dict[tuple[str, str, str, int | None, bool | None], set[str]] = {}
+        profile_trusted: dict[tuple[str, str, str, int | None, bool | None], bool] = {}
+
+        def _slot(pk: tuple[str, str, str, int | None, bool | None]) -> dict:
+            rec = agg.get(pk)
+            if rec is None:
+                rec = {
+                    "device_name": pk[0],
+                    "backend": pk[1],
+                    "platform": pk[2],
+                    "compute_cap": pk[3],
+                    "is_warpspec": pk[4],
+                    "workers": 0,
+                    "active_leases": 0,
+                    "dps_accepted": 0,
+                }
+                agg[pk] = rec
+                profile_wkeys[pk] = set()
+                profile_trusted[pk] = False
+            return rec
+
+        # Single pass over self.leases: count active leases, track most recent sanitized
+        # lease gpu_info per worker (backwards-compat fallback), and bucket active leases.
+        active_leases_total = 0
+        lease_gpu_by_wkey: dict[str, tuple[float, dict]] = {}
+        for ldoc in self.leases.values():
+            if not isinstance(ldoc, dict):
+                continue
+            is_active = ldoc.get("status") == "active"
+            if is_active:
+                active_leases_total += 1
+            wk = ldoc.get("worker_key")
+            if not isinstance(wk, str):
+                continue
+            g_clean = _sanitize_gpu_info(ldoc.get("gpu_info"))
+            if g_clean:
+                raw_upd = ldoc.get("updated_at", 0.0)
+                upd = 0.0
+                if isinstance(raw_upd, (int, float)) and not isinstance(raw_upd, bool):
+                    f_upd = float(raw_upd)
+                    if math.isfinite(f_upd):
+                        upd = f_upd
+                prev = lease_gpu_by_wkey.get(wk)
+                if prev is None or upd >= prev[0]:
+                    lease_gpu_by_wkey[wk] = (upd, g_clean)
+            if not is_active:
+                continue
+            wrec = self.workers.get(wk)
+            if isinstance(wrec, dict) and wrec.get("banned", False):
+                continue
+            if not g_clean and isinstance(wrec, dict):
+                g_clean = _sanitize_gpu_info(wrec.get("last_gpu_info"))
+            pk = _profile_key(g_clean)
+            _slot(pk)["active_leases"] += 1
+            profile_wkeys[pk].add(wk)
+            if bool(ldoc.get("trusted", False)) or (isinstance(wrec, dict) and bool(wrec.get("trusted", False))):
+                profile_trusted[pk] = True
+
+        # Credit verified DPs and worker counts across non-banned workers with dps_accepted > 0.
+        # Active zero-DP workers are already accurately counted in profile_wkeys above.
+        for wk, wrec in self.workers.items():
+            if not isinstance(wk, str) or not isinstance(wrec, dict):
+                continue
+            if wrec.get("banned", False):
+                continue
+            raw_dps = wrec.get("dps_accepted", 0)
+            dps_w = raw_dps if type(raw_dps) is int and raw_dps > 0 else 0
+            if dps_w <= 0:
+                continue
+            g_clean = _sanitize_gpu_info(wrec.get("last_gpu_info"))
+            if not g_clean:
+                fb = lease_gpu_by_wkey.get(wk)
+                g_clean = fb[1] if fb is not None else {}
+            pk = _profile_key(g_clean)
+            s = _slot(pk)
+            s["dps_accepted"] += dps_w
+            profile_wkeys[pk].add(wk)
+            if bool(wrec.get("trusted", False)):
+                profile_trusted[pk] = True
+
+        verified_or_trusted: list[dict] = []
+        untrusted_zero_dp: list[dict] = []
+        for pk, rec in agg.items():
+            rec["workers"] = len(profile_wkeys[pk])
+            if rec["dps_accepted"] <= 0 and rec["active_leases"] <= 0:
+                continue
+            if rec["dps_accepted"] > 0 or profile_trusted[pk]:
+                verified_or_trusted.append(rec)
+            else:
+                untrusted_zero_dp.append(rec)
+
+        sort_key = lambda r: (
+            -r["dps_accepted"],
+            -r["active_leases"],
+            -r["workers"],
+            r["device_name"],
+            r["backend"],
+            r["platform"],
+            r["compute_cap"] is None,
+            -(r["compute_cap"] or 0),
+            r["is_warpspec"] is None,
+            not bool(r["is_warpspec"]),
+        )
+        verified_or_trusted.sort(key=sort_key)
+        untrusted_zero_dp.sort(key=sort_key)
+        rem_slots = max(0, max_profiles - len(verified_or_trusted))
+        untrusted_budget = min(rem_slots, max_untrusted_zero_dp_profiles)
+        combined = verified_or_trusted[:max_profiles] + untrusted_zero_dp[:untrusted_budget]
+        return active_leases_total, combined
+
     def get_status(self, bearer_token: str | None = None) -> dict:
         _, is_admin = self.check_bearer_auth(bearer_token)
         now = time.time()
         with self._lock:
             self._reap_expired_leases_unlocked(now)
-            active_leases = sum(1 for v in self.leases.values() if v.get("status") == "active")
-            banned_workers = sum(1 for w in self.workers.values() if w.get("banned", False))
+            active_leases, hw_summary = self._build_hardware_summary_unlocked()
+            banned_workers = sum(1 for w in self.workers.values() if isinstance(w, dict) and w.get("banned", False))
             reclaimed_seeds = sum(hi - lo for lo, hi in self.reclaimed_ranges)
             status = {
                 "campaign": self._campaign_descriptor(),
@@ -3355,6 +3548,7 @@ class CoordinatorState:
                 "audits_failed": self.total_audits_failed,
                 "pending_async_audits": self._pending_async_audits,
                 "public_workers_enabled": self.allow_public_workers,
+                "hardware_summary": hw_summary,
             }
             if is_admin and self.store.solution is not None:
                 status["solution_hex"] = hex(self.store.solution)
@@ -5156,6 +5350,7 @@ def check_spot_gpu_health(
             "device_id": device_id,
             "device_name": "",
             "is_warpspec": False,
+            "compute_cap": None,
             "power_limit_watts": None,
             "measured_raw_bps": None,
             "batch_per_thread": batch_per_thread,
@@ -5200,6 +5395,7 @@ def check_spot_gpu_health(
             "device_id": device_id,
             "device_name": "",
             "is_warpspec": False,
+            "compute_cap": None,
             "power_limit_watts": pwr_limit,
             "measured_raw_bps": None,
             "batch_per_thread": batch_per_thread,
@@ -5263,11 +5459,20 @@ def check_spot_gpu_health(
                             res_threads = rt
                     except Exception:
                         pass
+            compute_cap = None
+            if resolved_backend == "cuda" and s_lib is not None and hasattr(s_lib, "eccp131_cuda_device_compute_cap"):
+                try:
+                    cc_val = int(s_lib.eccp131_cuda_device_compute_cap(device_id))
+                    if cc_val > 0:
+                        compute_cap = cc_val
+                except Exception:
+                    pass
             info = {
                 "backend": resolved_backend,
                 "device_id": s.device_id,
                 "device_name": s.device_name,
                 "is_warpspec": s.is_warpspec,
+                "compute_cap": compute_cap,
                 "power_limit_watts": pwr_limit,
                 "measured_raw_bps": None,
                 "batch_per_thread": res_batch,
@@ -5418,6 +5623,7 @@ class DistributedLeaseWorker:
         self._resolved_backend: str | None = None if backend == "auto" else backend
         self._gpu_device_name: str | None = None
         self._gpu_is_warpspec: bool | None = None
+        self._gpu_compute_cap: int | None = None
         self.batch_per_thread = batch_per_thread
         self.num_threads = num_threads
         self._resolved_batch_per_thread = batch_per_thread
@@ -5530,13 +5736,19 @@ class DistributedLeaseWorker:
                         campaign["max_untrusted_lease_seeds"] >= 1):
                     req_seeds = min(req_seeds, int(campaign["max_untrusted_lease_seeds"]))
 
-        gpu_info: dict = {"device_id": self.device_id}
+        gpu_info: dict = {
+            "device_id": self.device_id,
+            "platform": f"{sys.platform}/{platform.machine()}"[:64],
+            "worker_version": _worker_build_version(),
+        }
         if self._resolved_backend is not None:
             gpu_info["backend"] = self._resolved_backend
         if self._gpu_device_name is not None:
             gpu_info["device_name"] = self._gpu_device_name
         if self._gpu_is_warpspec is not None:
             gpu_info["is_warpspec"] = self._gpu_is_warpspec
+        if self._gpu_compute_cap is not None:
+            gpu_info["compute_cap"] = self._gpu_compute_cap
         if self._resolved_num_threads is not None and self._resolved_batch_per_thread is not None:
             gpu_info["total_walks"] = self._resolved_num_threads * self._resolved_batch_per_thread
 
@@ -5860,11 +6072,17 @@ class DistributedLeaseWorker:
                 self._gpu_device_name = str(health["device_name"])[:128]
             if isinstance(health.get("is_warpspec"), bool):
                 self._gpu_is_warpspec = health["is_warpspec"]
+            if type(health.get("compute_cap")) is int and health["compute_cap"] > 0:
+                self._gpu_compute_cap = health["compute_cap"]
             if not health.get("stopped") and not self._stop_event.is_set():
                 dev_nm = _sanitize_log_text(self._gpu_device_name or f"{backend_label} GPU")
                 extras: list[str] = []
                 if self._gpu_is_warpspec:
                     extras.append("WarpSpec")
+                elif resolved_backend == "cuda" and self._gpu_is_warpspec is False:
+                    extras.append("General")
+                if self._gpu_compute_cap is not None:
+                    extras.append(f"sm_{self._gpu_compute_cap}")
                 if health.get("power_limit_watts") is not None:
                     extras.append(f"power={health['power_limit_watts']:.0f}W")
                 if health.get("measured_raw_bps") is not None:
