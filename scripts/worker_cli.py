@@ -58,6 +58,8 @@ def _probe_runtime_info() -> dict[str, object]:
         "cuda_devices": 0,
         "metal_abi": None,
         "metal_devices": 0,
+        "vulkan_abi": None,
+        "vulkan_devices": 0,
     }
     try:
         cpu = s131.load_eccp131_cpu_replay_lib()
@@ -89,6 +91,14 @@ def _probe_runtime_info() -> dict[str, object]:
                 info["cuda_devices"] = max(0, int(clib.eccp131_cuda_device_count()))
             except Exception as exc:
                 info["cuda_error"] = str(exc)
+
+    if s131.native_lib_path("eccp131_vulkan").exists():
+        try:
+            vlib = s131.load_eccp131_vulkan_lib()
+            info["vulkan_abi"] = int(vlib.eccp131_vulkan_abi_version())
+            info["vulkan_devices"] = max(0, int(vlib.eccp131_vulkan_device_count()))
+        except Exception as exc:
+            info["vulkan_error"] = str(exc)
     return info
 
 
@@ -129,9 +139,10 @@ def main(argv: list[str] | None = None) -> int:
             f"eccp131-worker {info['version']} ({info['platform']}) | "
             f"cpu_abi={info['cpu_replay_abi']} radix_abi={info['radix_store_abi']} "
             f"cuda_abi={info['cuda_abi']} (gpus={info['cuda_devices']}) "
-            f"metal_abi={info['metal_abi']} (gpus={info['metal_devices']})"
+            f"metal_abi={info['metal_abi']} (gpus={info['metal_devices']}) "
+            f"vulkan_abi={info['vulkan_abi']} (gpus={info['vulkan_devices']})"
         )
-        for k in ("cpu_replay_error", "radix_store_error", "cuda_error", "metal_error"):
+        for k in ("cpu_replay_error", "radix_store_error", "cuda_error", "metal_error", "vulkan_error"):
             if k in info:
                 print(f"  warning: {k}: {info[k]}", file=sys.stderr)
         return 0

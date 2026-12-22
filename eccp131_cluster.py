@@ -5076,7 +5076,8 @@ class SpotGpuHealthError(RuntimeError):
 
 
 EXIT_CODE_GPU_HEALTH_FAILED = 78  # EX_CONFIG: fail-fast exit code for spot fleet orchestrators
-VALID_GPU_BACKENDS = ("auto", "cuda", "metal")
+VALID_GPU_BACKENDS = ("auto", "cuda", "metal", "vulkan")
+_BACKEND_LABELS = {"cuda": "CUDA", "metal": "Metal", "vulkan": "Vulkan"}
 DEFAULT_STATUS_INTERVAL_SEC = 30.0
 
 
@@ -5174,6 +5175,8 @@ def resolve_gpu_backend(backend: str = "auto") -> str:
         return "cuda"
     if solver_mod.eccp131_metal_device_count() > 0:
         return "metal"
+    if solver_mod.eccp131_vulkan_device_count() > 0:
+        return "vulkan"
     return "metal" if sys.platform == "darwin" else "cuda"
 
 
@@ -5181,6 +5184,8 @@ def gpu_device_count_for_backend(backend: str) -> int:
     resolved = resolve_gpu_backend(backend)
     if resolved == "metal":
         return solver_mod.eccp131_metal_device_count()
+    if resolved == "vulkan":
+        return solver_mod.eccp131_vulkan_device_count()
     return solver_mod.eccp131_cuda_device_count()
 
 
@@ -5362,7 +5367,7 @@ def check_spot_gpu_health(
     if min_power_limit_watts is not None:
         if resolved_backend != "cuda":
             raise SpotGpuHealthError(
-                "--min-power-limit-watts requires CUDA nvidia-smi and is not supported on Metal backend"
+                f"--min-power-limit-watts requires CUDA nvidia-smi and is not supported on {_BACKEND_LABELS[resolved_backend]} backend"
             )
         smi_target = _resolve_nvidia_smi_target(device_id)
         smi_env = solver_mod._sanitized_external_env()
@@ -5409,6 +5414,11 @@ def check_spot_gpu_health(
         n_thr, b_thr = 64, 16
         sample_slots = (0, 1, 31, 32, 63, 64 * 7 + 17, 64 * 8, 64 * 15 + 63)
         backend_label = "Metal"
+    elif resolved_backend == "vulkan":
+        solver_cls = solver_mod.EccP131VulkanSolver
+        n_thr, b_thr = 64, 16
+        sample_slots = (0, 1, 31, 32, 63, 64 * 7 + 17, 64 * 8, 64 * 15 + 63)
+        backend_label = "Vulkan"
     else:
         solver_cls = solver_mod.EccP131CudaSolver
         n_thr, b_thr = 480, 12  # Full 1-CTA 15+1 WarpSpec configuration (5,760 walks)
@@ -5443,6 +5453,8 @@ def check_spot_gpu_health(
                     try:
                         if resolved_backend == "metal":
                             res_batch = solver_mod.eccp131_metal_recommended_batch_for_device(device_id=device_id, lib=s_lib)
+                        elif resolved_backend == "vulkan":
+                            res_batch = solver_mod.eccp131_vulkan_recommended_batch_for_device(device_id=device_id, lib=s_lib)
                         else:
                             res_batch = solver_mod.eccp131_cuda_recommended_batch_for_device(device_id=device_id, lib=s_lib)
                     except Exception:
@@ -5450,7 +5462,11 @@ def check_spot_gpu_health(
                 rec_thr_attr = (
                     "eccp131_metal_recommended_threads_for_device"
                     if resolved_backend == "metal"
-                    else "eccp131_cuda_recommended_threads_for_device"
+                    else (
+                        "eccp131_vulkan_recommended_threads_for_device"
+                        if resolved_backend == "vulkan"
+                        else "eccp131_cuda_recommended_threads_for_device"
+                    )
                 )
                 if res_threads is None and hasattr(s_lib, rec_thr_attr):
                     try:
@@ -5714,8 +5730,12 @@ class DistributedLeaseWorker:
         if self.lease_seeds is not None:
             req_seeds = self.lease_seeds
         else:
-            default_thr = 16384 if self._resolved_backend == "metal" else 81600
-            default_b = 32 if self._resolved_backend == "metal" else solver_mod.ADA_SM89_BATCH_PER_THREAD
+            default_thr = 16384 if self._resolved_backend in ("metal", "vulkan") else 81600
+            default_b = (
+                32
+                if self._resolved_backend == "metal"
+                else (16 if self._resolved_backend == "vulkan" else solver_mod.ADA_SM89_BATCH_PER_THREAD)
+            )
             est_thr = (
                 self._resolved_num_threads
                 if self._resolved_num_threads is not None
@@ -5950,11 +5970,12 @@ class DistributedLeaseWorker:
                 init_walks=init_walks,
                 device_id=self.device_id,
             )
-        solver_cls = (
-            solver_mod.EccP131MetalSolver
-            if self._resolved_backend == "metal"
-            else solver_mod.EccP131CudaSolver
-        )
+        if self._resolved_backend == "metal":
+            solver_cls = solver_mod.EccP131MetalSolver
+        elif self._resolved_backend == "vulkan":
+            solver_cls = solver_mod.EccP131VulkanSolver
+        else:
+            solver_cls = solver_mod.EccP131CudaSolver
         return solver_cls(
             w=w,
             num_threads=self.num_threads,
@@ -6044,7 +6065,7 @@ class DistributedLeaseWorker:
         if self.engine_factory is None:
             resolved_backend = resolve_gpu_backend(self.backend)
             self._resolved_backend = resolved_backend
-            backend_label = "Metal" if resolved_backend == "metal" else "CUDA"
+            backend_label = _BACKEND_LABELS[resolved_backend]
             self._log(
                 f"Connected to {safe_url} | w={int(campaign['w'])} | "
                 f"worker={_sanitize_log_text(self.worker_id)}{team_part} | "
@@ -6435,7 +6456,7 @@ def parse_gpu_targets(gpus_spec: str, backend: str = "auto") -> list[int]:
             if n <= 0:
                 if backend == "auto":
                     raise RuntimeError(
-                        "No CUDA or Metal GPU devices detected (`--gpus all`). "
+                        "No CUDA, Metal, or Vulkan GPU devices detected (`--gpus all`). "
                         "On macOS, run `make` to build native/libeccp131_metal.dylib."
                     )
                 raise RuntimeError(
@@ -6443,12 +6464,20 @@ def parse_gpu_targets(gpus_spec: str, backend: str = "auto") -> list[int]:
                     "On macOS, run `make` to build native/libeccp131_metal.dylib."
                 )
             return list(range(n))
+        if resolved == "vulkan":
+            n = solver_mod.eccp131_vulkan_device_count()
+            if n <= 0:
+                raise RuntimeError(
+                    "No Vulkan GPU devices detected (`--gpus all`). "
+                    "Ensure up-to-date GPU graphics drivers (AMD Adrenalin / Intel / Vulkan 1.1+) are installed."
+                )
+            return list(range(n))
         n = solver_mod.eccp131_cuda_device_count()
         if n <= 0:
             if backend == "auto":
                 raise RuntimeError(
-                    "No CUDA or Metal GPU devices detected (`--gpus all`). "
-                    "On macOS, run `make` to build native/libeccp131_metal.dylib."
+                    "No CUDA, Metal, or Vulkan GPU devices detected (`--gpus all`). "
+                    "Ensure NVIDIA CUDA or AMD/Intel Vulkan 1.1+ graphics drivers are installed."
                 )
             raise RuntimeError("No CUDA devices detected (`--gpus all`)")
         return list(range(n))
@@ -6469,7 +6498,8 @@ def parse_gpu_targets(gpus_spec: str, backend: str = "auto") -> list[int]:
 
 def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     req_backend = getattr(args, "backend", "auto")
-    resolved_backend = resolve_gpu_backend(req_backend)
+    if not isinstance(req_backend, str) or req_backend not in VALID_GPU_BACKENDS:
+        raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {req_backend!r}")
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
     # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
     raw_status_interval = getattr(args, "status_interval_sec", DEFAULT_STATUS_INTERVAL_SEC)
@@ -6487,6 +6517,7 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         worker_id=args.worker_id,
         team=getattr(args, "team", None),
     )
+    resolved_backend = resolve_gpu_backend(req_backend)
     eff_status_interval_sec = (
         DEFAULT_STATUS_INTERVAL_SEC
         if status_sec_val is None
@@ -6495,9 +6526,21 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     spec = args.gpus.strip().lower()
     explicit_ids = None if spec == "all" else parse_gpu_targets(args.gpus, backend=resolved_backend)
     dev_cnt = gpu_device_count_for_backend(resolved_backend)
-    backend_label = "Metal" if resolved_backend == "metal" else "CUDA"
+    backend_label = _BACKEND_LABELS[resolved_backend]
     if dev_cnt <= 0:
-        hint = " (run `make` to build native/libeccp131_metal.dylib)" if resolved_backend == "metal" else ""
+        if req_backend == "auto" and sys.platform != "darwin":
+            print(
+                "[eccp131] GPU health check failed: No CUDA or Vulkan GPU devices detected "
+                "(install current NVIDIA or AMD/Intel Vulkan 1.1+ graphics drivers)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return EXIT_CODE_GPU_HEALTH_FAILED
+        hint = (
+            " (run `make` to build native/libeccp131_metal.dylib)"
+            if resolved_backend == "metal"
+            else (" (ensure Vulkan 1.1+ GPU graphics drivers are installed)" if resolved_backend == "vulkan" else "")
+        )
         print(
             f"[eccp131] GPU health check failed: No {backend_label} GPU devices detected{hint}",
             file=sys.stderr,
@@ -6510,8 +6553,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             raise ValueError(f"Requested {backend_label} device {gid} out of range (only {dev_cnt} visible GPU(s))")
     if resolved_backend != "cuda" and args.min_power_limit_watts is not None:
         print(
-            "[eccp131] GPU health check failed: --min-power-limit-watts requires CUDA nvidia-smi "
-            "and is not supported on Metal backend",
+            f"[eccp131] GPU health check failed: --min-power-limit-watts requires CUDA nvidia-smi "
+            f"and is not supported on {backend_label} backend",
             file=sys.stderr,
             flush=True,
         )
@@ -6837,11 +6880,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Local directory for .dpbin spool and live GPU slot checkpoints (default: ~/.eccp131_worker)",
     )
     ap_w.add_argument("--gpus", default="all", help="Comma-separated GPU device IDs or 'all' (default: all)")
-    ap_w.add_argument("--backend", choices=VALID_GPU_BACKENDS, default="auto", help="GPU backend: auto (CUDA if available, else Apple Silicon Metal), cuda, or metal (default: auto)")
+    ap_w.add_argument("--backend", choices=VALID_GPU_BACKENDS, default="auto", help="GPU backend: auto (CUDA, else Apple Metal, else Vulkan for AMD/Intel), cuda, metal, or vulkan (default: auto)")
     ap_w.add_argument("--worker-id", default=None, help="Worker identifier prefix (default: <hostname>-gpu<id>)")
     ap_w.add_argument("--team", default=None, help="Optional team/sponsor handle for public leaderboard attribution (1..64 printable ASCII, no spaces)")
     ap_w.add_argument("--auth-token", default=None, help="Bearer token for private fleet authentication (or set ECCP131_AUTH_TOKEN)")
-    ap_w.add_argument("--batch-per-thread", type=int, default=None, help="Walks per GPU walker thread (default: auto by GPU arch — 12 on Blackwell sm_120, 16 on Ada sm_89, 32 on Apple Silicon Metal, 12 otherwise)")
+    ap_w.add_argument("--batch-per-thread", type=int, default=None, help="Walks per GPU walker thread (default: auto by GPU arch — 12 on Blackwell sm_120, 16 on Ada sm_89 / Vulkan, 32 on Apple Silicon Metal, 12 otherwise)")
     ap_w.add_argument("--num-threads", type=int, default=None, help="Override GPU walker thread count")
     ap_w.add_argument("--steps-per-call", type=int, default=DEFAULT_STEPS_PER_CALL, help=f"Steps per GPU launch batch (default: {DEFAULT_STEPS_PER_CALL})")
     ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")

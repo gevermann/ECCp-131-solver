@@ -380,8 +380,8 @@
         <h1>Certicom ECCp-131 Distributed Search</h1>
         <p class="subtitle">
           An open-source GPU crowdsourcing effort to solve a 29-year-old cryptographic puzzle from 1997 &mdash;
-          recovering one hidden 131-bit secret number on a prime elliptic curve. Volunteers donate NVIDIA CUDA
-          or Apple Silicon GPU time, and every submitted checkpoint is independently verified in C11.
+          recovering one hidden 131-bit secret number on a prime elliptic curve. Volunteers donate NVIDIA CUDA,
+          AMD / Intel Vulkan, or Apple Silicon GPU time, and every submitted checkpoint is independently verified in C11.
         </p>
       </div>
       <div class="status-wrap">
@@ -523,9 +523,9 @@
       <div class="section-title">
         <span>Join the Search in 30 Seconds</span>
         <div class="tabs">
-          <button id="join-windows" class="tab-btn active" type="button" aria-pressed="true">Windows (RTX)</button>
+          <button id="join-windows" class="tab-btn active" type="button" aria-pressed="true">Windows (NVIDIA / AMD)</button>
           <button id="join-macos" class="tab-btn" type="button" aria-pressed="false">macOS (Apple Silicon)</button>
-          <button id="join-linux" class="tab-btn" type="button" aria-pressed="false">Linux (CUDA)</button>
+          <button id="join-linux" class="tab-btn" type="button" aria-pressed="false">Linux (NVIDIA / AMD)</button>
           <button id="join-docker" class="tab-btn" type="button" aria-pressed="false">Docker</button>
           <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai</button>
           <button id="join-runpod" class="tab-btn" type="button" aria-pressed="false">RunPod</button>
@@ -1089,13 +1089,13 @@
             `  Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .\n` +
             `  .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs}\n` +
             `}`;
-          renderJoinSteps("Windows Pre-Built Binary (PowerShell — zero Python or CUDA Toolkit needed)", [
+          renderJoinSteps("Windows Pre-Built Binary (PowerShell — zero Python, CUDA, or Vulkan SDK needed)", [
             ["Direct Download", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
-            ["Requirements", "Windows 10/11 64-bit · NVIDIA GTX 10/16, RTX 20/30/40/50, or V100/T4/A100/H100/B200 · Driver 572.61+"],
+            ["Requirements", "Windows 10/11 64-bit · NVIDIA (GTX 10/16, RTX 20–50, Driver 572.61+) OR AMD Radeon (RX Vega / RX 5000–9000, Adrenalin) OR Intel Arc"],
             ["Verify / Benchmark", ".\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
             ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; re-run to resume automatically"]
           ]);
-          note = "Paste into Windows PowerShell (5.1 or 7+). Ships static CUDA 12.8 fatbin (sm_61..sm_120) — no Visual Studio, Python, or CUDA SDK install required. Built directly from public GitHub Actions; if Windows SmartScreen prompts on an unsigned binary, click More info → Run anyway or build from source.";
+          note = "Paste into Windows PowerShell (5.1 or 7+). Auto-detects NVIDIA CUDA (sm_61..sm_120) or AMD / Intel Vulkan 1.1 Compute with zero Python or SDK installs. Built directly from public GitHub Actions; if Windows SmartScreen prompts on an unsigned binary, click More info → Run anyway or build from source.";
         } else if (state.joinTab === "macos") {
           cmd =
             `curl -fsSL ${RELEASE_BASE}/eccp131-worker-macos-arm64.tar.gz | tar -xz && \\\n` +
@@ -1111,13 +1111,13 @@
           cmd =
             `curl -fsSL ${RELEASE_BASE}/eccp131-worker-linux-x86_64.tar.gz | tar -xz && \\\n` +
             `./eccp131-worker/eccp131-worker ${workerArgs}`;
-          renderJoinSteps("Linux x86_64 Pre-Built Binary (zero Python or CUDA Toolkit needed)", [
+          renderJoinSteps("Linux x86_64 Pre-Built Binary (zero Python, CUDA, or Vulkan SDK needed)", [
             ["Direct Download", `${RELEASE_BASE}/eccp131-worker-linux-x86_64.tar.gz`],
-            ["Requirements", "Linux x86_64 (glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch) · NVIDIA Driver R570+"],
+            ["Requirements", "Linux x86_64 (glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch) · NVIDIA Driver R570+ OR AMD/Intel Vulkan 1.1 (Mesa RADV/ANV)"],
             ["Verify / Benchmark", "./eccp131-worker/eccp131-worker --bench   (SHA256SUMS.txt on GitHub Releases)"],
             ["Stop / Resume", "Press Ctrl+C or SIGTERM to checkpoint cleanly to ~/.eccp131_worker"]
           ]);
-          note = "Standalone x86_64 binary with statically linked CUDA 12.8 runtime (sm_61..sm_120) and bundled CA roots — only the NVIDIA host driver (R570+) is required. Works on Ubuntu, Debian, Fedora, Arch, and Windows WSL2.";
+          note = "Standalone x86_64 binary with static CUDA 12.8 runtime (sm_61..sm_120), dynamic Vulkan 1.1 Compute for AMD/Intel GPUs, and bundled CA roots. Works on Ubuntu, Debian, Fedora, Arch, and Windows WSL2.";
         } else if (state.joinTab === "docker") {
           cmd =
             `docker run --gpus all --rm -v eccp131_work:/work \\\n` +
@@ -1161,7 +1161,7 @@
             `python3 -O -u eccp131_cluster.py worker \\\n` +
             `  --work-dir ~/.eccp131_worker ${workerArgs}`;
           renderJoinSteps("", null);
-          note = "Works out of the box on Apple Silicon Macs (M1–M6 via native Metal GPU, Command Line Tools only — no full Xcode required) and Linux NVIDIA GPUs (CUDA 12.8+ / 13.x). Auto-detects CUDA or Metal (--backend auto).";
+          note = "Works out of the box on Apple Silicon Macs (M1–M6 via native Metal GPU, Command Line Tools only), Linux NVIDIA GPUs (CUDA 12.8+ / 13.x), and Linux AMD / Intel GPUs (Vulkan 1.1 via standard Mesa/driver — zero Vulkan SDK needed). Auto-detects CUDA, Metal, or Vulkan (--backend auto).";
         }
         el("join-cmd").textContent = cmd;
         noteEl.textContent = note;

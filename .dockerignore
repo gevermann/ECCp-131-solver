@@ -6,3 +6,5 @@
 !native/eccp131_cuda.cu
 !native/eccp131_cpu_replay.c
 !native/eccp131_radix_store.c
+!native/eccp131_vulkan.c
+!native/eccp131_vulkan_spv.h

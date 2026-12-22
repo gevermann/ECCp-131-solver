@@ -281,6 +281,8 @@ class TestWorkerCliAndFrozenSupervisor(unittest.TestCase):
             self.assertIn("metal_abi=1", ver_out)
         if sys.platform != "darwin" and s131.native_lib_path("eccp131_cuda").is_file():
             self.assertIn("cuda_abi=11", ver_out)
+        if s131.native_lib_path("eccp131_vulkan").is_file():
+            self.assertIn("vulkan_abi=1", ver_out)
         self.assertEqual(err2.getvalue(), "")
 
         # Extra unexpected args on --version must fail with exit code 2
@@ -414,28 +416,82 @@ class TestWorkerCliAndFrozenSupervisor(unittest.TestCase):
             {
                 "CUDA_PATH": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8",
                 "CUDA_HOME": "/usr/local/cuda-12.8",
+                "VULKAN_SDK": "/opt/vulkan-sdk",
+                "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+                "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+                "VK_LAYER_PATH": "/opt/vulkan-sdk/layers",
+                "VK_LOADER_DEBUG": "all",
                 "ECCP131_BUILD_VERSION": "override-should-strip",
                 "DYLD_LIBRARY_PATH": "/opt/custom/lib",
                 "DYLD_FALLBACK_LIBRARY_PATH": "/opt/custom/fallback",
                 "PATH": os.pathsep.join([
                     "/usr/local/cuda/bin",
+                    "/opt/VulkanSDK/1.4/bin",
                     "/usr/bin",
                     r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin",
                 ]),
-                "LD_LIBRARY_PATH": "/usr/local/cuda/lib64:/usr/local/nvidia/lib64:/usr/lib",
+                "LD_LIBRARY_PATH": "/usr/local/cuda/lib64:/usr/local/nvidia/lib64:/opt/VulkanSDK/lib:/usr/lib",
             },
             clear=False,
         ):
             env = pkg_bin._sanitized_smoke_env()
             self.assertNotIn("CUDA_PATH", env)
             self.assertNotIn("CUDA_HOME", env)
+            self.assertNotIn("VULKAN_SDK", env)
+            self.assertNotIn("VK_ICD_FILENAMES", env)
+            self.assertNotIn("VK_DRIVER_FILES", env)
+            self.assertNotIn("VK_LAYER_PATH", env)
+            self.assertNotIn("VK_LOADER_DEBUG", env)
             self.assertNotIn("ECCP131_BUILD_VERSION", env)
             self.assertNotIn("DYLD_LIBRARY_PATH", env)
             self.assertNotIn("DYLD_FALLBACK_LIBRARY_PATH", env)
             path_val = env.get("PATH") or env.get("Path") or ""
             self.assertNotIn("cuda", path_val.lower())
+            self.assertNotIn("vulkansdk", path_val.lower())
             self.assertIn("/usr/bin", path_val)
             self.assertEqual(env.get("LD_LIBRARY_PATH"), "/usr/lib")
+
+    def test_strip_linux_system_cxx_libs_removes_libstdcxx_and_libgcc(self):
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "eccp131-worker"
+            internal = bundle / "_internal"
+            native = internal / "native"
+            native.mkdir(parents=True)
+            (internal / "libstdc++.so.6").write_bytes(b"elf")
+            (internal / "libgcc_s.so.1").write_bytes(b"elf")
+            (native / "libeccp131_vulkan.so").write_bytes(b"elf")
+            (native / "libeccp131_cuda.so").write_bytes(b"elf")
+            removed = pkg_bin._strip_linux_system_cxx_libs(bundle)
+            self.assertEqual(len(removed), 2)
+            self.assertFalse((internal / "libstdc++.so.6").exists())
+            self.assertFalse((internal / "libgcc_s.so.1").exists())
+            self.assertTrue((native / "libeccp131_vulkan.so").exists())
+            self.assertTrue((native / "libeccp131_cuda.so").exists())
+
+    def test_package_binary_target_spec_includes_vulkan_on_windows_and_linux(self):
+        with mock.patch.object(pkg_bin.sys, "platform", "win32"):
+            arch, files, abis, exe = pkg_bin._target_spec()
+            self.assertEqual(arch, "eccp131-worker-windows-x86_64.zip")
+            self.assertIn("eccp131_cuda.dll", files)
+            self.assertIn("eccp131_vulkan.dll", files)
+            self.assertEqual(abis, ["cuda_abi=11", "vulkan_abi=1"])
+            self.assertEqual(exe, "eccp131-worker.exe")
+        with mock.patch.object(pkg_bin.sys, "platform", "linux"), \
+             mock.patch.object(pkg_bin.platform, "machine", return_value="x86_64"):
+            arch, files, abis, exe = pkg_bin._target_spec()
+            self.assertEqual(arch, "eccp131-worker-linux-x86_64.tar.gz")
+            self.assertIn("libeccp131_cuda.so", files)
+            self.assertIn("libeccp131_vulkan.so", files)
+            self.assertEqual(abis, ["cuda_abi=11", "vulkan_abi=1"])
+            self.assertEqual(exe, "eccp131-worker")
+        with mock.patch.object(pkg_bin.sys, "platform", "darwin"), \
+             mock.patch.object(pkg_bin.platform, "machine", return_value="arm64"):
+            arch, files, abis, exe = pkg_bin._target_spec()
+            self.assertEqual(arch, "eccp131-worker-macos-arm64.tar.gz")
+            self.assertIn("libeccp131_metal.dylib", files)
+            self.assertNotIn("libeccp131_vulkan.dylib", files)
+            self.assertEqual(abis, ["metal_abi=1"])
+            self.assertEqual(exe, "eccp131-worker")
 
 
 class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
@@ -517,6 +573,14 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
         ):
             self.assertIn(gencode, makefile_txt)
             self.assertIn(gencode, wf_txt)
+
+        # Verify release workflow compiles and verifies Vulkan on both Windows and Linux
+        self.assertIn("eccp131_vulkan.dll", wf_txt)
+        self.assertIn("libeccp131_vulkan.so", wf_txt)
+        self.assertIn("vulkan_abi=1", wf_txt)
+        self.assertIn("lvp_icd", wf_txt)
+        self.assertIn("AMD Radeon", html)
+        self.assertIn("Vulkan 1.1", html)
 
         # Static preprocessor sanity on native/eccp131_cuda.cu (balanced #if/#endif, General kernel unguarded for sm_61+)
         cu_txt = (REPO_ROOT / "native" / "eccp131_cuda.cu").read_text(encoding="utf-8")

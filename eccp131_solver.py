@@ -1705,6 +1705,7 @@ class AsyncDpSink:
 
 _ECCP131_LIB = None
 _ECCP131_METAL_LIB = None
+_ECCP131_VULKAN_LIB = None
 
 
 def load_eccp131_cuda_lib():
@@ -2065,8 +2066,143 @@ def eccp131_metal_has_device() -> bool:
     return eccp131_metal_device_count() > 0
 
 
+def load_eccp131_vulkan_lib():
+    global _ECCP131_VULKAN_LIB
+    if _ECCP131_VULKAN_LIB is not None:
+        return _ECCP131_VULKAN_LIB
+    with _LIB_LOAD_LOCK:
+        if _ECCP131_VULKAN_LIB is None:
+            path = native_lib_path("eccp131_vulkan")
+            lib = _load_cdll(path)
+            try:
+                lib.eccp131_vulkan_abi_version.argtypes = []
+                lib.eccp131_vulkan_abi_version.restype = ctypes.c_uint32
+                lib.eccp131_vulkan_walk_config.argtypes = []
+                lib.eccp131_vulkan_walk_config.restype = ctypes.c_uint64
+                lib.eccp131_vulkan_params_size.argtypes = []
+                lib.eccp131_vulkan_params_size.restype = ctypes.c_uint32
+            except AttributeError as exc:
+                raise RuntimeError(f"{path.name} missing ABI symbols; run `make vulkan`") from exc
+            abi = lib.eccp131_vulkan_abi_version()
+            wcfg = lib.eccp131_vulkan_walk_config()
+            psz = lib.eccp131_vulkan_params_size()
+            if abi != 1 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
+                raise RuntimeError(
+                    f"{path.name} ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
+                    f"params_size={psz}; expected abi=1, walk_config={WALK_CONFIG_MAGIC:#x}, "
+                    f"params_size={ctypes.sizeof(EccP131Params)})"
+                )
+            lib.eccp131_vulkan_device_count.argtypes = []
+            lib.eccp131_vulkan_device_count.restype = ctypes.c_int
+            lib.eccp131_vulkan_has_device.argtypes = []
+            lib.eccp131_vulkan_has_device.restype = ctypes.c_int
+            lib.eccp131_vulkan_recommended_threads.argtypes = []
+            lib.eccp131_vulkan_recommended_threads.restype = ctypes.c_uint32
+            lib.eccp131_vulkan_recommended_threads_for_device.argtypes = [ctypes.c_int]
+            lib.eccp131_vulkan_recommended_threads_for_device.restype = ctypes.c_uint32
+            lib.eccp131_vulkan_recommended_batch.argtypes = []
+            lib.eccp131_vulkan_recommended_batch.restype = ctypes.c_uint32
+            lib.eccp131_vulkan_recommended_batch_for_device.argtypes = [ctypes.c_int]
+            lib.eccp131_vulkan_recommended_batch_for_device.restype = ctypes.c_uint32
+            lib.eccp131_vulkan_context_device_id.argtypes = [ctypes.c_void_p]
+            lib.eccp131_vulkan_context_device_id.restype = ctypes.c_int
+            lib.eccp131_vulkan_is_phase_aligned.argtypes = [ctypes.c_void_p]
+            lib.eccp131_vulkan_is_phase_aligned.restype = ctypes.c_int
+            lib.eccp131_vulkan_cycle_escapes.argtypes = [ctypes.c_void_p]
+            lib.eccp131_vulkan_cycle_escapes.restype = ctypes.c_uint64
+            lib.eccp131_vulkan_set_cycle_escapes.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            lib.eccp131_vulkan_set_cycle_escapes.restype = ctypes.c_int
+            lib.eccp131_vulkan_export_slots.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.eccp131_vulkan_export_slots.restype = ctypes.c_int
+            lib.eccp131_vulkan_import_slots.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            lib.eccp131_vulkan_import_slots.restype = ctypes.c_int
+            lib.eccp131_vulkan_create.argtypes = [
+                ctypes.POINTER(EccP131Params),
+                ctypes.POINTER(TableEntry131),
+            ]
+            lib.eccp131_vulkan_create.restype = ctypes.c_void_p
+            lib.eccp131_vulkan_create_on_device.argtypes = [
+                ctypes.POINTER(EccP131Params),
+                ctypes.POINTER(TableEntry131),
+                ctypes.c_int,
+            ]
+            lib.eccp131_vulkan_create_on_device.restype = ctypes.c_void_p
+            lib.eccp131_vulkan_set_slot.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint8, ctypes.c_uint8,
+            ]
+            lib.eccp131_vulkan_set_slot.restype = ctypes.c_int
+            lib.eccp131_vulkan_get_slot.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint8),
+            ]
+            lib.eccp131_vulkan_get_slot.restype = ctypes.c_int
+            lib.eccp131_vulkan_init_slots_batch.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(U160), ctypes.POINTER(U160),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.eccp131_vulkan_init_slots_batch.restype = ctypes.c_int
+            lib.eccp131_vulkan_events_ptr.argtypes = [ctypes.c_void_p]
+            lib.eccp131_vulkan_events_ptr.restype = ctypes.c_void_p
+            lib.eccp131_vulkan_device_name.argtypes = [ctypes.c_void_p]
+            lib.eccp131_vulkan_device_name.restype = ctypes.c_char_p
+            lib.eccp131_vulkan_run.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.eccp131_vulkan_run.restype = ctypes.c_uint64
+            lib.eccp131_vulkan_destroy.argtypes = [ctypes.c_void_p]
+            lib.eccp131_vulkan_destroy.restype = None
+            _ECCP131_VULKAN_LIB = lib
+        return _ECCP131_VULKAN_LIB
+
+
+def eccp131_vulkan_device_count() -> int:
+    if not native_lib_path("eccp131_vulkan").exists():
+        return 0
+    try:
+        lib = load_eccp131_vulkan_lib()
+    except OSError:
+        return 0
+    return max(0, int(lib.eccp131_vulkan_device_count()))
+
+
+def eccp131_vulkan_recommended_batch_for_device(device_id: int | None = None, lib=None) -> int:
+    if device_id is not None and (type(device_id) is not int or not (0 <= device_id <= INT32_MAX)):
+        raise ValueError(f"device_id must be None or an int in [0, {INT32_MAX}]")
+    if lib is None:
+        lib = load_eccp131_vulkan_lib()
+    c_dev = -1 if device_id is None else device_id
+    rec_b = int(lib.eccp131_vulkan_recommended_batch_for_device(c_dev))
+    if rec_b <= 0:
+        raise ValueError(f"Invalid or unavailable Vulkan device_id={device_id}")
+    return rec_b
+
+
+def eccp131_vulkan_has_device() -> bool:
+    return eccp131_vulkan_device_count() > 0
+
+
 class _EccP131GpuSolverBase:
-    """Shared GPU solver driver for CUDA and Apple Silicon Metal backends."""
+    """Shared GPU solver driver for CUDA, Apple Silicon Metal, and Vulkan 1.1 backends."""
 
     _abi_prefix: str = "eccp131_cuda"
     _backend_name: str = "CUDA"
@@ -3005,11 +3141,28 @@ class EccP131MetalSolver(_EccP131GpuSolverBase):
         return eccp131_metal_recommended_batch_for_device(device_id=device_id, lib=lib)
 
 
+class EccP131VulkanSolver(_EccP131GpuSolverBase):
+    """Portable Vulkan 1.1 Compute GPU solver for AMD/Intel/cross-vendor GPUs (100% bit-identical to CUDA)."""
+
+    _abi_prefix = "eccp131_vulkan"
+    _backend_name = "Vulkan"
+    _default_device_name = "Vulkan GPU"
+    _has_warpspec = False
+
+    @classmethod
+    def _load_backend_lib(cls):
+        return load_eccp131_vulkan_lib()
+
+    @classmethod
+    def _recommended_batch_for_device(cls, device_id: int | None, lib) -> int:
+        return eccp131_vulkan_recommended_batch_for_device(device_id=device_id, lib=lib)
+
+
 def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: float = 0.0,
                       w: int = DEFAULT_DP_WIDTH, backend: str = "auto"):
     """Validate bit-exactness on real Certicom ECCp-131 and benchmark end-to-end GPU throughput."""
-    if backend not in ("auto", "cuda", "metal"):
-        raise ValueError("backend must be one of 'auto', 'cuda', 'metal'")
+    if backend not in ("auto", "cuda", "metal", "vulkan"):
+        raise ValueError("backend must be one of 'auto', 'cuda', 'metal', 'vulkan'")
     if type(iters) is not int or iters < 1:
         raise ValueError("iters must be an int >= 1")
     if isinstance(min_seconds, bool) or not isinstance(min_seconds, (int, float)):
@@ -3034,12 +3187,21 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
             backend = "cuda"
         elif eccp131_metal_has_device():
             backend = "metal"
+        elif eccp131_vulkan_has_device():
+            backend = "vulkan"
         else:
-            raise RuntimeError("No CUDA or Metal GPU device available for benchmark")
+            raise RuntimeError("No CUDA, Metal, or Vulkan GPU device available for benchmark")
     table = build_eccp131_table()
     W_VAL = w
-    solver_cls = EccP131MetalSolver if backend == "metal" else EccP131CudaSolver
-    backend_tag = "METAL" if backend == "metal" else "CUDA"
+    if backend == "metal":
+        solver_cls = EccP131MetalSolver
+        backend_tag = "METAL"
+    elif backend == "vulkan":
+        solver_cls = EccP131VulkanSolver
+        backend_tag = "VULKAN"
+    else:
+        solver_cls = EccP131CudaSolver
+        backend_tag = "CUDA"
 
     def _verify_bench_slot(s: _EccP131GpuSolverBase, idx: int, seed_t: int, target_steps: int, fast: bool) -> None:
         st = s.get_walk_state(idx)
@@ -3068,27 +3230,30 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
             _verify_bench_slot(s, idx, 100 + idx, 300, fast=False)
     print(f"PASS [ECCP131-{backend_tag} w={W_VAL}] 33/33 walks x 300 steps bit-identical to Python reference (incl. negation & 2-cycle escapes)")
 
-    if backend == "metal":
+    if backend in ("metal", "vulkan"):
         sample_ids = [0, 1, 31, 63, 64, 255, 256 * 7 + 19, 256 * 15 + 255]
-        with EccP131MetalSolver(w=W_VAL, num_threads=256, batch_per_thread=16,
-                                rng_t=itertools.count(500).__next__) as s:
+        with solver_cls(w=W_VAL, num_threads=256, batch_per_thread=16,
+                        rng_t=itertools.count(500).__next__) as s:
             s.step(1100, auto_replace=False)
             if s.steps_done <= 0 or (W_VAL >= 16 and s.steps_done < 4000 * 1100):
-                raise RuntimeError(f"expected ~{4096 * 1100} Metal steps_done, got {s.steps_done}")
+                raise RuntimeError(f"expected ~{4096 * 1100} {backend_tag} steps_done, got {s.steps_done}")
             for idx in sample_ids:
                 _verify_bench_slot(s, idx, 500 + idx, 1100, fast=True)
-        print(f"PASS [ECCP131-METAL Phase-Locked Ping-Pong] sampled {len(sample_ids)}/4,096 walks (256t x B=16, table=256) x 1,100 steps bit-identical to reference")
+        print(f"PASS [ECCP131-{backend_tag} Phase-Locked Ping-Pong] sampled {len(sample_ids)}/4,096 walks (256t x B=16, table=256) x 1,100 steps bit-identical to reference")
 
-        metal_lib = load_eccp131_metal_lib()
-        rec_thr = int(metal_lib.eccp131_metal_recommended_threads())
-        rec_b = eccp131_metal_recommended_batch_for_device(device_id=None, lib=metal_lib)
+        if backend == "metal":
+            metal_lib = load_eccp131_metal_lib()
+            rec_thr = int(metal_lib.eccp131_metal_recommended_threads())
+            rec_b = eccp131_metal_recommended_batch_for_device(device_id=None, lib=metal_lib)
+            batch_list = [24, 32, 40]
+        else:
+            vk_lib = load_eccp131_vulkan_lib()
+            rec_thr = int(vk_lib.eccp131_vulkan_recommended_threads())
+            rec_b = eccp131_vulkan_recommended_batch_for_device(device_id=None, lib=vk_lib)
+            batch_list = sorted({rec_b, 12, 16, 24})
         print(f"Auto-recommended production config: {rec_thr} threads x B={rec_b} ({rec_thr * rec_b:,} walks)", flush=True)
         k_default = DEFAULT_STEPS_PER_CALL
-        configs = [
-            (rec_thr, 24, k_default),
-            (rec_thr, 32, k_default),
-            (rec_thr, 40, k_default),
-        ]
+        configs = [(rec_thr, b, k_default) for b in batch_list]
     else:
         # Also validate WarpSpec 15+1 fast path (1 full CTA = 480 threads x B=12 = 5,760 walks)
         sample_ids = [0, 1, 31, 384, 479, 480 * 5 + 479, 480 * 6 + 0, 480 * 11 + 479]
@@ -3147,7 +3312,7 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
                     rate = steps / dt
                     eff = rate * (2.0 ** 0.5)
                     act_pct = 100.0 * steps / max(1, expected)
-                    mode = "PingPong" if backend == "metal" else ("WarpSpec" if s.is_warpspec else "General")
+                    mode = "PingPong" if backend in ("metal", "vulkan") else ("WarpSpec" if s.is_warpspec else "General")
                     print(
                         f"  ECCp-131 {backend_tag} [{mode}] ({s.device_name}, {n_thr}t x B={b_thr}, "
                         f"init={init_dt:.2f}s, {ran_iters}x{k_steps} steps, {dt:.2f}s): "
@@ -3158,10 +3323,10 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA / Apple Metal solver")
+    ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA / Apple Metal / Vulkan solver")
     ap.add_argument("--bench", action="store_true", help="Run validation and end-to-end throughput sweep (default)")
-    ap.add_argument("--backend", choices=("auto", "cuda", "metal"), default="auto",
-                    help="GPU backend to benchmark (default: auto — CUDA if available, else Apple Silicon Metal)")
+    ap.add_argument("--backend", choices=("auto", "cuda", "metal", "vulkan"), default="auto",
+                    help="GPU backend to benchmark (default: auto — CUDA, else Apple Metal, else Vulkan)")
     ap.add_argument("--iters", type=int, default=16, help=f"Minimum {DEFAULT_STEPS_PER_CALL}-step benchmark iterations per config (default: 16)")
     ap.add_argument("--seconds", type=float, default=0.0, help="Minimum measured wall-clock seconds per config")
     ap.add_argument("--warmup-seconds", type=float, default=0.0, help="Thermal pre-warm seconds per config before timing")

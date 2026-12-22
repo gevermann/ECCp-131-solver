@@ -54,23 +54,26 @@ RUN apt-get update -qq \
 WORKDIR /app
 # Keep /app owned by root:root (read-only to non-root worker user); copy native .so fatbin
 # before .py files so Python-only releases reuse the ~15 MB native layer on docker pull.
-COPY --from=builder /src/native/libeccp131_cuda.so /src/native/libeccp131_cpu_replay.so /src/native/libeccp131_radix_store.so ./native/
+COPY --from=builder /src/native/libeccp131_cuda.so /src/native/libeccp131_cpu_replay.so /src/native/libeccp131_radix_store.so /src/native/libeccp131_vulkan.so ./native/
 COPY eccp131_solver.py eccp131_cluster.py ./
 RUN printf '%s\n' "${BUILD_VERSION}" > /app/BUILD_VERSION
 
 USER worker
 
-# Build-time smoke test (no GPU required): verify all 3 native .so libraries load cleanly
+# Build-time smoke test (no GPU required): verify all 4 native .so libraries load cleanly
 # and pass ABI/config checks as the non-root worker user, and confirm /work is writable.
 RUN python3 -c "import os, eccp131_solver as s, eccp131_cluster as c; \
 cuda = s.load_eccp131_cuda_lib(); \
+vk = s.load_eccp131_vulkan_lib(); \
 cpu = s.load_eccp131_cpu_replay_lib(); \
 radix = c.load_eccp131_radix_store_lib(); \
 assert cuda is not None and cuda.eccp131_cuda_abi_version() == 11; \
+assert vk is not None and vk.eccp131_vulkan_abi_version() == 1; \
+assert s.eccp131_vulkan_device_count() == 0; \
 assert cpu is not None and cpu.eccp131_cpu_replay_abi_version() == 6; \
 assert radix is not None and radix.eccp131_radix_store_abi_version() == 1; \
 assert os.access('/work', os.W_OK); \
-print('Smoke test OK: CUDA/CPU/Radix ABIs & /work permissions verified')"
+print('Smoke test OK: CUDA/Vulkan/CPU/Radix ABIs & /work permissions verified')"
 
 ENTRYPOINT ["python3", "-O", "-u", "/app/eccp131_cluster.py", "worker", "--work-dir", "/work"]
 CMD ["--help"]

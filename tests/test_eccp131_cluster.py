@@ -2849,23 +2849,33 @@ class EccP131ClusterTests(unittest.TestCase):
         import argparse as _ap
 
         with self.assertRaises(ValueError):
-            c131.resolve_gpu_backend("vulkan")
+            c131.resolve_gpu_backend("opencl")
         with self.assertRaises(ValueError):
             c131.parse_gpu_targets("0", backend="bogus")
         with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=1), \
-             mock.patch.object(s131, "eccp131_metal_device_count", return_value=1):
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=1), \
+             mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=1):
             self.assertEqual(c131.resolve_gpu_backend("auto"), "cuda")
             self.assertEqual(c131.resolve_gpu_backend("metal"), "metal")
+            self.assertEqual(c131.resolve_gpu_backend("vulkan"), "vulkan")
             self.assertEqual(c131.parse_gpu_targets("all", backend="auto"), [0])
         with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
-             mock.patch.object(s131, "eccp131_metal_device_count", return_value=2):
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=2), \
+             mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=1):
             self.assertEqual(c131.resolve_gpu_backend("auto"), "metal")
             self.assertEqual(c131.parse_gpu_targets("all", backend="auto"), [0, 1])
             self.assertEqual(c131.parse_gpu_targets("all", backend="metal"), [0, 1])
             with self.assertRaises(RuntimeError):
                 c131.parse_gpu_targets("all", backend="cuda")
         with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
-             mock.patch.object(s131, "eccp131_metal_device_count", return_value=0):
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=0), \
+             mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=2):
+            self.assertEqual(c131.resolve_gpu_backend("auto"), "vulkan")
+            self.assertEqual(c131.parse_gpu_targets("all", backend="auto"), [0, 1])
+            self.assertEqual(c131.parse_gpu_targets("all", backend="vulkan"), [0, 1])
+        with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
+             mock.patch.object(s131, "eccp131_metal_device_count", return_value=0), \
+             mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=0):
             with mock.patch.object(c131.sys, "platform", "darwin"):
                 self.assertEqual(c131.resolve_gpu_backend("auto"), "metal")
             with mock.patch.object(c131.sys, "platform", "linux"):
@@ -2874,11 +2884,15 @@ class EccP131ClusterTests(unittest.TestCase):
                 c131.parse_gpu_targets("all", backend="auto")
             with self.assertRaises(RuntimeError):
                 c131.parse_gpu_targets("all", backend="metal")
+            with self.assertRaises(RuntimeError):
+                c131.parse_gpu_targets("all", backend="vulkan")
 
-        # --min-power-limit-watts fails fast with SpotGpuHealthError on Metal (no nvidia-smi call)
+        # --min-power-limit-watts fails fast with SpotGpuHealthError on Metal & Vulkan (no nvidia-smi call)
         with mock.patch.object(c131.subprocess, "check_output") as m_smi:
             with self.assertRaises(c131.SpotGpuHealthError):
                 c131.check_spot_gpu_health(0, min_power_limit_watts=100.0, backend="metal")
+            with self.assertRaises(c131.SpotGpuHealthError):
+                c131.check_spot_gpu_health(0, min_power_limit_watts=100.0, backend="vulkan")
             self.assertEqual(m_smi.call_count, 0)
 
         # Supervisor fails fast (exit 78, 0 children spawned) when 0 GPUs exist or Metal + --min-power-limit-watts
@@ -2949,6 +2963,41 @@ class EccP131ClusterTests(unittest.TestCase):
             self.assertIn("--backend", spawned_m[0])
             idx_b = spawned_m[0].index("--backend")
             self.assertEqual(spawned_m[0][idx_b + 1], "metal")
+
+            # Vulkan supervisor: 0-GPU fail-fast, --min-power-limit-watts fail-fast, and multi-GPU forwarding
+            sup_vk_zero = _ap.Namespace(**{**vars(sup_m), "gpus": "all", "backend": "auto"})
+            with mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=0), \
+                 mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=0), \
+                 mock.patch.object(c131.sys, "platform", "linux"), \
+                 mock.patch.object(subprocess, "Popen") as m_vk0:
+                self.assertEqual(c131.run_multi_gpu_supervisor(sup_vk_zero), c131.EXIT_CODE_GPU_HEALTH_FAILED)
+                self.assertEqual(m_vk0.call_count, 0)
+
+            sup_pwr_vk = _ap.Namespace(**{**vars(sup_m), "gpus": "0,1", "backend": "vulkan", "min_power_limit_watts": 100.0})
+            with mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen") as m_pwr_vk:
+                self.assertEqual(c131.run_multi_gpu_supervisor(sup_pwr_vk), c131.EXIT_CODE_GPU_HEALTH_FAILED)
+                self.assertEqual(m_pwr_vk.call_count, 0)
+
+            spawned_vk = []
+            pv0, pv1 = mock.MagicMock(), mock.MagicMock()
+            pv0.poll.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            pv1.poll.return_value = 0
+            pv0.wait.return_value = c131.EXIT_CODE_GPU_HEALTH_FAILED
+            pv1.wait.return_value = 0
+            with mock.patch.object(signal, "signal"), \
+                 mock.patch.object(s131, "eccp131_cuda_device_count", return_value=0), \
+                 mock.patch.object(s131, "eccp131_metal_device_count", return_value=0), \
+                 mock.patch.object(s131, "eccp131_vulkan_device_count", return_value=2), \
+                 mock.patch.object(subprocess, "Popen", side_effect=lambda cmd, **_kw: spawned_vk.append(list(cmd)) or (pv0 if len(spawned_vk) == 1 else pv1)), \
+                 mock.patch.object(c131, "CoordinatorClient") as m_cli_vk, \
+                 mock.patch.object(time, "sleep"):
+                m_cli_vk.return_value.status.return_value = {"solved": False}
+                c131.run_multi_gpu_supervisor(sup_m)
+            self.assertEqual(len(spawned_vk), 2)
+            idx_vk = spawned_vk[0].index("--backend")
+            self.assertEqual(spawned_vk[0][idx_vk + 1], "vulkan")
 
     def test_worker_progress_logging_and_spool_pending_dps(self):
         """Verify live stderr worker progress logging, formatting & secret redaction,
