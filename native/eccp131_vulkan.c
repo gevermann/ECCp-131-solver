@@ -1698,11 +1698,12 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
     }
 
     uint64_t total_walks_u64 = (uint64_t)params->num_threads * (uint64_t)params->batch_per_thread;
+    uint64_t max_ev_cap = (uint64_t)(SIZE_MAX / sizeof(EccP131Event));
     if (total_walks_u64 == 0 ||
         total_walks_u64 > (uint64_t)INT32_MAX ||
-        total_walks_u64 > SIZE_MAX / sizeof(uvec4_t) ||
-        total_walks_u64 > SIZE_MAX / sizeof(CycleItem131) ||
-        (uint64_t)params->max_events > SIZE_MAX / sizeof(EccP131Event)) {
+        total_walks_u64 > (uint64_t)(SIZE_MAX / sizeof(uvec4_t)) ||
+        total_walks_u64 > (uint64_t)(SIZE_MAX / sizeof(CycleItem131)) ||
+        (uint64_t)params->max_events > max_ev_cap) {
         fprintf(stderr, "[eccp131_vulkan] allocation size overflow\n");
         return NULL;
     }

@@ -578,7 +578,7 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
         self.assertIn("eccp131_vulkan.dll", wf_txt)
         self.assertIn("libeccp131_vulkan.so", wf_txt)
         self.assertIn("vulkan_abi=1", wf_txt)
-        self.assertIn("lvp_icd.x86_64.json", wf_txt)
+        self.assertIn("lvp_icd", wf_txt)
         self.assertIn("AMD Radeon", html)
         self.assertIn("Vulkan 1.1", html)
 

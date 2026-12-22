@@ -55,9 +55,9 @@ jobs:
             echo "ERROR: libeccp131_vulkan.so must load libvulkan dynamically via dlopen" >&2
             exit 1
           fi
-          LVP_ICD=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          test -f "$LVP_ICD"
-          ECCP131_VULKAN_ALLOW_CPU=1 ECCP131_REQUIRE_VULKAN=1 \
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)
+          test -n "$LVP_ICD" && test -f "$LVP_ICD"
+          MESA_VK_IGNORE_CONFORMANCE_WARNING=1 ECCP131_VULKAN_ALLOW_CPU=1 ECCP131_REQUIRE_VULKAN=1 \
             VK_DRIVER_FILES="$LVP_ICD" VK_ICD_FILENAMES="$LVP_ICD" \
             make test
           python3 scripts/worker_cli.py --help
@@ -247,8 +247,8 @@ jobs:
           # 2. Install host Ubuntu 24.04 Mesa Vulkan ICD and verify Ubuntu 22.04-built standalone binary loads it cleanly
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-          LVP_ICD=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          test -f "$LVP_ICD"
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)
+          test -n "$LVP_ICD" && test -f "$LVP_ICD"
           VK_OUT=$(MESA_VK_IGNORE_CONFORMANCE_WARNING=1 ECCP131_VULKAN_ALLOW_CPU=1 \
             VK_DRIVER_FILES="$LVP_ICD" VK_ICD_FILENAMES="$LVP_ICD" \
             /tmp/linux-smoke/eccp131-worker/eccp131-worker --version 2>/tmp/linux-smoke/vk_stderr.txt)
