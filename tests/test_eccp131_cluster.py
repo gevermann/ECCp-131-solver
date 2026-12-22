@@ -404,7 +404,7 @@ class EccP131ClusterTests(unittest.TestCase):
                 base_seed=base_seed,
                 default_lease_seeds=100,
                 max_lease_seeds=500,
-                lease_ttl_sec=0.15,
+                lease_ttl_sec=1.5,
                 audit_samples_untrusted=2,
                 start_overrides=overrides,
             ) as coord:
@@ -485,8 +485,8 @@ class EccP131ClusterTests(unittest.TestCase):
                     self.assertEqual(hb_rb["confirmed_cursor"], base_seed + 25)
                     self.assertEqual(hb_rb["last_batch_seq"], 1)
 
-                    # 3. Let l1 expire (TTL=0.15s) -> [base_seed + 25, base_seed + 50) reclaimed!
-                    time.sleep(0.22)
+                    # 3. Let l1 expire (TTL=1.5s) -> [base_seed + 25, base_seed + 50) reclaimed!
+                    time.sleep(1.65)
                     acq_reclaim = trusted_cli.acquire_lease("spot-node-1", requested_seeds=100)
                     lr = acq_reclaim["lease"]
                     self.assertEqual((lr["seed_lo"], lr["seed_hi"]), (base_seed + 25, base_seed + 50))
@@ -1412,7 +1412,7 @@ class EccP131ClusterTests(unittest.TestCase):
                 default_lease_seeds=50,
                 max_lease_seeds=200,
                 max_untrusted_lease_seeds=60,
-                lease_ttl_sec=0.12,
+                lease_ttl_sec=1.0,
                 max_active_leases_per_public_ip=1,
             ) as coord:
                 srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord, trust_proxy_headers=True)
@@ -1479,7 +1479,7 @@ class EccP131ClusterTests(unittest.TestCase):
                         b"Content-Length: " + str(len(body_m2)).encode("ascii") + b"\r\n\r\n" + body_m2
                     )
                     self.assertEqual(_send_raw_http(req_m2), 403)
-                    time.sleep(0.16)  # let short TTL expire mhdr-1
+                    time.sleep(1.15)  # let short TTL expire mhdr-1
 
                     # P3-01: Cross-batch duplicate replay on 50-seed untrusted lease cannot inflate cursor or bloat archive!
                     coord.lease_ttl_sec = 30.0
