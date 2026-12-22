@@ -2,7 +2,14 @@ __pycache__/
 *.py[cod]
 *.so
 *.dylib
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
 *.o
+*.spec
 .pytest_cache/
 .DS_Store
 .env

@@ -523,10 +523,13 @@
       <div class="section-title">
         <span>Join the Search in 30 Seconds</span>
         <div class="tabs">
-          <button id="join-docker" class="tab-btn active" type="button" aria-pressed="true">Docker (Linux / WSL2)</button>
+          <button id="join-windows" class="tab-btn active" type="button" aria-pressed="true">Windows (RTX)</button>
+          <button id="join-macos" class="tab-btn" type="button" aria-pressed="false">macOS (Apple Silicon)</button>
+          <button id="join-linux" class="tab-btn" type="button" aria-pressed="false">Linux (CUDA)</button>
+          <button id="join-docker" class="tab-btn" type="button" aria-pressed="false">Docker</button>
           <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai</button>
           <button id="join-runpod" class="tab-btn" type="button" aria-pressed="false">RunPod</button>
-          <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source (macOS Metal / Linux CUDA)</button>
+          <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source</button>
         </div>
       </div>
       <div class="join-grid">
@@ -570,6 +573,7 @@
         <strong>Explore:</strong>
         <a class="inline-link" href="/math">The Math Behind ECCp-131</a> &middot;
         <a class="inline-link" href="/gpu">GPU Solver &amp; Speed Curve</a> &middot;
+        <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver/releases/latest" target="_blank" rel="noopener noreferrer">Pre-Built Binaries &amp; SHA-256 Checksums</a> &middot;
         <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">Open Source on GitHub (MIT)</a>
       </div>
     </footer>
@@ -587,10 +591,12 @@
       const BASE_MAX_X = 7.5e19;
       const POLL_INTERVAL_MS = 10000;
       const POLL_TIMEOUT_MS = 8000;
+      const RELEASE_BASE = "https://github.com/gevermann/ECCp-131-solver/releases/latest/download";
+      const JOIN_TABS = ["windows", "macos", "linux", "docker", "vast", "runpod", "source"];
 
       const state = {
         lbTab: "teams",
-        joinTab: "docker",
+        joinTab: "windows",
         data: null,
         demo: new URLSearchParams(window.location.search).get("demo") === "1",
         pollSeq: 0,
@@ -639,12 +645,31 @@
       }
 
       function sanitizeToken(raw, maxLen) {
-        return String(raw || "").trim().replace(/[^\x21-\x7E]/g, "").slice(0, maxLen);
+        return String(raw || "").trim().replace(/[^\x21-\x7E]|"/g, "").slice(0, maxLen);
       }
 
       function shellQuote(arg) {
         if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
         return "'" + arg.replace(/'/g, "'\\''") + "'";
+      }
+
+      function psQuote(arg) {
+        if (/^[A-Za-z0-9_./:=-]+$/.test(arg)) return arg;
+        return "'" + arg.replace(/'/g, "''") + "'";
+      }
+
+      function detectDefaultJoinTab() {
+        const plat = String(
+          (navigator.userAgentData && navigator.userAgentData.platform) ||
+          navigator.platform ||
+          ""
+        ).toLowerCase();
+        const fullUa = String(navigator.userAgent || "").toLowerCase();
+        const combined = plat || fullUa;
+        if (combined.includes("win")) return "windows";
+        if (combined.includes("mac") && !fullUa.includes("iphone") && !fullUa.includes("ipad") && !fullUa.includes("ipod")) return "macos";
+        if (combined.includes("linux") && !combined.includes("android") && !fullUa.includes("android")) return "linux";
+        return "windows";
       }
 
       function isLoopbackUrl(u) {
@@ -1044,12 +1069,56 @@
         const teamFlag = team ? ` --team=${shellQuote(team)}` : "";
         const insecureFlag = isInsecureRemoteHttp(coord) ? " --allow-insecure-http" : "";
         const workerArgs = `--coordinator=${qCoord} --worker-id=${qHandle}${teamFlag}${insecureFlag} --gpus all`;
+        const psWorkerArgs = [
+          psQuote(`--coordinator=${coord}`),
+          psQuote(`--worker-id=${handle}`),
+          ...(team ? [psQuote(`--team=${team}`)] : []),
+          ...(insecureFlag ? ["--allow-insecure-http"] : []),
+          "--gpus",
+          "all"
+        ].join(" ");
         const noteEl = el("join-note");
         noteEl.className = "cmd-note";
 
         let cmd = "";
         let note = "";
-        if (state.joinTab === "docker") {
+        if (state.joinTab === "windows") {
+          cmd =
+            `curl.exe -fsSL -o eccp131-worker.zip ${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip\n` +
+            `if ($LASTEXITCODE -eq 0) {\n` +
+            `  Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .\n` +
+            `  .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs}\n` +
+            `}`;
+          renderJoinSteps("Windows Pre-Built Binary (PowerShell — zero Python or CUDA Toolkit needed)", [
+            ["Direct Download", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
+            ["Requirements", "Windows 10/11 64-bit · NVIDIA RTX 30/40/50 or A100/H100/B200 · Driver R570+"],
+            ["Verify / Benchmark", ".\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
+            ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; re-run to resume automatically"]
+          ]);
+          note = "Paste into Windows PowerShell (5.1 or 7+). Ships static CUDA 12.8 fatbin (sm_80..sm_120) — no Visual Studio, Python, or CUDA SDK install required. Built directly from public GitHub Actions; if Windows SmartScreen prompts on an unsigned binary, click More info → Run anyway or build from source.";
+        } else if (state.joinTab === "macos") {
+          cmd =
+            `curl -fsSL ${RELEASE_BASE}/eccp131-worker-macos-arm64.tar.gz | tar -xz && \\\n` +
+            `./eccp131-worker/eccp131-worker ${workerArgs}`;
+          renderJoinSteps("macOS Apple Silicon Binary (Terminal — zero Xcode or Python needed)", [
+            ["Direct Download", `${RELEASE_BASE}/eccp131-worker-macos-arm64.tar.gz`],
+            ["Requirements", "Apple Silicon Mac (M1 / M2 / M3 / M4 / M5 / M6) · macOS 13+ · Native Metal GPU"],
+            ["Verify / Benchmark", "./eccp131-worker/eccp131-worker --bench   (SHA256SUMS.txt on GitHub Releases)"],
+            ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; UI stays responsive while searching"]
+          ]);
+          note = "Paste into Terminal. Uses curl + tar to extract cleanly without browser quarantine prompts, runs native Metal 3.0 GPU shaders with zero Xcode or Python install, and auto-checkpoints to ~/.eccp131_worker.";
+        } else if (state.joinTab === "linux") {
+          cmd =
+            `curl -fsSL ${RELEASE_BASE}/eccp131-worker-linux-x86_64.tar.gz | tar -xz && \\\n` +
+            `./eccp131-worker/eccp131-worker ${workerArgs}`;
+          renderJoinSteps("Linux x86_64 Pre-Built Binary (zero Python or CUDA Toolkit needed)", [
+            ["Direct Download", `${RELEASE_BASE}/eccp131-worker-linux-x86_64.tar.gz`],
+            ["Requirements", "Linux x86_64 (glibc 2.35+: Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch) · NVIDIA Driver R570+"],
+            ["Verify / Benchmark", "./eccp131-worker/eccp131-worker --bench   (SHA256SUMS.txt on GitHub Releases)"],
+            ["Stop / Resume", "Press Ctrl+C or SIGTERM to checkpoint cleanly to ~/.eccp131_worker"]
+          ]);
+          note = "Standalone x86_64 binary with statically linked CUDA 12.8 runtime (sm_80..sm_120) and bundled CA roots — only the NVIDIA host driver (R570+) is required. Works on Ubuntu, Debian, Fedora, Arch, and Windows WSL2.";
+        } else if (state.joinTab === "docker") {
           cmd =
             `docker run --gpus all --rm -v eccp131_work:/work \\\n` +
             `  ghcr.io/gevermann/eccp131-worker:latest \\\n` +
@@ -1269,10 +1338,21 @@
         return TEAM_DEFAULTS[randInt(TEAM_DEFAULTS.length)];
       }
 
+      function setJoinTab(t) {
+        state.joinTab = t;
+        JOIN_TABS.forEach((k) => {
+          const btn = el("join-" + k);
+          if (!btn) return;
+          btn.classList.toggle("active", k === t);
+          btn.setAttribute("aria-pressed", k === t ? "true" : "false");
+        });
+        updateJoinCmd();
+      }
+
       el("in-handle").value = randomDefaultHandle();
       el("in-team").value = randomDefaultTeam();
       el("in-coord").value = defaultCoordUrl();
-      updateJoinCmd();
+      setJoinTab(detectDefaultJoinTab());
       renderCurve(0, DEFAULT_EXP_STEPS, DEFAULT_MED_STEPS);
 
       el("tab-teams").addEventListener("click", () => {
@@ -1291,16 +1371,8 @@
         el("tab-teams").setAttribute("aria-pressed", "false");
         if (state.data) renderLeaderboard(state.data);
       });
-      ["docker", "vast", "runpod", "source"].forEach((t) => {
-        el("join-" + t).addEventListener("click", () => {
-          state.joinTab = t;
-          ["docker", "vast", "runpod", "source"].forEach((k) => {
-            const btn = el("join-" + k);
-            btn.classList.toggle("active", k === t);
-            btn.setAttribute("aria-pressed", k === t ? "true" : "false");
-          });
-          updateJoinCmd();
-        });
+      JOIN_TABS.forEach((t) => {
+        el("join-" + t).addEventListener("click", () => setJoinTab(t));
       });
       ["in-handle", "in-team", "in-coord"].forEach((id) => el(id).addEventListener("input", updateJoinCmd));
       el("copy-btn").addEventListener("click", copyJoinCommand);

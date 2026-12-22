@@ -9,6 +9,25 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define ECCP131_API __declspec(dllexport)
+#else
+#define ECCP131_API
+#endif
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#pragma intrinsic(_BitScanForward)
+static inline int eccp131_ctz32(uint32_t x) {
+    unsigned long idx = 0;
+    return _BitScanForward(&idx, (unsigned long)x) ? (int)idx : 32;
+}
+#else
+static inline int eccp131_ctz32(uint32_t x) {
+    return (x == 0u) ? 32 : __builtin_ctz(x);
+}
+#endif
+
 #define ECCP131_CPU_REPLAY_ABI_VERSION 6u
 
 static const uint32_t MASK28      = 0x0fffffffu;
@@ -84,37 +103,45 @@ static inline bool u192_ge_n(u192 a) {
 }
 
 static inline u192 u192_sub_n(u192 a) {
-    __uint128_t d0 = (__uint128_t)a.v[0] - N64_0;
-    uint64_t bw0 = (uint64_t)(d0 >> 127);
-    __uint128_t d1 = (__uint128_t)a.v[1] - N64_1 - bw0;
-    uint64_t bw1 = (uint64_t)(d1 >> 127);
+    uint64_t d0 = a.v[0] - N64_0;
+    uint64_t bw0 = (a.v[0] < N64_0) ? 1ULL : 0ULL;
+    uint64_t t1 = a.v[1] - bw0;
+    uint64_t bw1a = (a.v[1] < bw0) ? 1ULL : 0ULL;
+    uint64_t d1 = t1 - N64_1;
+    uint64_t bw1 = bw1a + ((t1 < N64_1) ? 1ULL : 0ULL);
     u192 r;
-    r.v[0] = (uint64_t)d0;
-    r.v[1] = (uint64_t)d1;
+    r.v[0] = d0;
+    r.v[1] = d1;
     r.v[2] = a.v[2] - N64_2 - bw1;
     return r;
 }
 
 static inline u192 scalar_add_n(u192 a, u192 b) {
-    __uint128_t s0 = (__uint128_t)a.v[0] + b.v[0];
-    __uint128_t s1 = (__uint128_t)a.v[1] + b.v[1] + (uint64_t)(s0 >> 64);
+    uint64_t s0 = a.v[0] + b.v[0];
+    uint64_t c0 = (s0 < a.v[0]) ? 1ULL : 0ULL;
+    uint64_t t1 = a.v[1] + b.v[1];
+    uint64_t c1a = (t1 < a.v[1]) ? 1ULL : 0ULL;
+    uint64_t s1 = t1 + c0;
+    uint64_t c1 = c1a + ((s1 < t1) ? 1ULL : 0ULL);
     u192 r;
-    r.v[0] = (uint64_t)s0;
-    r.v[1] = (uint64_t)s1;
-    r.v[2] = a.v[2] + b.v[2] + (uint64_t)(s1 >> 64);
+    r.v[0] = s0;
+    r.v[1] = s1;
+    r.v[2] = a.v[2] + b.v[2] + c1;
     if (u192_ge_n(r)) r = u192_sub_n(r);
     return r;
 }
 
 static inline u192 scalar_neg_n(u192 a) {
     if ((a.v[0] | a.v[1] | a.v[2]) == 0ULL) return a;
-    __uint128_t d0 = (__uint128_t)N64_0 - a.v[0];
-    uint64_t bw0 = (uint64_t)(d0 >> 127);
-    __uint128_t d1 = (__uint128_t)N64_1 - a.v[1] - bw0;
-    uint64_t bw1 = (uint64_t)(d1 >> 127);
+    uint64_t d0 = N64_0 - a.v[0];
+    uint64_t bw0 = (N64_0 < a.v[0]) ? 1ULL : 0ULL;
+    uint64_t t1 = N64_1 - bw0;
+    uint64_t bw1a = (N64_1 < bw0) ? 1ULL : 0ULL;
+    uint64_t d1 = t1 - a.v[1];
+    uint64_t bw1 = bw1a + ((t1 < a.v[1]) ? 1ULL : 0ULL);
     u192 r;
-    r.v[0] = (uint64_t)d0;
-    r.v[1] = (uint64_t)d1;
+    r.v[0] = d0;
+    r.v[1] = d1;
     r.v[2] = N64_2 - a.v[2] - bw1;
     return r;
 }
@@ -268,7 +295,7 @@ static u140m divsteps30_eccp131(u140m a_in) {
         int rem = 30;
         while (rem > 0) {
             if ((gl & 1u) == 0u) {
-                int z = (gl == 0u) ? rem : __builtin_ctz(gl);
+                int z = (gl == 0u) ? rem : eccp131_ctz32(gl);
                 if (z > rem) z = rem;
                 delta += z;
                 gl >>= z;
@@ -623,15 +650,15 @@ static inline bool u192_canonical_lt_n(const uint64_t v[3]) {
     return v[0] < N64_0;
 }
 
-uint32_t eccp131_cpu_replay_abi_version(void) {
+ECCP131_API uint32_t eccp131_cpu_replay_abi_version(void) {
     return ECCP131_CPU_REPLAY_ABI_VERSION;
 }
 
-uint64_t eccp131_cpu_replay_walk_config(void) {
+ECCP131_API uint64_t eccp131_cpu_replay_walk_config(void) {
     return ((uint64_t)(TABLE_MASK + 1u) << 32) | ((uint64_t)SNAP_MASK << 8) | (uint64_t)SNAP_WINDOW;
 }
 
-int eccp131_cpu_replay_walk(
+ECCP131_API int eccp131_cpu_replay_walk(
     const CpuReplayTableEntry *table,
     uint32_t w,
     uint64_t target_steps,
@@ -715,7 +742,7 @@ int eccp131_cpu_replay_walk(
  *   2  if slot was abandoned (degeneracy or steps >= max_len)
  *  -1  on invalid arguments
  */
-int eccp131_cpu_step_slot(
+ECCP131_API int eccp131_cpu_step_slot(
     const CpuReplayTableEntry *table,
     uint32_t w,
     uint64_t max_len,
@@ -821,7 +848,7 @@ int eccp131_cpu_step_slot(
  *   already satisfied the w-bit distinguished-point condition (catching multi-DP-per-seed abuse).
  * - Returns 0 on valid completion, -1 on degeneracy or invalid arguments.
  */
-int eccp131_cpu_audit_dp_walk(
+ECCP131_API int eccp131_cpu_audit_dp_walk(
     const CpuReplayTableEntry *table,
     uint32_t w,
     uint64_t target_steps,

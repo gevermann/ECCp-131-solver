@@ -45,6 +45,7 @@ import math
 import os
 import queue
 import secrets
+import shutil
 import stat
 import struct
 import subprocess
@@ -57,8 +58,86 @@ import weakref
 import zlib
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+    ROOT_DIR = Path(sys._MEIPASS).resolve()
+else:
+    ROOT_DIR = Path(__file__).resolve().parent
 NATIVE_DIR = ROOT_DIR / "native"
+
+_DLL_DIR_LOCK = threading.Lock()
+_DLL_DIR_HANDLES: list[object] = []
+_DLL_DIRS_REGISTERED: set[str] = set()
+
+
+def native_lib_path(stem: str, native_dir: Path | None = None) -> Path:
+    """Resolve platform-native shared library path for ``stem`` (e.g. ``eccp131_cuda``).
+
+    - Windows (win32): ``<stem>.dll`` (falling back to ``lib<stem>.dll`` if present)
+    - macOS (darwin):  ``lib<stem>.dylib``
+    - Linux / POSIX:   ``lib<stem>.so``
+    """
+    base = NATIVE_DIR if native_dir is None else Path(native_dir)
+    if sys.platform == "win32":
+        cand = base / f"{stem}.dll"
+        if cand.is_file():
+            return cand
+        alt = base / f"lib{stem}.dll"
+        if alt.is_file():
+            return alt
+        return cand
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    return base / f"lib{stem}.{ext}"
+
+
+def _load_cdll(path: Path) -> ctypes.CDLL:
+    """Load a native shared library cleanly on POSIX and Windows (registering sibling DLL dir)."""
+    resolved = path.resolve()
+    if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
+        dirs = [resolved.parent]
+        cuda_path = os.environ.get("CUDA_PATH")
+        if cuda_path:
+            dirs.append(Path(cuda_path) / "bin")
+        with _DLL_DIR_LOCK:
+            for d in dirs:
+                try:
+                    ds = os.path.normcase(str(d.resolve()))
+                    if ds not in _DLL_DIRS_REGISTERED and d.is_dir():
+                        _DLL_DIR_HANDLES.append(os.add_dll_directory(ds))
+                        _DLL_DIRS_REGISTERED.add(ds)
+                except OSError:
+                    pass
+    return ctypes.CDLL(str(resolved))
+
+
+def _sanitized_external_env() -> dict[str, str]:
+    """Build a sanitized environment for external host tools (e.g. ``nvidia-smi``),
+    stripping ECCP131_* secrets and restoring pre-PyInstaller ``LD_LIBRARY_PATH`` on Linux."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
+    if getattr(sys, "frozen", False) and sys.platform != "win32":
+        orig = env.get("LD_LIBRARY_PATH_ORIG")
+        if orig:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def _find_nvidia_smi() -> str:
+    """Locate the ``nvidia-smi`` executable on Linux and Windows."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if sys.platform == "win32":
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        prog_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        candidates = [
+            Path(sys_root) / "System32" / "nvidia-smi.exe",
+            Path(prog_files) / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+    return "nvidia-smi"
 
 
 class ShortWeierstrassCurve:
@@ -473,20 +552,19 @@ _CPU_REPLAY_TRIED = False
 
 
 def load_eccp131_cpu_replay_lib():
-    """Load the optional fast C11 CPU replayer (libeccp131_cpu_replay.{dylib,so})."""
+    """Load the optional fast C11 CPU replayer (libeccp131_cpu_replay.{dylib,so} / eccp131_cpu_replay.dll)."""
     global _CPU_REPLAY_LIB, _CPU_REPLAY_TRIED
     if _CPU_REPLAY_TRIED:
         return _CPU_REPLAY_LIB
     with _LIB_LOAD_LOCK:
         if _CPU_REPLAY_TRIED:
             return _CPU_REPLAY_LIB
-        ext = "dylib" if sys.platform == "darwin" else "so"
-        path = NATIVE_DIR / f"libeccp131_cpu_replay.{ext}"
+        path = native_lib_path("eccp131_cpu_replay")
         if not path.exists():
             _CPU_REPLAY_TRIED = True
             return None
         try:
-            lib = ctypes.CDLL(str(path))
+            lib = _load_cdll(path)
             lib.eccp131_cpu_replay_abi_version.argtypes = []
             lib.eccp131_cpu_replay_abi_version.restype = ctypes.c_uint32
             lib.eccp131_cpu_replay_walk_config.argtypes = []
@@ -713,21 +791,22 @@ def _read_into_exact(fh, dst: bytearray) -> int:
     return off
 
 
-_IGNORED_DIR_FSYNC_ERRNOS = frozenset({
-    errno.EINVAL,
-    errno.ENOTSUP,
-    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-    errno.EBADF,
-    errno.EISDIR,
-    errno.EACCES,
-    errno.EPERM,
-})
+_IGNORED_DIR_FSYNC_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "EBADF", "EISDIR", "EACCES", "EPERM")
+    if (code := getattr(errno, name, None)) is not None
+)
+_IGNORED_FILE_FSYNC_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP")
+    if (code := getattr(errno, name, None)) is not None
+)
 
 
 def _fsync_parent_dir(path: Path) -> None:
     """Synchronize the parent directory after atomic os.replace(), tolerating only
     filesystems/permissions that disallow directory fsync while propagating storage I/O errors."""
-    if not hasattr(os, "O_RDONLY"):
+    if sys.platform == "win32" or not hasattr(os, "O_RDONLY"):
         return
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     dfd = None
@@ -1594,7 +1673,7 @@ class AsyncDpSink:
                     try:
                         os.fsync(fh.fileno())
                     except OSError as exc:
-                        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        if exc.errno not in _IGNORED_FILE_FSYNC_ERRNOS:
                             raise
 
     def close(self) -> None:
@@ -1634,7 +1713,8 @@ def load_eccp131_cuda_lib():
         return _ECCP131_LIB
     with _LIB_LOAD_LOCK:
         if _ECCP131_LIB is None:
-            lib = ctypes.CDLL(str(NATIVE_DIR / "libeccp131_cuda.so"))
+            path = native_lib_path("eccp131_cuda")
+            lib = _load_cdll(path)
             try:
                 lib.eccp131_cuda_abi_version.argtypes = []
                 lib.eccp131_cuda_abi_version.restype = ctypes.c_uint32
@@ -1643,13 +1723,13 @@ def load_eccp131_cuda_lib():
                 lib.eccp131_cuda_params_size.argtypes = []
                 lib.eccp131_cuda_params_size.restype = ctypes.c_uint32
             except AttributeError as exc:
-                raise RuntimeError("libeccp131_cuda.so missing ABI symbols; run `make cuda`") from exc
+                raise RuntimeError(f"{path.name} missing ABI symbols; rebuild CUDA library") from exc
             abi = lib.eccp131_cuda_abi_version()
             wcfg = lib.eccp131_cuda_walk_config()
             psz = lib.eccp131_cuda_params_size()
             if abi != 11 or wcfg != WALK_CONFIG_MAGIC or psz != ctypes.sizeof(EccP131Params):
                 raise RuntimeError(
-                    f"libeccp131_cuda.so ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
+                    f"{path.name} ABI/config mismatch (got abi={abi}, walk_config={wcfg:#x}, "
                     f"params_size={psz}; expected abi=11, walk_config={WALK_CONFIG_MAGIC:#x}, "
                     f"params_size={ctypes.sizeof(EccP131Params)})"
                 )
@@ -1746,7 +1826,7 @@ def load_eccp131_cuda_lib():
 def eccp131_cuda_device_count() -> int:
     if sys.platform == "darwin":
         return 0
-    if not (NATIVE_DIR / "libeccp131_cuda.so").exists():
+    if not native_lib_path("eccp131_cuda").exists():
         return 0
     try:
         lib = load_eccp131_cuda_lib()
@@ -1798,10 +1878,10 @@ def _query_nvidia_smi_compute_cap(device_id: int | None) -> tuple[int, int] | No
         target = entries[idx]
     else:
         target = str(idx)
-    smi_env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
+    smi_env = _sanitized_external_env()
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "-i", target, "--query-gpu=compute_cap", "--format=csv,noheader"],
+            [_find_nvidia_smi(), "-i", target, "--query-gpu=compute_cap", "--format=csv,noheader"],
             text=True,
             timeout=5.0,
             stderr=subprocess.DEVNULL,
@@ -1854,7 +1934,8 @@ def load_eccp131_metal_lib():
         return _ECCP131_METAL_LIB
     with _LIB_LOAD_LOCK:
         if _ECCP131_METAL_LIB is None:
-            lib = ctypes.CDLL(str(NATIVE_DIR / "libeccp131_metal.dylib"))
+            path = native_lib_path("eccp131_metal")
+            lib = _load_cdll(path)
             try:
                 lib.eccp131_metal_abi_version.argtypes = []
                 lib.eccp131_metal_abi_version.restype = ctypes.c_uint32
@@ -1959,7 +2040,7 @@ def load_eccp131_metal_lib():
 def eccp131_metal_device_count() -> int:
     if sys.platform != "darwin":
         return 0
-    if not (NATIVE_DIR / "libeccp131_metal.dylib").exists():
+    if not native_lib_path("eccp131_metal").exists():
         return 0
     try:
         lib = load_eccp131_metal_lib()
@@ -3076,7 +3157,7 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
                     )
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Specialized Certicom ECCp-131 CUDA / Apple Metal solver")
     ap.add_argument("--bench", action="store_true", help="Run validation and end-to-end throughput sweep (default)")
     ap.add_argument("--backend", choices=("auto", "cuda", "metal"), default="auto",
@@ -3085,5 +3166,10 @@ if __name__ == "__main__":
     ap.add_argument("--seconds", type=float, default=0.0, help="Minimum measured wall-clock seconds per config")
     ap.add_argument("--warmup-seconds", type=float, default=0.0, help="Thermal pre-warm seconds per config before timing")
     ap.add_argument("--w", type=int, default=DEFAULT_DP_WIDTH, help=f"Distinguished-point bit width (default: {DEFAULT_DP_WIDTH})")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     benchmark_eccp131(iters=args.iters, min_seconds=args.seconds, warmup_seconds=args.warmup_seconds, w=args.w, backend=args.backend)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -50,7 +50,7 @@ cuda: native/libeccp131_cuda.so native/libeccp131_cpu_replay.so native/libeccp13
 metal: native/libeccp131_metal.dylib native/libeccp131_cpu_replay.dylib native/libeccp131_radix_store.dylib
 
 cuda-fatbin: native/libeccp131_cpu_replay.so native/libeccp131_radix_store.so
-	$(NVCC) --threads $(NVCC_THREADS) -O3 -std=c++17 $(CUDA_FATBIN_GENCODE) -Xcompiler -fPIC,-Wall,-Wextra --shared native/eccp131_cuda.cu -o native/libeccp131_cuda.so
+	$(NVCC) --threads $(NVCC_THREADS) --cudart static -O3 -std=c++17 $(CUDA_FATBIN_GENCODE) -Xcompiler -fPIC,-Wall,-Wextra -Xlinker --exclude-libs,ALL --shared native/eccp131_cuda.cu -o native/libeccp131_cuda.so
 
 native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so: native/eccp131_cpu_replay.c
 	$(CC) $(CFLAGS) -shared $< -o $@
@@ -68,6 +68,7 @@ test: all
 	python3 -u tests/test_eccp131_solver.py -v
 	python3 -u tests/test_eccp131_cluster.py -v
 	python3 -u tests/test_eccp131_metal.py -v
+	python3 -u tests/test_worker_cli.py -v
 	python3 -u tests/test_nanoclimb_harness.py -v
 
 bench: all

@@ -14,6 +14,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define ECCP131_API __declspec(dllexport)
+#else
+#define ECCP131_API
+#endif
+
 #define ECCP131_RADIX_STORE_ABI_VERSION 1u
 
 static const uint32_t MASK28 = 0x0fffffffu;
@@ -188,11 +194,11 @@ static void extract_shifted_xm(u140m xm, uint32_t w, uint64_t *out_key_lo, uint1
     *out_key_hi16 = (uint16_t)(s_hi & 0xffffu);
 }
 
-uint32_t eccp131_radix_store_abi_version(void) {
+ECCP131_API uint32_t eccp131_radix_store_abi_version(void) {
     return ECCP131_RADIX_STORE_ABI_VERSION;
 }
 
-int eccp131_verify_dpbin_batch(
+ECCP131_API int eccp131_verify_dpbin_batch(
     const uint8_t *raw_recs,
     size_t count,
     uint32_t w,
@@ -305,7 +311,7 @@ static inline bool entry_same_fp80(RadixEntry131 a, RadixEntry131 b) {
  * Empty slots must be initialized to key_hi_rec == UINT64_MAX.
  * cap must be a power of two >= 4. Returns number of candidate pairs found
  * (up to max_pairs stored in out_pairs; returns -1 on invalid args). */
-int64_t eccp131_hot_cache_probe_insert(
+ECCP131_API int64_t eccp131_hot_cache_probe_insert(
     RadixEntry131 *cache,
     size_t cap,
     const uint64_t *key_lo,
@@ -432,7 +438,7 @@ static int radix_sort_entries(RadixEntry131 *entries, size_t n, RadixEntry131 *s
 /* Scan an already-sorted, deduplicated shard array[0..uniq) and emit O(k) linear
  * equivalence-class pairs (r_anchor, r_member) for every equal-fp80 run whose newest
  * record ID >= min_new_rec_id. */
-int64_t eccp131_rescan_sorted_shard(
+ECCP131_API int64_t eccp131_rescan_sorted_shard(
     const RadixEntry131 *entries,
     size_t uniq,
     uint64_t min_new_rec_id,
@@ -475,7 +481,7 @@ int64_t eccp131_rescan_sorted_shard(
  * equivalence-class pairs containing at least one newly appended record.
  * Writes the computed min_new_rec_id to *out_min_new_rec_id so an overflow rescan can
  * preserve the exact delta filter without resetting min_new_rec_id to 0. */
-int64_t eccp131_sort_and_scan_shard(
+ECCP131_API int64_t eccp131_sort_and_scan_shard(
     RadixEntry131 *entries,
     size_t n,
     size_t sorted_prefix,
@@ -571,7 +577,7 @@ static inline bool u64_sorted_contains(const uint64_t *arr, size_t n, uint64_t t
  * writing the updated kept count to *out_kept, the updated sorted_prefix to
  * *out_new_sorted_prefix, and removed record IDs to out_removed_rids (up to max_removed).
  * Returns total number of removed entries (>= 0), or -1 on invalid arguments. */
-int64_t eccp131_filter_pruned_entries(
+ECCP131_API int64_t eccp131_filter_pruned_entries(
     RadixEntry131 *entries,
     size_t n,
     size_t sorted_prefix,

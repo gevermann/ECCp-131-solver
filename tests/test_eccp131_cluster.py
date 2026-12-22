@@ -146,7 +146,7 @@ def _build_wire_transport_if_tcp_sandboxed(srv: c131.CoordinatorHTTPServer):
                     req_hdrs["Content-Length"] = str(len(body))
                 try:
                     conn.request(method, path, body=body, headers=req_hdrs)
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
                     # Server may send an early 411/413/503 response and close before reading a rejected body
                     pass
                 resp = conn.getresponse()
@@ -164,7 +164,8 @@ def _build_wire_transport_if_tcp_sandboxed(srv: c131.CoordinatorHTTPServer):
 class EccP131ClusterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["make", "-C", str(ROOT)], check=True)
+        if sys.platform != "win32":
+            subprocess.run(["make", "-C", str(ROOT)], check=True)
 
     def test_c11_batch_verifier_rejects_all_malformed_and_off_curve_records(self):
         w = 6
@@ -297,8 +298,9 @@ class EccP131ClusterTests(unittest.TestCase):
                 r2 = store.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
                 self.assertTrue(r2["solved"])
                 self.assertEqual(store.solution, l_test)
-                sol_mode = stat.S_IMODE(os.stat(store.solution_path).st_mode)
-                self.assertEqual(sol_mode, 0o600)
+                if sys.platform != "win32":
+                    sol_mode = stat.S_IMODE(os.stat(store.solution_path).st_mode)
+                    self.assertEqual(sol_mode, 0o600)
 
             with c131.RadixDpStore(
                 td_hot, w=w, q_point=q_test, hot_cache_slots=64, start_overrides=overrides
@@ -425,7 +427,7 @@ class EccP131ClusterTests(unittest.TestCase):
                             try:
                                 try:
                                     conn.request(m, p, body=b, headers=h)
-                                except (BrokenPipeError, ConnectionResetError):
+                                except ConnectionError:
                                     pass
                                 r = conn.getresponse()
                                 return int(r.status), r.read()
@@ -1698,7 +1700,10 @@ class EccP131ClusterTests(unittest.TestCase):
                         else:
                             c_cl = http.client.HTTPConnection(host, port, timeout=5.0)
                             try:
-                                c_cl.request("POST", "/api/v1/lease", body=body_min, headers=hdr_cl)
+                                try:
+                                    c_cl.request("POST", "/api/v1/lease", body=body_min, headers=hdr_cl)
+                                except ConnectionError:
+                                    pass
                                 r_cl = c_cl.getresponse()
                                 r_cl.read()
                                 st_cl = r_cl.status

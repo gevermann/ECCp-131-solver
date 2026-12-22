@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - "native/**"
+      - "scripts/**"
+      - "docker/**"
+      - "Makefile"
+      - "eccp131_solver.py"
+      - "eccp131_cluster.py"
+      - "tests/test_*.py"
+      - ".github/workflows/release-worker.yml"
   workflow_dispatch:
     inputs:
       cuda_devel_image:
@@ -29,7 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build C11 libraries and run CPU/cluster/harness test suites
-        run: make test
+        run: |
+          make test
+          python3 scripts/worker_cli.py --help
+          python3 scripts/worker_cli.py --version
 
   build-docker-worker:
     needs: test-cpu
@@ -121,3 +134,356 @@ jobs:
             org.opencontainers.image.source=${{ steps.meta.outputs.source_url }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
+
+  build-linux-binary:
+    needs: test-cpu
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space for CUDA 12.8 Ubuntu 22.04 build container
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo docker system prune -af
+          df -h
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Determine release version label
+        id: ver
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            echo "label=${REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=sha-${SHORT_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build portable Linux x86_64 CUDA fatbin (sm_80..sm_120, static cudart) and bundle binary
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.label }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src" \
+            -w /src \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e BUILD_VERSION="${BUILD_VERSION}" \
+            nvidia/cuda:12.8.1-devel-ubuntu22.04 \
+            bash -euo pipefail -c '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends build-essential python3 python3-pip python3-dev binutils
+              make clean
+              make cuda-fatbin ARCH_FLAGS=""
+              LDD_OUT=$(ldd native/libeccp131_cuda.so)
+              printf "%s\n" "$LDD_OUT"
+              if grep -q "libcudart" <<< "$LDD_OUT"; then
+                echo "ERROR: libeccp131_cuda.so must link cudart statically" >&2
+                exit 1
+              fi
+              python3 -m pip install --no-cache-dir "pyinstaller==6.13.0" certifi
+              python3 -u scripts/package_binary.py --version "${BUILD_VERSION}" --out-dir dist
+              make clean
+              chown -R $(stat -c "%u:%g" /src) dist
+            '
+
+      - name: Verify standalone Linux binary on host runner with ZERO CUDA Toolkit
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.label }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/linux-smoke
+          tar -xzf dist/eccp131-worker-linux-x86_64.tar.gz -C /tmp/linux-smoke
+          OUT=$(/tmp/linux-smoke/eccp131-worker/eccp131-worker --version 2>/tmp/linux-smoke/stderr.txt)
+          echo "$OUT"
+          if [[ -s /tmp/linux-smoke/stderr.txt ]]; then
+            echo "ERROR: unexpected stderr from Linux standalone binary:" >&2
+            cat /tmp/linux-smoke/stderr.txt >&2
+            exit 1
+          fi
+          grep -Fq "eccp131-worker ${BUILD_VERSION} " <<< "$OUT"
+          grep -Fq "cpu_abi=6" <<< "$OUT"
+          grep -Fq "radix_abi=1" <<< "$OUT"
+          grep -Fq "cuda_abi=11" <<< "$OUT"
+          /tmp/linux-smoke/eccp131-worker/eccp131-worker --help >/dev/null
+          /tmp/linux-smoke/eccp131-worker/eccp131-worker worker --help >/dev/null
+
+      - name: Upload Linux binary archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eccp131-worker-linux-x86_64
+          path: dist/eccp131-worker-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-macos-binary:
+    needs: test-cpu
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine release version label
+        id: ver
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            echo "label=${REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=sha-${SHORT_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build portable Apple Silicon Metal & C11 libraries and run tests
+        run: |
+          set -euo pipefail
+          make clean
+          make metal ARCH_FLAGS="-arch arm64 -mmacosx-version-min=13.0"
+          otool -L native/libeccp131_metal.dylib native/libeccp131_cpu_replay.dylib native/libeccp131_radix_store.dylib
+          python3 -u tests/test_eccp131_solver.py -v
+          python3 -u tests/test_eccp131_cluster.py -v
+          python3 -u tests/test_eccp131_metal.py -v
+          python3 -u tests/test_worker_cli.py -v
+
+      - name: Bundle and smoke-test macOS arm64 standalone binary
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.label }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir "pyinstaller==6.13.0" certifi
+          python3 -u scripts/package_binary.py --version "${BUILD_VERSION}" --out-dir dist
+          mkdir -p /tmp/macos-smoke
+          tar -xzf dist/eccp131-worker-macos-arm64.tar.gz -C /tmp/macos-smoke
+          OUT=$(/tmp/macos-smoke/eccp131-worker/eccp131-worker --version 2>/tmp/macos-smoke/stderr.txt)
+          echo "$OUT"
+          if [[ -s /tmp/macos-smoke/stderr.txt ]]; then
+            echo "ERROR: unexpected stderr from macOS standalone binary:" >&2
+            cat /tmp/macos-smoke/stderr.txt >&2
+            exit 1
+          fi
+          grep -Fq "eccp131-worker ${BUILD_VERSION} " <<< "$OUT"
+          grep -Fq "cpu_abi=6" <<< "$OUT"
+          grep -Fq "radix_abi=1" <<< "$OUT"
+          grep -Fq "metal_abi=1" <<< "$OUT"
+
+      - name: Upload macOS arm64 binary archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eccp131-worker-macos-arm64
+          path: dist/eccp131-worker-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  build-windows-binary:
+    needs: test-cpu
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine release version label
+        id: ver
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          if ($env:REF_TYPE -eq "tag") {
+            "label=$env:REF_NAME" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            $short = $env:SHORT_SHA.Substring(0, 7)
+            "label=sha-$short" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Install CUDA Toolkit 12.8.1 (nvcc + cudart only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installer = "$env:TEMP\cuda_12.8.1_windows_network.exe"
+          curl.exe -fsSL -o $installer "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8" -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "CUDA 12.8.1 network installer failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin"
+          if (-not (Test-Path "$cudaBin\nvcc.exe")) {
+            throw "nvcc.exe not found at $cudaBin"
+          }
+          & "$cudaBin\nvcc.exe" --version
+
+      - name: Build Windows x64 C11 + CUDA fatbin DLLs (sm_80..sm_120, static cudart)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL (
+            echo ERROR: Visual Studio C++ x64 build tools not found >&2
+            exit /b 1
+          )
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          set "PATH=%CUDA_PATH%\bin;%PATH%"
+          cl /nologo /O2 /MT /std:c11 /W3 /LD /Fo:native\ native\eccp131_cpu_replay.c /Fe:native\eccp131_cpu_replay.dll || exit /b 1
+          cl /nologo /O2 /MT /std:c11 /W3 /LD /Fo:native\ native\eccp131_radix_store.c /Fe:native\eccp131_radix_store.dll || exit /b 1
+          nvcc --threads 0 --cudart static -O3 -std=c++17 ^
+            -gencode arch=compute_80,code=sm_80 ^
+            -gencode arch=compute_86,code=sm_86 ^
+            -gencode arch=compute_89,code=sm_89 ^
+            -gencode arch=compute_90,code=sm_90 ^
+            -gencode arch=compute_100,code=sm_100 ^
+            -gencode arch=compute_120,code=sm_120 ^
+            -gencode arch=compute_120,code=compute_120 ^
+            -Xcompiler /MT,/O2 --shared native\eccp131_cuda.cu -o native\eccp131_cuda.dll || exit /b 1
+          del /q native\*.obj native\*.lib native\*.exp 2>nul
+          dir native\*.dll
+          dumpbin /nologo /dependents native\eccp131_cuda.dll native\eccp131_cpu_replay.dll native\eccp131_radix_store.dll > "%TEMP%\eccp131_dll_deps.txt" || (
+            del /q "%TEMP%\eccp131_dll_deps.txt" 2>nul
+            exit /b 1
+          )
+          type "%TEMP%\eccp131_dll_deps.txt"
+          findstr /i "cudart vcruntime msvcp" "%TEMP%\eccp131_dll_deps.txt" && (
+            echo ERROR: Windows DLL has dynamic cudart or MSVC runtime dependency >&2
+            del /q "%TEMP%\eccp131_dll_deps.txt" 2>nul
+            exit /b 1
+          )
+          del /q "%TEMP%\eccp131_dll_deps.txt"
+          exit /b 0
+
+      - name: Run Windows Python + C11 + CUDA DLL ABI test suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -u tests\test_eccp131_solver.py -v
+          python -u tests\test_eccp131_cluster.py -v
+          python -u tests\test_worker_cli.py -v
+          python -u -c "import eccp131_solver as s; lib = s.load_eccp131_cuda_lib(); assert lib.eccp131_cuda_abi_version() == 11; print('Windows CUDA DLL ABI OK:', lib.eccp131_cuda_abi_version())"
+
+      - name: Bundle and smoke-test Windows x86_64 standalone binary (without CUDA SDK on PATH)
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.label }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --no-cache-dir "pyinstaller==6.13.0" certifi
+          python -u scripts\package_binary.py --version "$env:BUILD_VERSION" --out-dir dist
+          $smokeDir = "$env:TEMP\win-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          Expand-Archive -Path "dist\eccp131-worker-windows-x86_64.zip" -DestinationPath $smokeDir
+          # Strip CUDA paths before running extracted binary to verify zero CUDA Toolkit dependency
+          $env:CUDA_PATH = ""
+          $env:Path = ($env:Path -split ';' | Where-Object { $_ -and ($_ -notmatch 'NVIDIA GPU Computing Toolkit') }) -join ';'
+          $stderrFile = "$smokeDir\stderr.txt"
+          $stdoutFile = "$smokeDir\stdout.txt"
+          $proc = Start-Process -FilePath "$smokeDir\eccp131-worker\eccp131-worker.exe" -ArgumentList "--version" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+          $out = if (Test-Path $stdoutFile) { [string](Get-Content -Raw $stdoutFile) } else { "" }
+          $err = if (Test-Path $stderrFile) { ([string](Get-Content -Raw $stderrFile)).Trim() } else { "" }
+          if ($proc.ExitCode -ne 0) {
+            if ($out) { Write-Host $out }
+            if ($err) { Write-Error $err -ErrorAction Continue }
+            throw "Windows standalone binary exited with code $($proc.ExitCode)"
+          }
+          if ($err) {
+            throw "Unexpected stderr from Windows standalone binary: $err"
+          }
+          Write-Host $out
+          if (-not $out.Contains("eccp131-worker $($env:BUILD_VERSION) ") -or -not $out.Contains("cpu_abi=6") -or -not $out.Contains("radix_abi=1") -or -not $out.Contains("cuda_abi=11")) {
+            throw "Unexpected Windows standalone smoke output: $out"
+          }
+
+      - name: Upload Windows x86_64 binary archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eccp131-worker-windows-x86_64
+          path: dist/eccp131-worker-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-docker-worker
+      - build-linux-binary
+      - build-macos-binary
+      - build-windows-binary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform release archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          sha256sum \
+            eccp131-worker-windows-x86_64.zip \
+            eccp131-worker-linux-x86_64.tar.gz \
+            eccp131-worker-macos-arm64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          OWNER_LC=$(printf '%s' "${REPO%%/*}" | tr '[:upper:]' '[:lower:]')
+          cat > /tmp/release_notes.md <<EOF
+          ## Certicom ECCp-131 Pre-Built GPU Workers
+
+          Zero-compiler, zero-Python-install standalone binaries for joining the public search at [eccp131.org](https://eccp131.org).
+
+          | Platform | GPU Backend | Supported GPUs | Archive |
+          |---|---|---|---|
+          | **Windows x64** | NVIDIA CUDA 12.8 (\`sm_80..sm_120\`, static \`cudart\`) | RTX 30xx / 40xx / 50xx, A100, H100, B200 (Driver R570+) | \`eccp131-worker-windows-x86_64.zip\` |
+          | **Linux x64** | NVIDIA CUDA 12.8 (\`sm_80..sm_120\`, static \`cudart\`, glibc 2.35+) | RTX 30xx / 40xx / 50xx, A100, H100, B200 (Driver R570+) | \`eccp131-worker-linux-x86_64.tar.gz\` |
+          | **macOS Apple Silicon** | Native Metal GPU (\`arm64\`, macOS 13+) | M1 / M2 / M3 / M4 / M5 / M6 (Base, Pro, Max, Ultra) | \`eccp131-worker-macos-arm64.tar.gz\` |
+          | **Docker (Linux / WSL2 / Vast / RunPod)** | NVIDIA CUDA 12.8 (\`sm_80..sm_120\`) | \`ghcr.io/${OWNER_LC}/eccp131-worker:latest\` | GHCR |
+
+          ### Quick Start
+          - **Windows (PowerShell):** Extract \`eccp131-worker-windows-x86_64.zip\`, then run:
+            \`.\\eccp131-worker\\eccp131-worker.exe --coordinator=https://coord.eccp131.org --worker-id=euler --team=Blue --gpus all\`
+          - **macOS (Apple Silicon) / Linux:** Extract tarball (\`curl -fsSL ... | tar -xz\`), then run:
+            \`./eccp131-worker/eccp131-worker --coordinator=https://coord.eccp131.org --worker-id=euler --team=Blue --gpus all\`
+          - **Benchmark & verify your GPU:** append \`--bench\` instead of coordinator flags.
+
+          Verify downloads against \`SHA256SUMS.txt\`.
+          EOF
+          PRERELEASE_FLAG=()
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" --repo "$REPO" --clobber \
+              release-assets/eccp131-worker-windows-x86_64.zip \
+              release-assets/eccp131-worker-linux-x86_64.tar.gz \
+              release-assets/eccp131-worker-macos-arm64.tar.gz \
+              release-assets/SHA256SUMS.txt
+          else
+            gh release create "$TAG_NAME" --repo "$REPO" \
+              "${PRERELEASE_FLAG[@]}" \
+              --title "ECCp-131 Worker ${TAG_NAME}" \
+              --notes-file /tmp/release_notes.md \
+              release-assets/eccp131-worker-windows-x86_64.zip \
+              release-assets/eccp131-worker-linux-x86_64.tar.gz \
+              release-assets/eccp131-worker-macos-arm64.tar.gz \
+              release-assets/SHA256SUMS.txt
+          fi
