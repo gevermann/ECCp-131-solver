@@ -100,10 +100,16 @@ jobs:
               TAGS="${TAGS},${IMG}:latest"
             fi
           fi
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            BUILD_VER="${REF_NAME}"
+          else
+            BUILD_VER="sha-${SHORT_SHA:0:7}"
+          fi
           {
             echo "devel_image=${DEVEL_IMG}"
             echo "runtime_image=${RUNTIME_IMG}"
             echo "tags=${TAGS}"
+            echo "build_version=${BUILD_VER}"
             echo "source_url=https://github.com/${REPO_NAME}"
           } >> "$GITHUB_OUTPUT"
 
@@ -118,7 +124,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push linux/amd64 multi-arch CUDA worker image (sm_80..sm_120)
+      - name: Build and push linux/amd64 multi-arch CUDA worker image (sm_61..sm_120)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -129,6 +135,7 @@ jobs:
           build-args: |
             CUDA_DEVEL_IMAGE=${{ steps.meta.outputs.devel_image }}
             CUDA_RUNTIME_IMAGE=${{ steps.meta.outputs.runtime_image }}
+            BUILD_VERSION=${{ steps.meta.outputs.build_version }}
           labels: |
             org.opencontainers.image.title=eccp131-worker
             org.opencontainers.image.source=${{ steps.meta.outputs.source_url }}
@@ -160,7 +167,7 @@ jobs:
             echo "label=sha-${SHORT_SHA:0:7}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build portable Linux x86_64 CUDA fatbin (sm_80..sm_120, static cudart) and bundle binary
+      - name: Build portable Linux x86_64 CUDA fatbin (sm_61..sm_120, static cudart) and bundle binary
         env:
           BUILD_VERSION: ${{ steps.ver.outputs.label }}
         run: |
@@ -323,7 +330,7 @@ jobs:
           }
           & "$cudaBin\nvcc.exe" --version
 
-      - name: Build Windows x64 C11 + CUDA fatbin DLLs (sm_80..sm_120, static cudart)
+      - name: Build Windows x64 C11 + CUDA fatbin DLLs (sm_61..sm_120, static cudart)
         shell: cmd
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
@@ -336,7 +343,10 @@ jobs:
           set "PATH=%CUDA_PATH%\bin;%PATH%"
           cl /nologo /O2 /MT /std:c11 /W3 /LD /Fo:native\ native\eccp131_cpu_replay.c /Fe:native\eccp131_cpu_replay.dll || exit /b 1
           cl /nologo /O2 /MT /std:c11 /W3 /LD /Fo:native\ native\eccp131_radix_store.c /Fe:native\eccp131_radix_store.dll || exit /b 1
-          nvcc --threads 0 --cudart static -O3 -std=c++17 ^
+          nvcc --threads 0 --cudart static -Wno-deprecated-gpu-targets -O3 -std=c++17 ^
+            -gencode arch=compute_61,code=sm_61 ^
+            -gencode arch=compute_70,code=sm_70 ^
+            -gencode arch=compute_75,code=sm_75 ^
             -gencode arch=compute_80,code=sm_80 ^
             -gencode arch=compute_86,code=sm_86 ^
             -gencode arch=compute_89,code=sm_89 ^
@@ -454,10 +464,10 @@ jobs:
 
           | Platform | GPU Backend | Supported GPUs | Archive |
           |---|---|---|---|
-          | **Windows x64** | NVIDIA CUDA 12.8 (\`sm_80..sm_120\`, static \`cudart\`) | RTX 30xx / 40xx / 50xx, A100, H100, B200 (Driver R570+) | \`eccp131-worker-windows-x86_64.zip\` |
-          | **Linux x64** | NVIDIA CUDA 12.8 (\`sm_80..sm_120\`, static \`cudart\`, glibc 2.35+) | RTX 30xx / 40xx / 50xx, A100, H100, B200 (Driver R570+) | \`eccp131-worker-linux-x86_64.tar.gz\` |
+          | **Windows x64** | NVIDIA CUDA 12.8 (\`sm_61..sm_120\`, static \`cudart\`) | GTX 10xx / 16xx, RTX 20xx / 30xx / 40xx / 50xx, V100 / T4 / A100 / H100 / B200 (Driver 572.61+) | \`eccp131-worker-windows-x86_64.zip\` |
+          | **Linux x64** | NVIDIA CUDA 12.8 (\`sm_61..sm_120\`, static \`cudart\`, glibc 2.35+) | GTX 10xx / 16xx, RTX 20xx / 30xx / 40xx / 50xx, V100 / T4 / A100 / H100 / B200 (Driver R570+) | \`eccp131-worker-linux-x86_64.tar.gz\` |
           | **macOS Apple Silicon** | Native Metal GPU (\`arm64\`, macOS 13+) | M1 / M2 / M3 / M4 / M5 / M6 (Base, Pro, Max, Ultra) | \`eccp131-worker-macos-arm64.tar.gz\` |
-          | **Docker (Linux / WSL2 / Vast / RunPod)** | NVIDIA CUDA 12.8 (\`sm_80..sm_120\`) | \`ghcr.io/${OWNER_LC}/eccp131-worker:latest\` | GHCR |
+          | **Docker (Linux / WSL2 / Vast / RunPod)** | NVIDIA CUDA 12.8 (\`sm_61..sm_120\`) | \`ghcr.io/${OWNER_LC}/eccp131-worker:latest\` | GHCR |
 
           ### Quick Start
           - **Windows (PowerShell):** Extract \`eccp131-worker-windows-x86_64.zip\`, then run:

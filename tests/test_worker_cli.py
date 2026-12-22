@@ -500,6 +500,395 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
                 )
                 subprocess.run([node, "-e", probe], check=True)
 
+        # Verify Makefile and release workflow CUDA fatbin targets stay in sync (sm_61..sm_120 + PTX)
+        makefile_txt = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+        wf_txt = (REPO_ROOT / ".github" / "workflows" / "release-worker.yml").read_text(encoding="utf-8")
+        for gencode in (
+            "arch=compute_61,code=sm_61",
+            "arch=compute_70,code=sm_70",
+            "arch=compute_75,code=sm_75",
+            "arch=compute_80,code=sm_80",
+            "arch=compute_86,code=sm_86",
+            "arch=compute_89,code=sm_89",
+            "arch=compute_90,code=sm_90",
+            "arch=compute_100,code=sm_100",
+            "arch=compute_120,code=sm_120",
+            "arch=compute_120,code=compute_120",
+        ):
+            self.assertIn(gencode, makefile_txt)
+            self.assertIn(gencode, wf_txt)
+
+        # Static preprocessor sanity on native/eccp131_cuda.cu (balanced #if/#endif, General kernel unguarded for sm_61+)
+        cu_txt = (REPO_ROOT / "native" / "eccp131_cuda.cu").read_text(encoding="utf-8")
+        depth = 0
+        for line in cu_txt.splitlines():
+            s = line.lstrip()
+            if re.match(r"#\s*(?:if|ifdef|ifndef)\b", s):
+                depth += 1
+            elif re.match(r"#\s*endif\b", s):
+                depth -= 1
+                self.assertGreaterEqual(depth, 0)
+        self.assertEqual(depth, 0)
+        m_gen = re.search(r"void eccp131_walk_general_kernel\([^)]*\)\s*\{([^\n]*\n[^\n]*)", cu_txt, flags=re.DOTALL)
+        self.assertIsNotNone(m_gen)
+        self.assertNotIn("__CUDA_ARCH__", m_gen.group(1))
+
+
+class TestHardwareTelemetryAndSummary(unittest.TestCase):
+    def test_sanitize_gpu_info_validation_and_bounds(self):
+        raw = {
+            "device_name": "NVIDIA GeForce GTX 1080 Ti\r\n\x1b[31m",
+            "backend": "cuda",
+            "platform": "win32/AMD64",
+            "worker_version": "v0.2.1",
+            "is_warpspec": False,
+            "device_id": 0,
+            "total_walks": 161280,
+            "compute_cap": 61,
+            "evil_extra": "ignored",
+        }
+        clean = c131._sanitize_gpu_info(raw)
+        self.assertEqual(
+            clean,
+            {
+                "device_name": "NVIDIA GeForce GTX 1080 Ti",
+                "backend": "cuda",
+                "platform": "win32/AMD64",
+                "worker_version": "v0.2.1",
+                "is_warpspec": False,
+                "device_id": 0,
+                "total_walks": 161280,
+                "compute_cap": 61,
+            },
+        )
+        # Reject bool masquerading as int, floats, negative, and out-of-range numeric fields
+        bad = {
+            "device_id": True,
+            "total_walks": -5,
+            "compute_cap": False,
+            "is_warpspec": 1,
+            "device_name": "\x1b[31m\x00\n\t",
+        }
+        self.assertEqual(c131._sanitize_gpu_info(bad), {})
+        self.assertEqual(c131._sanitize_gpu_info({"compute_cap": 0}), {})
+        self.assertEqual(c131._sanitize_gpu_info({"compute_cap": 1000}), {})
+        self.assertEqual(c131._sanitize_gpu_info({"compute_cap": 61.5}), {})
+        self.assertEqual(c131._sanitize_gpu_info({"device_id": -1, "total_walks": 100_000_001}), {})
+        self.assertEqual(c131._sanitize_gpu_info({"device_id": 1025}), {})
+        self.assertEqual(c131._sanitize_gpu_info("not-a-dict"), {})
+
+    def test_worker_build_version_and_lease_telemetry_emission(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clean_env = {k: v for k, v in os.environ.items() if k != "ECCP131_BUILD_VERSION"}
+            with mock.patch.object(s131, "ROOT_DIR", root), mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(c131._worker_build_version(), "source")
+                (root / "BUILD_VERSION").write_bytes(b"v0.2.1\xff\xfe\x1b[32m\n")
+                self.assertEqual(c131._worker_build_version(), "v0.2.1")
+                (root / "BUILD_VERSION").write_text("x" * 120, encoding="utf-8")
+                self.assertEqual(len(c131._worker_build_version()), 64)
+            with mock.patch.dict(os.environ, {"ECCP131_BUILD_VERSION": "v9.8.7\x1b[0m"}, clear=False):
+                self.assertEqual(c131._worker_build_version(), "v9.8.7")
+
+            # Verify DistributedLeaseWorker emits platform, worker_version, compute_cap & logs General | sm_61
+            captured_gpu_info: list[dict] = []
+
+            def _fake_transport(method, path, body, headers, timeout):
+                import json
+                camp_doc = {
+                    "w": 4,
+                    "q_point_x_hex": "0x3aa6f004fc62e2da1ed0bfb62c3ffb568",
+                    "q_point_y_hex": "0x9c21c284ba8a445bb2701bf55e3a67ed",
+                    "tag_hex": "656363703133312d7631",
+                    "max_steps": 4096,
+                    "default_lease_seeds": 64,
+                    "max_lease_seeds": 64,
+                    "max_untrusted_lease_seeds": 64,
+                }
+                if path == "/api/v1/status":
+                    return 200, json.dumps({"solved": False, "campaign": camp_doc}).encode("utf-8")
+                if path == "/api/v1/lease":
+                    captured_gpu_info.append(json.loads(body.decode("utf-8")).get("gpu_info", {}))
+                    return 200, json.dumps({
+                        "solved": False,
+                        "campaign": camp_doc,
+                        "lease": {"lease_id": "deadbeef01", "lease_token": "T1", "seed_lo": 1, "seed_hi": 65, "expires_at": 9999999999},
+                    }).encode("utf-8")
+                if path == "/api/v1/release":
+                    return 200, b'{"ok":true}'
+                return 200, b'{"ok":true}'
+
+            err_buf = io.StringIO()
+            fake_health = {
+                "backend": "cuda",
+                "device_id": 0,
+                "device_name": "NVIDIA GeForce GTX 1080 Ti",
+                "is_warpspec": False,
+                "compute_cap": 61,
+                "power_limit_watts": None,
+                "measured_raw_bps": None,
+                "batch_per_thread": 12,
+                "num_threads": 13440,
+                "stopped": False,
+            }
+            worker = c131.DistributedLeaseWorker(
+                coordinator_url="http://127.0.0.1:13100",
+                work_dir=root / "w_tel",
+                worker_id="win-1080ti",
+                status_interval_sec=30.0,
+                transport=_fake_transport,
+                allow_insecure_http=True,
+            )
+
+            class _StopEngine:
+                def __init__(self, **kw):
+                    self.total_walks = 161280
+                    self.num_threads = 13440
+                    self.batch_per_thread = 12
+                    self.steps_done = 0
+                    self.cycle_escapes = 0
+                    self.abandoned = 0
+                    self.device_name = "NVIDIA GeForce GTX 1080 Ti"
+                    self.is_warpspec = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def step(self, *a, **kw):
+                    worker.request_stop()
+                    return []
+
+                def save_slot_checkpoint(self, p):
+                    pass
+
+            with mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"), \
+                 mock.patch.object(c131, "check_spot_gpu_health", return_value=fake_health), \
+                 mock.patch.object(s131, "EccP131CudaSolver", _StopEngine), \
+                 mock.patch.dict(os.environ, {"ECCP131_BUILD_VERSION": "v0.2.1"}, clear=False), \
+                 mock.patch("sys.stderr", err_buf):
+                worker.run(max_batches=1, release_on_stop=True)
+
+            self.assertEqual(len(captured_gpu_info), 1)
+            gi = captured_gpu_info[0]
+            self.assertEqual(gi["device_name"], "NVIDIA GeForce GTX 1080 Ti")
+            self.assertEqual(gi["backend"], "cuda")
+            self.assertEqual(gi["compute_cap"], 61)
+            self.assertEqual(gi["worker_version"], "v0.2.1")
+            self.assertIs(gi["is_warpspec"], False)
+            self.assertIn("/", gi["platform"])
+            self.assertIn("General | sm_61", err_buf.getvalue())
+
+    def test_coordinator_hardware_telemetry_persistence_and_status_summary(self):
+        w = 4
+        table = s131.build_eccp131_table()
+        with tempfile.TemporaryDirectory() as td:
+            with c131.CoordinatorState(
+                td, w=w, allow_public_workers=True, audit_samples_untrusted=0, audit_rate_untrusted=0.0
+            ) as coord:
+                # 1. GTX 1080 Ti on Windows acquires lease and submits a verified DP
+                acq1 = coord.acquire_lease(
+                    worker_id="win-1080ti",
+                    requested_seeds=64,
+                    gpu_info={
+                        "device_name": "NVIDIA GeForce GTX 1080 Ti",
+                        "device_id": 0,
+                        "backend": "cuda",
+                        "platform": "win32/AMD64",
+                        "worker_version": "v0.2.1",
+                        "compute_cap": 61,
+                        "is_warpspec": False,
+                        "total_walks": 161280,
+                    },
+                )
+                l1 = acq1["lease"]
+                eng = c131.CpuSimulatedWalkEngine(
+                    w=w, num_threads=1, batch_per_thread=1, max_len=4096,
+                    rng_t=iter([l1["seed_lo"]]).__next__, init_walks=True, table=table,
+                )
+                dp1 = eng.step(4096, auto_replace=False)[0]
+                coord.submit_dpbin(
+                    lease_id=l1["lease_id"],
+                    lease_token=l1["lease_token"],
+                    batch_seq=1,
+                    raw_dpbin=c131.pack_dpbin_record(dp1),
+                    steps_delta=dp1["steps"],
+                    seed_cursor=l1["seed_lo"] + 1,
+                )
+
+                # 2. Apple M6 on macOS has an active lease (0 DPs so far)
+                acq2 = coord.acquire_lease(
+                    worker_id="mac-m6",
+                    requested_seeds=64,
+                    gpu_info={
+                        "device_name": "Apple M6",
+                        "device_id": 0,
+                        "backend": "metal",
+                        "platform": "darwin/arm64",
+                        "worker_version": "v0.2.1",
+                        "is_warpspec": False,
+                        "total_walks": 524288,
+                    },
+                )
+                self.assertEqual(acq2["lease"]["worker_id"], "mac-m6")
+
+                # 3. Inactive zero-DP Sybil worker must NOT appear in hardware_summary
+                acq3 = coord.acquire_lease(
+                    worker_id="sybil-idle",
+                    requested_seeds=16,
+                    gpu_info={"device_name": "Fake-Sybil-GPU", "backend": "cuda", "platform": "linux/x86_64"},
+                )
+                coord.release_lease(
+                    acq3["lease"]["lease_id"], acq3["lease"]["lease_token"], seed_cursor=acq3["lease"]["seed_lo"]
+                )
+
+                # 4. Banned worker must NOT appear in hardware_summary
+                coord.acquire_lease(
+                    worker_id="cheater-gpu",
+                    requested_seeds=16,
+                    gpu_info={"device_name": "Cheater-GPU", "backend": "cuda", "platform": "linux/x86_64"},
+                )
+                with coord._lock:
+                    coord.workers["public:cheater-gpu"]["banned"] = True
+
+                # Release l1 so win-1080ti has 0 active leases and 1 verified DP
+                coord.release_lease(l1["lease_id"], l1["lease_token"], seed_cursor=l1["seed_lo"] + 1)
+                st = coord.get_status()
+                hw = st["hardware_summary"]
+                self.assertEqual(len(hw), 2)
+                self.assertEqual(hw[0]["device_name"], "NVIDIA GeForce GTX 1080 Ti")
+                self.assertEqual(hw[0]["platform"], "win32/AMD64")
+                self.assertEqual(hw[0]["compute_cap"], 61)
+                self.assertEqual(hw[0]["dps_accepted"], 1)
+                self.assertEqual(hw[0]["workers"], 1)
+                self.assertEqual(hw[0]["active_leases"], 0)
+                self.assertEqual(hw[1]["device_name"], "Apple M6")
+                self.assertEqual(hw[1]["platform"], "darwin/arm64")
+                self.assertIsNone(hw[1]["compute_cap"])
+                self.assertEqual(hw[1]["active_leases"], 1)
+                self.assertEqual(hw[1]["workers"], 1)
+
+            # Reopen CoordinatorState from disk to verify last_gpu_info persists across restart
+            with c131.CoordinatorState(
+                td, w=w, allow_public_workers=True, audit_samples_untrusted=0, audit_rate_untrusted=0.0
+            ) as coord2:
+                with coord2._lock:
+                    w1_gpu = coord2.workers["public:win-1080ti"].get("last_gpu_info")
+                self.assertEqual(w1_gpu["device_name"], "NVIDIA GeForce GTX 1080 Ti")
+                self.assertEqual(w1_gpu["platform"], "win32/AMD64")
+                self.assertEqual(w1_gpu["worker_version"], "v0.2.1")
+                self.assertEqual(w1_gpu["compute_cap"], 61)
+                hw_reopen = coord2.get_status()["hardware_summary"]
+                self.assertEqual(hw_reopen[0]["device_name"], "NVIDIA GeForce GTX 1080 Ti")
+                self.assertEqual(hw_reopen[0]["dps_accepted"], 1)
+
+                # Backwards-compat fallback when last_gpu_info is absent (older state file)
+                with coord2._lock:
+                    coord2.workers["public:win-1080ti"].pop("last_gpu_info", None)
+                hw_fb = coord2.get_status()["hardware_summary"]
+                self.assertEqual(hw_fb[0]["device_name"], "NVIDIA GeForce GTX 1080 Ti")
+                self.assertEqual(hw_fb[0]["dps_accepted"], 1)
+
+    def test_hardware_summary_divergent_leases_legacy_corruption_and_sybil_budget(self):
+        w = 4
+        table = s131.build_eccp131_table()
+        with tempfile.TemporaryDirectory() as td:
+            with c131.CoordinatorState(
+                td, w=w, allow_public_workers=True, auth_token="fleet-secret",
+                audit_samples_untrusted=0, audit_rate_untrusted=0.0,
+            ) as coord:
+                # 1. Divergent active lease vs overwritten last_gpu_info (P1-1 regression)
+                a1 = coord.acquire_lease(
+                    worker_id="dual-host", requested_seeds=32, bearer_token="fleet-secret",
+                    gpu_info={"device_name": "RTX 4090", "backend": "cuda", "platform": "linux/x86_64", "compute_cap": 89, "is_warpspec": True},
+                )["lease"]
+                a2 = coord.acquire_lease(
+                    worker_id="dual-host", requested_seeds=32, bearer_token="fleet-secret",
+                    gpu_info={"device_name": "RTX 5090", "backend": "cuda", "platform": "linux/x86_64", "compute_cap": 120, "is_warpspec": True},
+                )["lease"]
+                # Release RTX 5090 while RTX 4090 stays active (0 DPs): RTX 4090 MUST show workers=1, active_leases=1!
+                coord.release_lease(a2["lease_id"], a2["lease_token"], seed_cursor=a2["seed_lo"])
+                hw_div = coord.get_status()["hardware_summary"]
+                self.assertEqual(len(hw_div), 1)
+                self.assertEqual(hw_div[0]["device_name"], "RTX 4090")
+                self.assertEqual(hw_div[0]["active_leases"], 1)
+                self.assertEqual(hw_div[0]["workers"], 1)
+                coord.release_lease(a1["lease_id"], a1["lease_token"], seed_cursor=a1["seed_lo"])
+
+                # 2. Verified DP profile must always outrank & survive 12 untrusted zero-DP Sybil profiles (P2-2)
+                lv = coord.acquire_lease(
+                    worker_id="honest-dp", requested_seeds=64,
+                    gpu_info={"device_name": "RTX 5070 Ti", "backend": "cuda", "platform": "linux/x86_64", "compute_cap": 120},
+                )["lease"]
+                eng = c131.CpuSimulatedWalkEngine(
+                    w=w, num_threads=1, batch_per_thread=1, max_len=4096,
+                    rng_t=iter([lv["seed_lo"]]).__next__, init_walks=True, table=table,
+                )
+                dpv = eng.step(4096, auto_replace=False)[0]
+                coord.submit_dpbin(
+                    lease_id=lv["lease_id"], lease_token=lv["lease_token"], batch_seq=1,
+                    raw_dpbin=c131.pack_dpbin_record(dpv), steps_delta=dpv["steps"], seed_cursor=lv["seed_lo"] + 1,
+                )
+                for i in range(12):
+                    coord.acquire_lease(
+                        worker_id=f"sybil-{i}", requested_seeds=16,
+                        gpu_info={"device_name": f"SpamGPU-{i:02d}", "backend": "cuda", "platform": "linux/x86_64"},
+                    )
+                hw_cap = coord.get_status()["hardware_summary"]
+                # 1 verified DP profile + at most 8 untrusted zero-DP profiles
+                self.assertEqual(len(hw_cap), 9)
+                self.assertEqual(hw_cap[0]["device_name"], "RTX 5070 Ti")
+                self.assertEqual(hw_cap[0]["dps_accepted"], 1)
+
+                # 3. Legacy/corrupted persisted state entries must sanitize cleanly without HTTP 500 (P1-2)
+                with coord._lock:
+                    coord.workers["public:legacy-dirty"] = {
+                        "worker_key": "public:legacy-dirty",
+                        "worker_id": "legacy-dirty",
+                        "dps_accepted": 5,
+                        "banned": False,
+                        "last_gpu_info": {"device_name": "\x1b[31m\x00"},  # invalid-only -> falls back to lease!
+                    }
+                    coord.leases["legacy-lease"] = {
+                        "lease_id": "legacy-lease",
+                        "worker_key": "public:legacy-dirty",
+                        "status": "released",
+                        "updated_at": float("nan"),
+                        "gpu_info": {
+                            "device_name": "Legacy\x1b[31mGPU\r\n",
+                            "backend": True,  # legacy non-str must be dropped
+                            "compute_cap": 99999,  # out of range must be dropped
+                        },
+                    }
+                    coord.workers["public:bad-dps"] = {
+                        "worker_key": "public:bad-dps",
+                        "worker_id": "bad-dps",
+                        "dps_accepted": True,  # bool must not count as int 1
+                        "banned": False,
+                        "last_gpu_info": {"device_name": "BoolDpsGPU"},
+                    }
+                    # Verify _build_hardware_summary_unlocked also survives non-dict entries directly
+                    coord.leases["tmp-bad"] = "bad"
+                    coord.workers["tmp-bad"] = 12345
+                    try:
+                        _, hw_direct = coord._build_hardware_summary_unlocked()
+                    finally:
+                        coord.leases.pop("tmp-bad", None)
+                        coord.workers.pop("tmp-bad", None)
+                self.assertTrue(any(r["device_name"] == "LegacyGPU" for r in hw_direct))
+                hw_leg = coord.get_status()["hardware_summary"]
+                by_dev = {r["device_name"]: r for r in hw_leg}
+                self.assertIn("LegacyGPU", by_dev)
+                self.assertEqual(by_dev["LegacyGPU"]["backend"], "unknown")
+                self.assertIsNone(by_dev["LegacyGPU"]["compute_cap"])
+                self.assertEqual(by_dev["LegacyGPU"]["dps_accepted"], 5)
+                self.assertNotIn("BoolDpsGPU", by_dev)
+                # Remove NaN entry before CoordinatorState.close() writes strict JSON
+                with coord._lock:
+                    coord.leases["legacy-lease"]["updated_at"] = 0.0
+
 
 if __name__ == "__main__":
     unittest.main()

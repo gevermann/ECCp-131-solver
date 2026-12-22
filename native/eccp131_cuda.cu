@@ -1732,6 +1732,7 @@ void eccp131_walk_warpspec_kernel(
     CycleItem131 * __restrict__ cycles,
     RunCounters * __restrict__ counters
 ) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
     extern __shared__ uint32_t smem[];
     constexpr uint32_t N_GRP      = 5u;  /* 5 symmetric 3-warp groups (0..14) */
     constexpr uint32_t COMM_SLOTS = 10u; /* 2 peer slots per group (gr=0 stages in sh_grp!) */
@@ -2049,6 +2050,11 @@ void eccp131_walk_warpspec_kernel(
             atomicAdd(&counters->steps_total, local_steps);
         }
     }
+#else
+    (void)params; (void)g_tbl; (void)x_lo_buf; (void)y_lo_buf; (void)xy4_buf;
+    (void)t_buf; (void)steps_buf; (void)snap_buf; (void)pref_lo_buf; (void)pref_hi_buf;
+    (void)events; (void)cycles; (void)counters;
+#endif
 }
 
 /* ==========================================================================
@@ -2206,6 +2212,7 @@ void eccp131_walk_warpspec_fast_kernel(
     EccP131Event * __restrict__ events,
     RunCounters * __restrict__ counters
 ) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
     extern __shared__ uint32_t smem[];
     constexpr uint32_t N_GRP      = 5u;
     constexpr uint32_t COMM_SLOTS = 10u;
@@ -2596,6 +2603,11 @@ void eccp131_walk_warpspec_fast_kernel(
             atomicAdd(&counters->steps_total, local_steps);
         }
     }
+#else
+    (void)params; (void)save_snap_on_exit; (void)g_tbl; (void)x_lo_buf; (void)y_lo_buf;
+    (void)xy4_buf; (void)t_buf; (void)steps_buf; (void)snap_buf; (void)pref_lo_buf;
+    (void)pref_hi_buf; (void)events; (void)counters;
+#endif
 }
 
 /* ==========================================================================
@@ -3952,9 +3964,9 @@ ECCP131_API void *eccp131_cuda_create_on_device(
         return NULL;
     }
 
-    /* Check WarpSpec 15+1 eligibility (num_threads % 480 == 0, B in {10, 12, 14, 16, 18}, <= 99 KiB SMEM) */
+    /* Check WarpSpec 15+1 eligibility (sm_80+, num_threads % 480 == 0, B in {10, 12, 14, 16, 18}, <= 99 KiB SMEM) */
     ctx->use_warpspec = 0;
-    if ((params->num_threads % WS_WALKER_THREADS) == 0u) {
+    if (prop.major >= 8 && (params->num_threads % WS_WALKER_THREADS) == 0u) {
         if (params->batch_per_thread == 10u && configure_warpspec_for_b<5>(params->w)) {
             ctx->use_warpspec = 1;
         } else if (params->batch_per_thread == 12u && configure_warpspec_for_b<6>(params->w)) {
