@@ -388,8 +388,8 @@ jobs:
           $stderrFile = "$smokeDir\stderr.txt"
           $stdoutFile = "$smokeDir\stdout.txt"
           $proc = Start-Process -FilePath "$smokeDir\eccp131-worker\eccp131-worker.exe" -ArgumentList "--version" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
-          $out = if (Test-Path $stdoutFile) { [string](Get-Content -Raw $stdoutFile) } else { "" }
-          $err = if (Test-Path $stderrFile) { ([string](Get-Content -Raw $stderrFile)).Trim() } else { "" }
+          $out = if (Test-Path $stdoutFile) { [System.IO.File]::ReadAllText($stdoutFile) } else { "" }
+          $err = if (Test-Path $stderrFile) { [System.IO.File]::ReadAllText($stderrFile).Trim() } else { "" }
           if ($proc.ExitCode -ne 0) {
             if ($out) { Write-Host $out }
             if ($err) { Write-Error $err -ErrorAction Continue }
