@@ -1794,7 +1794,8 @@ class EccP131ClusterTests(unittest.TestCase):
                                 priv_cli.acquire_lease("other-spot", requested_seeds=200)
                             self.assertTrue(len(expired_range) == 1)
                             self.assertTrue(eng_self.has_active_seed_in_range(*expired_range[0]))
-                            time.sleep(0.002)
+                            # Exceed Windows' 15.6 ms time.monotonic() tick granularity so heartbeat triggers
+                            time.sleep(0.025)
                         return orig_step(eng_self, num_steps=num_steps, auto_replace=auto_replace)
 
                     with mock.patch.object(c131.CpuSimulatedWalkEngine, "step", _expire_on_first_step):
@@ -3220,7 +3221,8 @@ class EccP131ClusterTests(unittest.TestCase):
 
                         def _step_wrap(*a, **skw):
                             step_n["n"] += 1
-                            time.sleep(0.008)
+                            # Exceed Windows' 15.6 ms time.monotonic() tick granularity
+                            time.sleep(0.025)
                             res_s = orig_step(*a, **skw)
                             if step_n["n"] >= 5:
                                 w_verb.request_stop()
@@ -3517,6 +3519,18 @@ class EccP131ClusterTests(unittest.TestCase):
 
                     # Heartbeat 404/409 from reachable coordinator clears _net_down_logged & drops expired lease!
                     err_hb_rec = io.StringIO()
+                    def _hb_paced_ef(**kw):
+                        eng = c131.CpuSimulatedWalkEngine(**kw, table=std_tbl)
+                        orig_st = eng.step
+
+                        def _st(*a, **skw):
+                            # Exceed Windows' 15.6 ms time.monotonic() tick granularity so heartbeat triggers
+                            time.sleep(0.025)
+                            return orig_st(*a, **skw)
+
+                        eng.step = _st
+                        return eng
+
                     w_hb_rec = c131.DistributedLeaseWorker(
                         coordinator_url=url,
                         work_dir=td_p / "w_hb_rec",
@@ -3528,7 +3542,7 @@ class EccP131ClusterTests(unittest.TestCase):
                         lease_seeds=10,
                         heartbeat_interval_sec=1e-6,
                         status_interval_sec=1.0,
-                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        engine_factory=_hb_paced_ef,
                         transport=tx,
                         allow_insecure_http=True,
                     )
