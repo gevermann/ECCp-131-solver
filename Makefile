@@ -39,10 +39,16 @@ ifeq ($(UNAME),Darwin)
   RADIX_LIB := native/libeccp131_radix_store.dylib
   CUDA_LIB :=
   METAL_LIB := native/libeccp131_metal.dylib
+  VULKAN_LIB :=
+  VULKAN_TARGET := native/libeccp131_vulkan.dylib
+  VULKAN_LDFLAGS :=
 else
   CPU_LIB := native/libeccp131_cpu_replay.so
   RADIX_LIB := native/libeccp131_radix_store.so
   METAL_LIB :=
+  VULKAN_LIB := native/libeccp131_vulkan.so
+  VULKAN_TARGET := native/libeccp131_vulkan.so
+  VULKAN_LDFLAGS := -ldl -lpthread
   ifeq ($(HAS_NVCC),1)
     CUDA_LIB := native/libeccp131_cuda.so
   else
@@ -52,13 +58,18 @@ endif
 
 METAL_FLAGS ?= -O3 $(ARCH_FLAGS) -fobjc-arc -Wall -Wextra -fPIC -framework Metal -framework Foundation
 
-all: $(CPU_LIB) $(RADIX_LIB) $(CUDA_LIB) $(METAL_LIB)
+all: $(CPU_LIB) $(RADIX_LIB) $(CUDA_LIB) $(METAL_LIB) $(VULKAN_LIB)
 
 cuda: native/libeccp131_cuda.so native/libeccp131_cpu_replay.so native/libeccp131_radix_store.so
 
 metal: native/libeccp131_metal.dylib native/libeccp131_cpu_replay.dylib native/libeccp131_radix_store.dylib
 
-cuda-fatbin: native/libeccp131_cpu_replay.so native/libeccp131_radix_store.so
+vulkan: $(VULKAN_TARGET) $(CPU_LIB) $(RADIX_LIB)
+
+vulkan-shaders:
+	python3 scripts/compile_vulkan_shaders.py
+
+cuda-fatbin: native/libeccp131_cpu_replay.so native/libeccp131_radix_store.so native/libeccp131_vulkan.so
 	$(NVCC) --threads $(NVCC_THREADS) --cudart static -Wno-deprecated-gpu-targets -O3 -std=c++17 $(CUDA_FATBIN_GENCODE) -Xcompiler -fPIC,-Wall,-Wextra -Xlinker --exclude-libs,ALL --shared native/eccp131_cuda.cu -o native/libeccp131_cuda.so
 
 native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so: native/eccp131_cpu_replay.c
@@ -73,10 +84,14 @@ native/libeccp131_cuda.so: native/eccp131_cuda.cu
 native/libeccp131_metal.dylib: native/eccp131_metal.m
 	$(CC) $(METAL_FLAGS) -shared $< -o $@
 
+native/libeccp131_vulkan.dylib native/libeccp131_vulkan.so: native/eccp131_vulkan.c native/eccp131_vulkan_spv.h
+	$(CC) $(CFLAGS) -shared native/eccp131_vulkan.c $(VULKAN_LDFLAGS) -o $@
+
 test: all
 	python3 -u tests/test_eccp131_solver.py -v
 	python3 -u tests/test_eccp131_cluster.py -v
 	python3 -u tests/test_eccp131_metal.py -v
+	python3 -u tests/test_eccp131_vulkan.py -v
 	python3 -u tests/test_worker_cli.py -v
 	python3 -u tests/test_nanoclimb_harness.py -v
 
@@ -84,6 +99,6 @@ bench: all
 	python3 -u eccp131_solver.py --bench
 
 clean:
-	rm -f native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so native/libeccp131_radix_store.dylib native/libeccp131_radix_store.so native/libeccp131_cuda.so native/libeccp131_metal.dylib
+	rm -f native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so native/libeccp131_radix_store.dylib native/libeccp131_radix_store.so native/libeccp131_cuda.so native/libeccp131_metal.dylib native/libeccp131_vulkan.dylib native/libeccp131_vulkan.so
 
-.PHONY: all cuda metal cuda-fatbin test bench clean
+.PHONY: all cuda metal vulkan vulkan-shaders cuda-fatbin test bench clean

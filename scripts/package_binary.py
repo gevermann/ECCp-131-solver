@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build, smoke-test, and archive a standalone pre-built ECCp-131 worker binary
-using PyInstaller (--onedir) for Windows x86_64 (CUDA), Linux x86_64 (CUDA),
-or macOS arm64 (Apple Silicon Metal).
+using PyInstaller (--onedir) for Windows x86_64 (CUDA + Vulkan), Linux x86_64
+(CUDA + Vulkan), or macOS arm64 (Apple Silicon Metal).
 """
 from __future__ import annotations
 
@@ -21,17 +21,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 NATIVE_DIR = REPO_ROOT / "native"
 
 
-def _target_spec() -> tuple[str, list[str], str, str]:
-    """Return (archive_basename, required_native_files, expected_gpu_abi_token, exe_name)."""
+def _target_spec() -> tuple[str, list[str], list[str], str]:
+    """Return (archive_basename, required_native_files, expected_gpu_abi_tokens, exe_name)."""
     if sys.platform == "win32":
         return (
             "eccp131-worker-windows-x86_64.zip",
             [
                 "eccp131_cuda.dll",
+                "eccp131_vulkan.dll",
                 "eccp131_cpu_replay.dll",
                 "eccp131_radix_store.dll",
             ],
-            "cuda_abi=11",
+            ["cuda_abi=11", "vulkan_abi=1"],
             "eccp131-worker.exe",
         )
     if sys.platform == "darwin":
@@ -45,7 +46,7 @@ def _target_spec() -> tuple[str, list[str], str, str]:
                 "libeccp131_cpu_replay.dylib",
                 "libeccp131_radix_store.dylib",
             ],
-            "metal_abi=1",
+            ["metal_abi=1"],
             "eccp131-worker",
         )
     arch = platform.machine().lower()
@@ -54,16 +55,17 @@ def _target_spec() -> tuple[str, list[str], str, str]:
         f"eccp131-worker-linux-{arch_tag}.tar.gz",
         [
             "libeccp131_cuda.so",
+            "libeccp131_vulkan.so",
             "libeccp131_cpu_replay.so",
             "libeccp131_radix_store.so",
         ],
-        "cuda_abi=11",
+        ["cuda_abi=11", "vulkan_abi=1"],
         "eccp131-worker",
     )
 
 
 def _sanitized_smoke_env() -> dict[str, str]:
-    """Build an environment stripped of CUDA Toolkit paths, dynamic-linker overrides,
+    """Build an environment stripped of CUDA/Vulkan SDK paths, dynamic-linker overrides,
     and build-version overrides to verify standalone loading on clean end-user machines."""
     env = dict(os.environ)
     for key in list(env):
@@ -71,7 +73,16 @@ def _sanitized_smoke_env() -> dict[str, str]:
         if (
             ku.startswith("CUDA_PATH")
             or ku.startswith("CUDA_HOME")
-            or ku in ("ECCP131_BUILD_VERSION", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+            or ku in (
+                "VULKAN_SDK",
+                "VK_ICD_FILENAMES",
+                "VK_DRIVER_FILES",
+                "VK_LAYER_PATH",
+                "VK_LOADER_DEBUG",
+                "ECCP131_BUILD_VERSION",
+                "DYLD_LIBRARY_PATH",
+                "DYLD_FALLBACK_LIBRARY_PATH",
+            )
         ):
             env.pop(key, None)
     path_sep = os.pathsep
@@ -79,19 +90,43 @@ def _sanitized_smoke_env() -> dict[str, str]:
     cur_path = env.get(path_key, "")
     filtered = [
         p for p in cur_path.split(path_sep)
-        if p and "nvidia gpu computing toolkit" not in p.lower() and "/usr/local/cuda" not in p.lower()
+        if p
+        and "nvidia gpu computing toolkit" not in p.lower()
+        and "/usr/local/cuda" not in p.lower()
+        and "vulkansdk" not in p.lower()
     ]
     env[path_key] = path_sep.join(filtered)
     if "LD_LIBRARY_PATH" in env:
         ld_filtered = [
             p for p in env["LD_LIBRARY_PATH"].split(":")
-            if p and "/usr/local/cuda" not in p.lower() and "/usr/local/nvidia" not in p.lower()
+            if p
+            and "/usr/local/cuda" not in p.lower()
+            and "/usr/local/nvidia" not in p.lower()
+            and "vulkansdk" not in p.lower()
         ]
         if ld_filtered:
             env["LD_LIBRARY_PATH"] = ":".join(ld_filtered)
         else:
             env.pop("LD_LIBRARY_PATH", None)
     return env
+
+
+def _strip_linux_system_cxx_libs(bundle_dir: Path) -> list[str]:
+    """Remove PyInstaller-bundled libstdc++.so* / libgcc_s.so* on Linux so host Mesa
+    Vulkan ICDs (RADV/ANV on newer distros like Ubuntu 24.04, Fedora, Arch) resolve
+    against the host's newer libstdc++.so.6 instead of an older build-container copy."""
+    internal_dir = bundle_dir / "_internal"
+    removed: list[str] = []
+    if not internal_dir.is_dir():
+        return removed
+    for item in sorted(internal_dir.rglob("*")):
+        if not (item.is_file() or item.is_symlink()):
+            continue
+        name = item.name
+        if name.startswith("libstdc++.so") or name.startswith("libgcc_s.so"):
+            item.unlink()
+            removed.append(str(item.relative_to(bundle_dir)))
+    return removed
 
 
 def _write_quickstart(dst: Path, exe_name: str, version: str) -> None:
@@ -125,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-archive", action="store_true", help="Build and smoke-test only (skip .zip/.tar.gz)")
     args = ap.parse_args(argv)
 
-    archive_name, native_files, expected_gpu_abi, exe_name = _target_spec()
+    archive_name, native_files, expected_gpu_abis, exe_name = _target_spec()
     missing = [f for f in native_files if not (NATIVE_DIR / f).is_file()]
     if missing:
         raise SystemExit(f"Missing required compiled native files in {NATIVE_DIR}: {missing}")
@@ -206,6 +241,17 @@ def main(argv: list[str] | None = None) -> int:
         if not exe_path.is_file():
             raise SystemExit(f"Expected built executable not found: {exe_path}")
 
+        if sys.platform.startswith("linux"):
+            stripped = _strip_linux_system_cxx_libs(bundle_dir)
+            if stripped:
+                print(f"[package] Stripped build-host C++ runtime libs for Mesa Vulkan compatibility: {stripped}", flush=True)
+            leftovers = [
+                p.name for p in (bundle_dir / "_internal").rglob("*")
+                if p.name.startswith("libstdc++.so") or p.name.startswith("libgcc_s.so")
+            ]
+            if leftovers:
+                raise SystemExit(f"Failed to strip Linux build-host C++ runtime libs: {leftovers}")
+
         for doc_name in ("LICENSE", "README.md"):
             src_doc = REPO_ROOT / doc_name
             if src_doc.is_file():
@@ -226,8 +272,10 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"Bundled CA certificate store looks incomplete ({ca_count} CAs)")
         print(f"[smoke] bundled CA bundle OK ({ca_count} root CAs)", flush=True)
 
-        # Standalone smoke test with CUDA Toolkit paths stripped from env
+        # Standalone smoke test with CUDA/Vulkan SDK paths stripped from env
         smoke_env = _sanitized_smoke_env()
+        if sys.platform.startswith("linux"):
+            smoke_env["MESA_VK_IGNORE_CONFORMANCE_WARNING"] = "1"
         for sub_args in (["--help"], ["worker", "--help"]):
             res = subprocess.run(
                 [str(exe_path), *sub_args],
@@ -247,10 +295,14 @@ def main(argv: list[str] | None = None) -> int:
             check=True,
         )
         print(f"[smoke] stdout: {ver_res.stdout.strip()}", flush=True)
-        if ver_res.stderr.strip():
-            print(f"[smoke] stderr: {ver_res.stderr.strip()}", file=sys.stderr, flush=True)
+        stderr_lines = [
+            ln for ln in ver_res.stderr.splitlines()
+            if ln.strip() and "is not a conformant Vulkan implementation" not in ln
+        ]
+        if stderr_lines:
+            print(f"[smoke] stderr: {os.linesep.join(stderr_lines)}", file=sys.stderr, flush=True)
             raise SystemExit("Standalone binary smoke test emitted native loader warnings on stderr")
-        for req_tok in (f"eccp131-worker {ver_label} ", "cpu_abi=6", "radix_abi=1", expected_gpu_abi):
+        for req_tok in (f"eccp131-worker {ver_label} ", "cpu_abi=6", "radix_abi=1", *expected_gpu_abis):
             if req_tok not in ver_res.stdout:
                 raise SystemExit(f"Smoke test failed: expected {req_tok!r} in {ver_res.stdout!r}")
 
