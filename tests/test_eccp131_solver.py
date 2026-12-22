@@ -24,7 +24,8 @@ import eccp131_solver as s131
 class EccP131SolverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["make", "-C", str(ROOT)], check=True)
+        if sys.platform != "win32":
+            subprocess.run(["make", "-C", str(ROOT)], check=True)
         if os.environ.get("ECCP131_REQUIRE_CUDA") == "1":
             lib = s131.load_eccp131_cuda_lib()
             if not lib.eccp131_cuda_has_device():
@@ -1923,10 +1924,13 @@ class EccP131SolverTests(unittest.TestCase):
                     mock_s.save_slot_checkpoint(foreign_target)
                 self.assertEqual(foreign_target.read_bytes(), b"do not overwrite me")
 
-                # EIO during directory fsync must propagate (not be silently discarded)
+                # EIO during directory fsync must propagate on POSIX (win32 no-ops cleanly)
                 with mock.patch("os.fsync", side_effect=OSError(s131.errno.EIO, "disk I/O error")):
-                    with self.assertRaises(OSError):
+                    if sys.platform == "win32":
                         s131._fsync_parent_dir(slot_mock_path)
+                    else:
+                        with self.assertRaises(OSError):
+                            s131._fsync_parent_dir(slot_mock_path)
 
             # Calling flush(fsync=True) after close() must raise RuntimeError rather than silently doing 0 fsyncs
             with self.assertRaises(RuntimeError):

@@ -123,8 +123,14 @@ python3 -O -u eccp131_cluster.py worker \
   --coordinator https://coord.example.com --work-dir /var/lib/eccp131/worker \
   --team MySponsorTeam --gpus all --min-power-limit-watts 580 --min-raw-bps 32.0
 
-# 3. Run public contributor worker via prebuilt linux/amd64 multi-arch Docker (Linux / Vast.ai / RunPod / Windows WSL2;
-#    requires NVIDIA host driver R570+; named volume inherits UID 10001 ownership automatically, or pass --user "$(id -u):$(id -g)" for bind mounts)
+# 3. Run public contributor worker via pre-built standalone binaries (zero Python/compiler/CUDA Toolkit —
+#    Windows x64 CUDA, macOS Apple Silicon Metal, Linux x64 CUDA; see GitHub Releases & SHA256SUMS.txt):
+#    - Windows (PowerShell, RTX 30/40/50, Driver R570+):
+#      .\eccp131-worker\eccp131-worker.exe --coordinator=https://coord.eccp131.org --worker-id=alice --team=TeamHN --gpus all
+#    - macOS (Apple Silicon Metal) / Linux (CUDA Driver R570+, glibc 2.35+):
+#      ./eccp131-worker/eccp131-worker --coordinator=https://coord.eccp131.org --worker-id=alice --team=TeamHN --gpus all
+#    Or via prebuilt linux/amd64 multi-arch Docker (Linux / Vast.ai / RunPod / Windows WSL2;
+#    requires NVIDIA host driver R570+; named volume inherits UID 10001 ownership automatically, or pass --user "$(id -u):$(id -g)" for bind mounts):
 docker run --gpus all --rm -v eccp131_work:/work ghcr.io/gevermann/eccp131-worker:latest \
   --coordinator=https://coord.example.com --worker-id=alice --team=TeamHN --gpus all
 
@@ -135,10 +141,12 @@ python3 -u eccp131_cluster.py leaderboard --coordinator https://coord.example.co
 
 ## Requirements & Scope
 
-- **Python:** Python `3.9+` (standard library only; zero third-party packages).
-- **CPU replayer & radix collision store (macOS & Linux):** 64-bit C11 compiler (`clang` or `gcc` supporting `__uint128_t`).
-- **CUDA GPU solver (Linux):** NVIDIA CUDA Toolkit `12.8+` or `13.x` (`nvcc`). The `15+1` WarpSpec fast path requires `>= 97.5 KiB` dynamic shared memory per block (e.g., `sm_80` / `sm_89` / `sm_90` / `sm_120`); smaller-SMEM CUDA devices automatically use the bit-identical General fallback kernel.
-- **Metal GPU solver (macOS Apple Silicon):** macOS `13+` with Apple Command Line Tools (`xcode-select --install`, no full Xcode app required) and an Apple Silicon (`M1`–`M6`, `MTLGPUFamilyApple7+`) or Metal 3.0 Mac GPU.
+- **Pre-Built Standalone Binaries (GitHub Releases):** Zero Python, compiler, or CUDA Toolkit required — download `eccp131-worker-windows-x86_64.zip` (Windows 10/11 + NVIDIA Driver R570+), `eccp131-worker-macos-arm64.tar.gz` (Apple Silicon M1–M6 + macOS 13+), or `eccp131-worker-linux-x86_64.tar.gz` (Linux glibc 2.35+ + NVIDIA Driver R570+), verify against `SHA256SUMS.txt`, and run directly.
+- **Building from source:**
+  - **Python:** Python `3.9+` (standard library only; zero third-party packages).
+  - **CPU replayer & radix collision store (macOS, Linux, Windows MSVC):** Portable 64-bit C11 compiler (`clang`, `gcc`, or MSVC `cl /std:c11`).
+  - **CUDA GPU solver (Linux & Windows):** NVIDIA CUDA Toolkit `12.8+` or `13.x` (`nvcc`). The `15+1` WarpSpec fast path requires `>= 97.5 KiB` dynamic shared memory per block (e.g., `sm_80` / `sm_89` / `sm_90` / `sm_120`); smaller-SMEM CUDA devices automatically use the bit-identical General fallback kernel.
+  - **Metal GPU solver (macOS Apple Silicon):** macOS `13+` with Apple Command Line Tools (`xcode-select --install`, no full Xcode app required) and an Apple Silicon (`M1`–`M6`, `MTLGPUFamilyApple7+`) or Metal 3.0 Mac GPU.
 
 ## Build & Verify
 
@@ -149,13 +157,13 @@ make
 # make cuda CUDA_ARCH=sm_120
 # make cuda-fatbin ARCH_FLAGS=""
 
-# Run CPU, cluster, Metal & harness tests (44/53 run live on Apple Silicon Macs with 9 CUDA-only skips; 34/53 run on GPU-less Linux with 19 GPU skips)
+# Run CPU, cluster, Metal, worker-CLI & harness tests (57/66 run live on Apple Silicon Macs with 9 CUDA-only skips; 47/66 run on GPU-less Linux with 19 GPU skips)
 make test
 
 # Require all 10/10 Apple Silicon Metal GPU & live distributed-worker tests on macOS
 ECCP131_REQUIRE_METAL=1 python3 -u tests/test_eccp131_metal.py -v
 
-# Run all 31/31 solver, CUDA GPU & distributed cluster tests on a CUDA host (requires CUDA + >=97.5 KiB SMEM)
+# Run all 32/32 solver, CUDA GPU & distributed cluster tests on a CUDA host (requires CUDA + >=97.5 KiB SMEM)
 ECCP131_REQUIRE_CUDA=1 ECCP131_REQUIRE_WARPSPEC=1 python3 -u tests/test_eccp131_solver.py -v && python3 -u tests/test_eccp131_cluster.py -v
 
 # Run bit-exact validation + end-to-end GPU throughput sweep (auto-detects CUDA or Apple Silicon Metal)
@@ -166,7 +174,7 @@ python3 -O -u benchmarks/soak_600w.py
 ```
 
 > **Note on test suite & benchmark scope:**
-> - **CPU vs. GPU test coverage:** `make test` runs 53 test methods across four suites: [tests/test_eccp131_solver.py](tests/test_eccp131_solver.py) (9 host/CPU tests with optional GPU parity/slot-checkpoint sub-checks + 9 dedicated CUDA GPU tests that skip cleanly without CUDA unless `ECCP131_REQUIRE_CUDA=1` is set), [tests/test_eccp131_cluster.py](tests/test_eccp131_cluster.py) (13 host/CPU distributed coordinator, radix store, backend-routing, security/audit, throughput-watchdog, team-leaderboard/dashboard, crash-recovery, and simulated multi-worker tests), [tests/test_eccp131_metal.py](tests/test_eccp131_metal.py) (10 dedicated Apple Silicon Metal GPU conformance, Pornin 2020 boundary, `B=1`/`B=65`, `w=1`/`w=63`, `FC_USE_TG_TBL=1`, multi-CB chunking, slot-checkpoint, planted 131-bit DL recovery, and live C11-audited HTTP distributed-worker tests that skip cleanly without Metal unless `ECCP131_REQUIRE_METAL=1` is set), and [tests/test_nanoclimb_harness.py](tests/test_nanoclimb_harness.py) (12 NanoClimb cost-model, workspace, and security-hardening tests).
+> - **CPU vs. GPU test coverage:** `make test` runs 66 test methods across five suites: [tests/test_eccp131_solver.py](tests/test_eccp131_solver.py) (9 host/CPU tests with optional GPU parity/slot-checkpoint sub-checks + 9 dedicated CUDA GPU tests that skip cleanly without CUDA unless `ECCP131_REQUIRE_CUDA=1` is set), [tests/test_eccp131_cluster.py](tests/test_eccp131_cluster.py) (14 host/CPU distributed coordinator, radix store, worker progress logging, backend-routing, security/audit, throughput-watchdog, team-leaderboard/dashboard, crash-recovery, and simulated multi-worker tests), [tests/test_eccp131_metal.py](tests/test_eccp131_metal.py) (10 dedicated Apple Silicon Metal GPU conformance, Pornin 2020 boundary, `B=1`/`B=65`, `w=1`/`w=63`, `FC_USE_TG_TBL=1`, multi-CB chunking, slot-checkpoint, planted 131-bit DL recovery, and live C11-audited HTTP distributed-worker tests that skip cleanly without Metal unless `ECCP131_REQUIRE_METAL=1` is set), [tests/test_worker_cli.py](tests/test_worker_cli.py) (12 cross-platform Windows/frozen runtime, isolated non-`pread` `RadixDpStore`, bundled HTTPS CA store, standalone CLI dispatch, smoke-env sanitization, and `web/index.html` quoting/OS-detection tests), and [tests/test_nanoclimb_harness.py](tests/test_nanoclimb_harness.py) (12 NanoClimb cost-model, workspace, and security-hardening tests).
 > - **Synthetic planted-collision DL tests:** Discrete-log recovery tests use known 131-bit test scalars (`Q_test = l_test * P`) and deliberately planted walk collisions on the ECCp-131 curve to validate end-to-end DP emission, C11 seed replay, and modular scalar recovery; they do not demonstrate a solution to the Certicom challenge.
 > - **Production benchmark path:** `--bench` and [benchmarks/soak_600w.py](benchmarks/soak_600w.py) exercise the full single-GPU production loop — initializing `total_walks` genuine distinct `derive_start(t)` walks on-GPU, stepping in default `DEFAULT_STEPS_PER_CALL = 4 * (SNAP_MASK + 1)` (`4096`) batches via `EccP131CudaSolver.step(..., auto_replace=True)` or `EccP131MetalSolver.step(..., auto_replace=True)`, persisting DPs to lossless `52 B` binary `.dpbin` (or JSONL) via `AsyncDpSink(..., track_collisions=False, max_queue_batches=64)`, and refilling DP-completed slots on-GPU (`--bench` sweeps `B = 12, 14, 16` on CUDA and `B = 24, 32, 40` on Apple Silicon Metal; [benchmarks/soak_600w.py](benchmarks/soak_600w.py) additionally exercises `save_slot_checkpoint()` / `load_slot_checkpoint()` round-trip restoration across sampled slots and post-recovery DP file verification). `AsyncDpSink` enforces exclusive per-file locking (`flock`), auto-detects `.dpbin` headers/extensions, stream-validates persisted records in bounded 64 KiB chunks (`< 1 MB` peak traced Python memory when `track_collisions=False`, enforcing a 64 KiB per-line JSONL cap including newline), repairs torn trailing crash records while preserving non-checkpoint files (rejecting any file that is not a valid checkpoint or a canonical `'{"t": ...'` DP prefix), reloads DPs into `dp_table` when `track_collisions=True`, and exposes `solver.solution` live after `sink.flush()`. Default solver instances draw a random 64-bit seed offset (`secrets.randbits(64)`) to avoid accidental duplicate walks.
 
@@ -180,9 +188,11 @@ python3 -O -u benchmarks/soak_600w.py
 - `native/eccp131_radix_store.c` — Fast C11 `.dpbin` batch curve/CRC-32/mask verifier, 4-way set-associative hot collision cache, and non-recursive 16-pass LSD radix shard scanner (ABI v1).
 - `tests/test_eccp131_solver.py` — 9 CPU/hybrid + 9 CUDA tests covering conformance, architecture-aware batch sizing, Metal helper validation, `mont_mul_sub_p_28` & Pornin 2020 binary XGCD edge cases, unrolled pure-fast `B = 10..18` / `w = 28..32` boundaries, cycle coalescence, streaming `.dpbin`/JSONL `AsyncDpSink` recovery, atomic GPU slot checkpointing, phase-locked split Fast/Snap & catch-up invariants, ABI checks, and planted-collision 131-bit DL recovery.
 - `tests/test_eccp131_metal.py` — 10 Apple Silicon Metal tests covering bit-exactness across `w ∈ {1, 12, 28, 30, 32, 63}`, `B = 1` / `B = 65`, `FC_USE_TG_TBL=1`, multi-CB chunking, all 21 Pornin 2020 boundary denominators, degeneracy/overflow/ABI checks, slot checkpoints, context isolation, planted 131-bit DL recovery, and live C11-audited distributed worker integration.
-- `tests/test_eccp131_cluster.py` — 13 distributed cluster tests covering C11 batch verification, hot-cache and cold-shard 256-way LSD-radix 131-bit DL recovery, crash/tombstone/pending-collision rebuild, star-anchor forged-record pruning, trust-domain & multi-header proxy-IP isolation, cross-batch duplicate replay & decoy-padding audit protection, lossless spool sequence-gap recovery, two-tier async C11 spot-audit cheater banning, seamless multi-lease rotation & expired-lease slot eviction, simulated orderly worker interruption/resume over HTTP, `--min-raw-bps` throughput watchdog fail-fast, auto/CUDA/Metal backend routing & supervisor forwarding, `benchmarks/spot_bid_calculator.py` deduplication, and team/verified leaderboard, anti-farm reconciliation & dashboard/CORS guardrails.
+- `tests/test_eccp131_cluster.py` — 14 distributed cluster tests covering C11 batch verification, hot-cache and cold-shard 256-way LSD-radix 131-bit DL recovery, crash/tombstone/pending-collision rebuild, star-anchor forged-record pruning, trust-domain & multi-header proxy-IP isolation, cross-batch duplicate replay & decoy-padding audit protection, lossless spool sequence-gap recovery, two-tier async C11 spot-audit cheater banning, seamless multi-lease rotation & expired-lease slot eviction, simulated orderly worker interruption/resume over HTTP, `--min-raw-bps` throughput watchdog fail-fast, auto/CUDA/Metal backend routing & supervisor forwarding, live `stderr` worker progress logging, `benchmarks/spot_bid_calculator.py` deduplication, and team/verified leaderboard, anti-farm reconciliation & dashboard/CORS guardrails.
+- `tests/test_worker_cli.py` — 12 standalone-binary and cross-platform tests covering Windows/macOS/Linux native library discovery, Windows `os.add_dll_directory` retention & deduplication, frozen `LD_LIBRARY_PATH_ORIG` restoration, isolated non-`pread` `RadixDpStore` collision replay, bundled Mozilla CA store HTTPS wiring, `scripts/worker_cli.py` routing, frozen Windows multi-GPU supervisor spawn/shutdown, `scripts/package_binary.py` smoke-env sanitization, and `web/index.html` release links, PowerShell quoting, and mobile/desktop OS detection.
 - `web/index.html`, `web/math.html`, `web/gpu.html` — Zero-dependency live campaign dashboard (plain-English verified step progress & RTX 5090-hour equivalents, SVG birthday probability curve, live fleet throughput, Teams & Individual leaderboards, copyable 1-liner join commands, and `?demo=1` preview), `/math` ECC & Pollard's rho explainer, and `/gpu` solver architecture & speed/cost improvement curve.
 - `docker/Dockerfile.worker` — Two-stage portable `linux/amd64` multi-arch CUDA fatbin worker container (`sm_80`–`sm_120` + PTX) built on minimal CUDA 12.8 base (~200 MB, `R570+` host drivers) for fast cloud/WSL2 deployment.
+- `scripts/worker_cli.py` & `scripts/package_binary.py` — Standalone PyInstaller (`--onedir`) binary entrypoint and cross-platform packager/smoke-tester used by `.github/workflows/release-worker.yml` to publish Windows x64 CUDA, Linux x64 CUDA, and macOS arm64 Metal release archives + `SHA256SUMS.txt`.
 - `benchmarks/soak_600w.py` — Reproducible 10-minute sustained production soak harness with background `nvidia-smi` telemetry and live slot-checkpoint verification.
 - `benchmarks/rtx5090_600w_soak.txt` — Author-measured RTX 5090 (`CUDA 13.3.73`, ABI v11 / CPU ABI v6) 600 W 10-minute `w = 28` soak, `w = 28`/`w = 30`/`w = 32` sweeps, same-GPU 600 W speed progression, `compute-sanitizer` (`racecheck` + `synccheck` + `memcheck`), `400/450/550/600 W` power-efficiency curve, and 2× RTX 5090 `w = 30` coordinator soak logs.
 - `benchmarks/multi_gpu_arbitrage.txt` — Empirical 7-GPU cross-architecture (`sm_120`, `sm_89`, `sm_86`) benchmark logs (`RTX 5090`, `5080`, `5070 Ti`, `5070`, `5060 Ti`, `4090`, `3090`) and deduplicated Vast.ai spot-market arbitrage snapshot.

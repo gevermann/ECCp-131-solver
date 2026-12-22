@@ -48,6 +48,18 @@
 #include <string.h>
 #include <limits.h>
 
+#ifdef _WIN32
+#define ECCP131_API __declspec(dllexport)
+#else
+#define ECCP131_API
+#endif
+
+#if defined(__CUDA_ARCH__) || defined(__GNUC__) || defined(__clang__)
+#define ECCP131_EXPECT(expr, val) __builtin_expect((expr), (val))
+#else
+#define ECCP131_EXPECT(expr, val) (expr)
+#endif
+
 #define ECCP131_CUDA_ABI_VERSION 11u
 
 static constexpr uint32_t EVENT_DP          = 2u;
@@ -217,7 +229,7 @@ static_assert(sizeof(SlotInitReq131) <= sizeof(SlotPatch131),
 __device__ __forceinline__ void bar_sync_named(uint32_t bar_id, uint32_t nthreads) {
     /* Non-aligned named barrier (SM 7.0+): legal under divergent CTA control flow
      * when independent walker groups synchronize on distinct barrier IDs 1..5. */
-#if __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm volatile("barrier.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
 #else
     asm volatile("bar.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
@@ -1017,7 +1029,7 @@ __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
     const uint32_t amask = __activemask();
     u140m a30 = u140_to_u150(sub_if_ge_p(sub_if_ge_p2(a_in)));
     const bool is_zero = (a30.v[0] | a30.v[1] | a30.v[2] | a30.v[3] | a30.v[4]) == 0u;
-    if (__builtin_expect(is_zero, 0)) a30.v[0] = 1u;
+    if (ECCP131_EXPECT(is_zero, 0)) a30.v[0] = 1u;
 
     const u140m p30 = {{P30_0, P30_1, P30_2, P30_3, P30_4}};
     s150 a = {{(int32_t)a30.v[0], (int32_t)a30.v[1], (int32_t)a30.v[2], (int32_t)a30.v[3], (int32_t)a30.v[4]}};
@@ -1105,7 +1117,7 @@ __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
         u = u_n; v = v_n;
     }
 
-    if (__builtin_expect(is_zero, 0)) return {{0u, 0u, 0u, 0u, 0u}};
+    if (ECCP131_EXPECT(is_zero, 0)) return {{0u, 0u, 0u, 0u, 0u}};
     for (int pass = 0; pass < 2; pass++) {
         if (v.v[4] < 0) {
             int64_t c = 0;
@@ -1185,7 +1197,7 @@ __device__ __forceinline__ bool is_dp28(u140m x_m, uint32_t w, uint64_t dp_mask)
  * Limb 0 has no incoming borrow, so ((rxp.v[0] - x1.v[0]) & MASK28) == P0
  * rejects 99.9999996% of non-degenerate inputs in 2 instructions & 0 extra regs! */
 __device__ __forceinline__ bool is_degen_rxp(u140m rxp, u140m x1) {
-    if (__builtin_expect(((rxp.v[0] - x1.v[0]) & MASK28) != P0, 1)) return false;
+    if (ECCP131_EXPECT(((rxp.v[0] - x1.v[0]) & MASK28) != P0, 1)) return false;
     return u140_eq_p(sub_pre_28(rxp, x1));
 }
 
@@ -1633,7 +1645,7 @@ __device__ __noinline__ SlowBankResult warpspec_slow_bank(
                 u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
                 u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                 y3 = sub_if_ge_p(y3);
-                if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+                if (ECCP131_EXPECT(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
                 bool neg = (y3.v[0] & 1u) != 0u;
                 if (neg) y3 = mod_neg28_nz(y3);
 
@@ -1894,7 +1906,7 @@ void eccp131_walk_warpspec_kernel(
             BankPrefHiRegs phr = cur ? phr1 : phr0;
 
             const uint32_t am_slots = am & FULL_MASK;
-            if (__builtin_expect(fr == 0u && ds_cur == 0u && am_slots != 0u, 0)) {
+            if (ECCP131_EXPECT(fr == 0u && ds_cur == 0u && am_slots != 0u, 0)) {
                 fr = warpspec_compute_fast_rem<B_BANK>(am_slots, b_off, nthreads, wtid,
                                                        params.num_steps - (s >> 1), max_len, steps_buf);
             }
@@ -1903,7 +1915,7 @@ void eccp131_walk_warpspec_kernel(
 
             /* Warp-uniform hot path: 100% of warp in fast_step, all active, and ZERO degenerate slots
              * (WS_DEGEN_FLAG in bit 31 of am ensures am == FULL_MASK iff all active && !has_degen). */
-            if (__builtin_expect(__all_sync(0xffffffffu, fast_step && am == FULL_MASK), 1)) {
+            if (ECCP131_EXPECT(__all_sync(0xffffffffu, fast_step && am == FULL_MASK), 1)) {
                 fr--;
                 uint32_t dp_mask_ev = 0u;
                 uint32_t i = dir ? 0u : (uint32_t)(B_BANK - 1);
@@ -1942,13 +1954,13 @@ void eccp131_walk_warpspec_kernel(
                     u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
                     u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                     y3 = sub_if_ge_p(y3);
-                    if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+                    if (ECCP131_EXPECT(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
 
                     bool neg = (y3.v[0] & 1u) != 0u;
                     if (neg) y3 = mod_neg28_nz(y3);
 
                     uint32_t jn = branch_index28_t<W_MODE>(x3, w);
-                    if (__builtin_expect(neg && jn == j, 0)) {
+                    if (ECCP131_EXPECT(neg && jn == j, 0)) {
                         if (!u140_lt(x3, x1)) { x3 = x1; y3 = y1; }
                         jn = (j + 1u) & TABLE_MASK;
                     }
@@ -1962,7 +1974,7 @@ void eccp131_walk_warpspec_kernel(
                                            ? (x3.v[0] == 0u)
                                            : is_dp28_t<W_MODE>(x3, dp_mask))
                                       || (d_new.v[0] == P0);
-                    if (__builtin_expect(maybe_rare, 0)) {
+                    if (ECCP131_EXPECT(maybe_rare, 0)) {
                         if (is_dp28_t<W_MODE>(x3, dp_mask)) {
                             am &= ~(1u << i);
                             dp_mask_ev |= (1u << i);
@@ -1978,7 +1990,7 @@ void eccp131_walk_warpspec_kernel(
                     i += di_step;
                     idx += idx_step;
                 }
-                if (__builtin_expect(dp_mask_ev != 0u, 0)) {
+                if (ECCP131_EXPECT(dp_mask_ev != 0u, 0)) {
                     warpspec_flush_dp_events<B_BANK>(
                         dp_mask_ev, b_off, nthreads, wtid,
                         ds_cur, max_events, x_lo_buf, y_lo_buf, xy4_buf,
@@ -2136,7 +2148,7 @@ __device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
                 u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
                 u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                 y3 = sub_if_ge_p(y3);
-                if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+                if (ECCP131_EXPECT(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
                 bool neg = (y3.v[0] & 1u) != 0u;
                 if (neg) y3 = mod_neg28_nz(y3);
 
@@ -2150,7 +2162,7 @@ __device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
                 x_lo_buf[idx] = make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]);
                 y_lo_buf[idx] = make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]);
 
-                if (__builtin_expect(is_dp28_t<W_MODE>(x3, dp_mask), 0)) {
+                if (ECCP131_EXPECT(is_dp28_t<W_MODE>(x3, dp_mask), 0)) {
                     am &= ~(1u << i);
                     xy4_buf[idx] = make_uint2(x3.v[4] | (jn << 24), y3.v[4]);
                     uint64_t st_new = steps_buf[idx] + (uint64_t)step_idx + 1ULL;
@@ -2368,7 +2380,7 @@ void eccp131_walk_warpspec_fast_kernel(
             FastPrefHiRegs phr = cur ? phr1 : phr0;
             u140m acc;
 
-            if (__builtin_expect(__all_sync(0xffffffffu, am == FULL_MASK), 1)) {
+            if (ECCP131_EXPECT(__all_sync(0xffffffffu, am == FULL_MASK), 1)) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                 /* Epoch-stamp l2_pol with a memory clobber once per s-iteration so non-volatile
                  * ws_ldg_stream_*_pol cannot be CSE'd or hoisted across s iterations/barriers,
@@ -2448,7 +2460,7 @@ void eccp131_walk_warpspec_fast_kernel(
                     u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
                     u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
                     y3 = sub_if_ge_p(y3);
-                    if (__builtin_expect((y3.v[4] > P4) || (y3.v[4] == P4 && y3.v[3] >= P3), 0)) y3 = sub_if_ge_p(y3);
+                    if (ECCP131_EXPECT((y3.v[4] > P4) || (y3.v[4] == P4 && y3.v[3] >= P3), 0)) y3 = sub_if_ge_p(y3);
 
                     bool neg = (y3.v[0] & 1u) != 0u;
                     {
@@ -2461,7 +2473,7 @@ void eccp131_walk_warpspec_fast_kernel(
                     }
 
                     uint32_t jn = branch_index28_t<W_MODE>(x3, w);
-                    if (__builtin_expect(neg && jn == j, 0)) {
+                    if (ECCP131_EXPECT(neg && jn == j, 0)) {
                         if (!u140_lt(x3, x1)) { x3 = x1; y3 = y1; }
                         jn = (j + 1u) & TABLE_MASK;
                     }
@@ -2475,7 +2487,7 @@ void eccp131_walk_warpspec_fast_kernel(
                                            ? (x3.v[0] == 0u)
                                            : is_dp28_t<W_MODE>(x3, dp_mask))
                                       || (d_new.v[0] == P0);
-                    if (__builtin_expect(maybe_rare, 0)) {
+                    if (ECCP131_EXPECT(maybe_rare, 0)) {
                         if (is_dp28_t<W_MODE>(x3, dp_mask)) {
                             am &= ~(1u << ii);
                             dp_mask_ev |= (1u << ii);
@@ -2513,7 +2525,7 @@ void eccp131_walk_warpspec_fast_kernel(
                     }
                     idx = idx_next;
                 }
-                if (__builtin_expect(dp_mask_ev != 0u, 0)) {
+                if (ECCP131_EXPECT(dp_mask_ev != 0u, 0)) {
                     asm volatile("" ::: "memory");
                     warpspec_flush_dp_events<B_BANK>(
                         dp_mask_ev, b_off, nthreads, wtid,
@@ -2570,7 +2582,7 @@ void eccp131_walk_warpspec_fast_kernel(
                         u140m x3 = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
                         uint32_t jn = xy4.x >> 24;
                         snap_buf[idx] = snap_tag28(x3, jn);
-                        if (__builtin_expect(st_new >= max_len, 0)) {
+                        if (ECCP131_EXPECT(st_new >= max_len, 0)) {
                             uint4 ylo = y_lo_buf[idx];
                             u140m y3 = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
                             xy4_buf[idx] = make_uint2(xy4.x, xy4.y & 0x00ffffffu);
@@ -2805,7 +2817,7 @@ void eccp131_walk_general_kernel(
             u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
             u140m y3 = mont_mul_sub_p_28(lam, sub_p_28(x1, x3), y1);
             y3 = sub_if_ge_p(y3);
-            if (__builtin_expect(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
+            if (ECCP131_EXPECT(y3.v[4] >= P4, 0)) y3 = sub_if_ge_p(y3);
 
             bool neg = (y3.v[0] & 1u) != 0u;
             if (neg) y3 = mod_neg28_nz(y3);
@@ -3742,21 +3754,21 @@ static void launch_warpspec_fast_dispatch(
 
 extern "C" {
 
-void eccp131_cuda_destroy(void *vctx);
+ECCP131_API void eccp131_cuda_destroy(void *vctx);
 
-uint32_t eccp131_cuda_abi_version(void) {
+ECCP131_API uint32_t eccp131_cuda_abi_version(void) {
     return ECCP131_CUDA_ABI_VERSION;
 }
 
-uint64_t eccp131_cuda_walk_config(void) {
+ECCP131_API uint64_t eccp131_cuda_walk_config(void) {
     return ((uint64_t)TABLE_LEN << 32) | ((uint64_t)SNAP_MASK << 8) | (uint64_t)SNAP_WINDOW;
 }
 
-uint32_t eccp131_cuda_params_size(void) {
+ECCP131_API uint32_t eccp131_cuda_params_size(void) {
     return (uint32_t)sizeof(EccP131Params);
 }
 
-int eccp131_cuda_device_count(void) {
+ECCP131_API int eccp131_cuda_device_count(void) {
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess || count < 0) {
@@ -3766,11 +3778,11 @@ int eccp131_cuda_device_count(void) {
     return count;
 }
 
-int eccp131_cuda_has_device(void) {
+ECCP131_API int eccp131_cuda_has_device(void) {
     return eccp131_cuda_device_count() > 0 ? 1 : 0;
 }
 
-uint32_t eccp131_cuda_recommended_threads_for_device(int device_id) {
+ECCP131_API uint32_t eccp131_cuda_recommended_threads_for_device(int device_id) {
     if (device_id < -1) return 0u;
     int count = eccp131_cuda_device_count();
     if (count <= 0) return (device_id <= 0) ? 81600u : 0u;
@@ -3791,13 +3803,13 @@ uint32_t eccp131_cuda_recommended_threads_for_device(int device_id) {
 }
 
 /* Recommended num_threads for peak WarpSpec 15+1 throughput on active GPU (sm_count * 480) */
-uint32_t eccp131_cuda_recommended_threads(void) {
+ECCP131_API uint32_t eccp131_cuda_recommended_threads(void) {
     return eccp131_cuda_recommended_threads_for_device(-1);
 }
 
 /* Compute capability encoded as major*10 + minor (e.g. 120 for sm_120, 89 for sm_89, 86 for sm_86),
  * or 0 on invalid/unavailable device (or unsupported minor >= 10). */
-uint32_t eccp131_cuda_device_compute_cap(int device_id) {
+ECCP131_API uint32_t eccp131_cuda_device_compute_cap(int device_id) {
     if (device_id < -1) return 0u;
     int count = eccp131_cuda_device_count();
     if (count <= 0) return 0u;
@@ -3824,7 +3836,7 @@ uint32_t eccp131_cuda_device_compute_cap(int device_id) {
  *   working set fits comfortably in Ada's 32-72 MB L2 cache)
  * - Other architectures / fallback: B=12
  */
-uint32_t eccp131_cuda_recommended_batch_for_device(int device_id) {
+ECCP131_API uint32_t eccp131_cuda_recommended_batch_for_device(int device_id) {
     if (device_id < -1) return 0u;
     int count = eccp131_cuda_device_count();
     if (count <= 0) return (device_id <= 0) ? 12u : 0u;
@@ -3845,11 +3857,11 @@ uint32_t eccp131_cuda_recommended_batch_for_device(int device_id) {
     return (prop.major == 8 && prop.minor == 9) ? 16u : 12u;
 }
 
-uint32_t eccp131_cuda_recommended_batch(void) {
+ECCP131_API uint32_t eccp131_cuda_recommended_batch(void) {
     return eccp131_cuda_recommended_batch_for_device(-1);
 }
 
-void *eccp131_cuda_create_on_device(
+ECCP131_API void *eccp131_cuda_create_on_device(
     const EccP131Params *params,
     const TableEntry131 *table,
     int device_id
@@ -4060,24 +4072,24 @@ void *eccp131_cuda_create_on_device(
     return (void *)ctx;
 }
 
-void *eccp131_cuda_create(
+ECCP131_API void *eccp131_cuda_create(
     const EccP131Params *params,
     const TableEntry131 *table
 ) {
     return eccp131_cuda_create_on_device(params, table, -1);
 }
 
-int eccp131_cuda_context_device_id(void *vctx) {
+ECCP131_API int eccp131_cuda_context_device_id(void *vctx) {
     if (!vctx) return -1;
     return ((EccP131Context *)vctx)->device_id;
 }
 
-int eccp131_cuda_is_warpspec(void *vctx) {
+ECCP131_API int eccp131_cuda_is_warpspec(void *vctx) {
     if (!vctx) return 0;
     return ((EccP131Context *)vctx)->use_warpspec;
 }
 
-int eccp131_cuda_is_phase_aligned(void *vctx) {
+ECCP131_API int eccp131_cuda_is_phase_aligned(void *vctx) {
     if (!vctx) return 0;
     EccP131Context *ctx = (EccP131Context *)vctx;
     if (ctx->poisoned) return 0;
@@ -4120,12 +4132,12 @@ int eccp131_cuda_is_phase_aligned(void *vctx) {
     return (sim_aligned && sim_has_active) ? 1 : 0;
 }
 
-uint64_t eccp131_cuda_cycle_escapes(void *vctx) {
+ECCP131_API uint64_t eccp131_cuda_cycle_escapes(void *vctx) {
     if (!vctx) return 0ULL;
     return ((EccP131Context *)vctx)->total_cycle_escapes;
 }
 
-int eccp131_cuda_set_cycle_escapes(void *vctx, uint64_t val) {
+ECCP131_API int eccp131_cuda_set_cycle_escapes(void *vctx, uint64_t val) {
     if (!vctx) return -1;
     EccP131Context *ctx = (EccP131Context *)vctx;
     if (ctx->poisoned) return -1;
@@ -4133,7 +4145,7 @@ int eccp131_cuda_set_cycle_escapes(void *vctx, uint64_t val) {
     return 0;
 }
 
-int eccp131_cuda_export_slots(
+ECCP131_API int eccp131_cuda_export_slots(
     void *vctx,
     void *out_x_lo,
     void *out_y_lo,
@@ -4169,7 +4181,7 @@ int eccp131_cuda_export_slots(
     return 0;
 }
 
-int eccp131_cuda_import_slots(
+ECCP131_API int eccp131_cuda_import_slots(
     void *vctx,
     const void *in_x_lo,
     const void *in_y_lo,
@@ -4257,7 +4269,7 @@ int eccp131_cuda_import_slots(
     return 0;
 }
 
-int eccp131_cuda_set_slot(
+ECCP131_API int eccp131_cuda_set_slot(
     void *vctx,
     uint32_t idx,
     const u140m *x_m,
@@ -4298,7 +4310,7 @@ int eccp131_cuda_set_slot(
     return 0;
 }
 
-int eccp131_cuda_get_slot(
+ECCP131_API int eccp131_cuda_get_slot(
     void *vctx,
     uint32_t idx,
     u140m *x_m,
@@ -4347,7 +4359,7 @@ int eccp131_cuda_get_slot(
     return 0;
 }
 
-int eccp131_cuda_init_slots_batch(
+ECCP131_API int eccp131_cuda_init_slots_batch(
     void *vctx,
     const SlotInitReq131 *reqs,
     uint32_t count,
@@ -4530,17 +4542,17 @@ int eccp131_cuda_init_slots_batch(
     return 0;
 }
 
-void *eccp131_cuda_events_ptr(void *vctx) {
+ECCP131_API void *eccp131_cuda_events_ptr(void *vctx) {
     if (!vctx) return NULL;
     return (void *)((EccP131Context *)vctx)->h_events;
 }
 
-const char *eccp131_cuda_device_name(void *vctx) {
+ECCP131_API const char *eccp131_cuda_device_name(void *vctx) {
     if (!vctx) return "";
     return ((EccP131Context *)vctx)->device_name;
 }
 
-uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *out_events, int *out_err) {
+ECCP131_API uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *out_events, int *out_err) {
     if (out_events) *out_events = 0;
     if (out_err) *out_err = 0;
     if (!vctx) {
@@ -4774,7 +4786,7 @@ uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *out_events, 
     return total_steps;
 }
 
-void eccp131_cuda_destroy(void *vctx) {
+ECCP131_API void eccp131_cuda_destroy(void *vctx) {
     EccP131Context *ctx = (EccP131Context *)vctx;
     if (!ctx) return;
     CudaDeviceGuard dev_guard(ctx->device_id);

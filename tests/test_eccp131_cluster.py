@@ -146,7 +146,7 @@ def _build_wire_transport_if_tcp_sandboxed(srv: c131.CoordinatorHTTPServer):
                     req_hdrs["Content-Length"] = str(len(body))
                 try:
                     conn.request(method, path, body=body, headers=req_hdrs)
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
                     # Server may send an early 411/413/503 response and close before reading a rejected body
                     pass
                 resp = conn.getresponse()
@@ -164,7 +164,8 @@ def _build_wire_transport_if_tcp_sandboxed(srv: c131.CoordinatorHTTPServer):
 class EccP131ClusterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["make", "-C", str(ROOT)], check=True)
+        if sys.platform != "win32":
+            subprocess.run(["make", "-C", str(ROOT)], check=True)
 
     def test_c11_batch_verifier_rejects_all_malformed_and_off_curve_records(self):
         w = 6
@@ -297,8 +298,9 @@ class EccP131ClusterTests(unittest.TestCase):
                 r2 = store.ingest_dpbin_batch(c131.pack_dpbin_record(dp2))
                 self.assertTrue(r2["solved"])
                 self.assertEqual(store.solution, l_test)
-                sol_mode = stat.S_IMODE(os.stat(store.solution_path).st_mode)
-                self.assertEqual(sol_mode, 0o600)
+                if sys.platform != "win32":
+                    sol_mode = stat.S_IMODE(os.stat(store.solution_path).st_mode)
+                    self.assertEqual(sol_mode, 0o600)
 
             with c131.RadixDpStore(
                 td_hot, w=w, q_point=q_test, hot_cache_slots=64, start_overrides=overrides
@@ -425,7 +427,7 @@ class EccP131ClusterTests(unittest.TestCase):
                             try:
                                 try:
                                     conn.request(m, p, body=b, headers=h)
-                                except (BrokenPipeError, ConnectionResetError):
+                                except ConnectionError:
                                     pass
                                 r = conn.getresponse()
                                 return int(r.status), r.read()
@@ -1698,7 +1700,10 @@ class EccP131ClusterTests(unittest.TestCase):
                         else:
                             c_cl = http.client.HTTPConnection(host, port, timeout=5.0)
                             try:
-                                c_cl.request("POST", "/api/v1/lease", body=body_min, headers=hdr_cl)
+                                try:
+                                    c_cl.request("POST", "/api/v1/lease", body=body_min, headers=hdr_cl)
+                                except ConnectionError:
+                                    pass
                                 r_cl = c_cl.getresponse()
                                 r_cl.read()
                                 st_cl = r_cl.status
@@ -1789,7 +1794,8 @@ class EccP131ClusterTests(unittest.TestCase):
                                 priv_cli.acquire_lease("other-spot", requested_seeds=200)
                             self.assertTrue(len(expired_range) == 1)
                             self.assertTrue(eng_self.has_active_seed_in_range(*expired_range[0]))
-                            time.sleep(0.002)
+                            # Exceed Windows' 15.6 ms time.monotonic() tick granularity so heartbeat triggers
+                            time.sleep(0.025)
                         return orig_step(eng_self, num_steps=num_steps, auto_replace=auto_replace)
 
                     with mock.patch.object(c131.CpuSimulatedWalkEngine, "step", _expire_on_first_step):
@@ -3215,7 +3221,8 @@ class EccP131ClusterTests(unittest.TestCase):
 
                         def _step_wrap(*a, **skw):
                             step_n["n"] += 1
-                            time.sleep(0.008)
+                            # Exceed Windows' 15.6 ms time.monotonic() tick granularity
+                            time.sleep(0.025)
                             res_s = orig_step(*a, **skw)
                             if step_n["n"] >= 5:
                                 w_verb.request_stop()
@@ -3512,6 +3519,18 @@ class EccP131ClusterTests(unittest.TestCase):
 
                     # Heartbeat 404/409 from reachable coordinator clears _net_down_logged & drops expired lease!
                     err_hb_rec = io.StringIO()
+                    def _hb_paced_ef(**kw):
+                        eng = c131.CpuSimulatedWalkEngine(**kw, table=std_tbl)
+                        orig_st = eng.step
+
+                        def _st(*a, **skw):
+                            # Exceed Windows' 15.6 ms time.monotonic() tick granularity so heartbeat triggers
+                            time.sleep(0.025)
+                            return orig_st(*a, **skw)
+
+                        eng.step = _st
+                        return eng
+
                     w_hb_rec = c131.DistributedLeaseWorker(
                         coordinator_url=url,
                         work_dir=td_p / "w_hb_rec",
@@ -3523,7 +3542,7 @@ class EccP131ClusterTests(unittest.TestCase):
                         lease_seeds=10,
                         heartbeat_interval_sec=1e-6,
                         status_interval_sec=1.0,
-                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=std_tbl),
+                        engine_factory=_hb_paced_ef,
                         transport=tx,
                         allow_insecure_http=True,
                     )

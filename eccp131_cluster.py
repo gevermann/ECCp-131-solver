@@ -25,6 +25,10 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 import hashlib
 import hmac
 from http import HTTPStatus
@@ -38,6 +42,7 @@ import queue
 import secrets
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -92,7 +97,7 @@ MAX_UNTRUSTED_KEYS_PER_BUCKET = 256
 MAX_RECLAIMED_RANGES = 8192
 MAX_PUBLIC_TEAMS_PER_WORKER = 64
 _TEAM_UNSET = object()
-DEFAULT_DASHBOARD_HTML = Path(__file__).resolve().parent / "web" / "index.html"
+DEFAULT_DASHBOARD_HTML = solver_mod.ROOT_DIR / "web" / "index.html"
 
 
 class RadixEntry131(ctypes.Structure):
@@ -119,11 +124,10 @@ def load_eccp131_radix_store_lib():
         return _RADIX_LIB
     with _RADIX_LIB_LOCK:
         if _RADIX_LIB is None:
-            ext = "dylib" if sys.platform == "darwin" else "so"
-            path = NATIVE_DIR / f"libeccp131_radix_store.{ext}"
+            path = solver_mod.native_lib_path("eccp131_radix_store", native_dir=NATIVE_DIR)
             if not path.exists():
                 raise RuntimeError(f"Missing {path}; run `make` first")
-            lib = ctypes.CDLL(str(path))
+            lib = solver_mod._load_cdll(path)
             lib.eccp131_radix_store_abi_version.argtypes = []
             lib.eccp131_radix_store_abi_version.restype = ctypes.c_uint32
             abi = int(lib.eccp131_radix_store_abi_version())
@@ -421,18 +425,45 @@ def _atomic_write_bytes(dst: Path, data: bytes | bytearray | memoryview, mode: i
         raise
 
 
+_WIN_PREAD_LOCK = threading.Lock()
+
+
 def _pread_exact(fd: int, n: int, offset: int) -> bytes:
-    chunks: list[bytes] = []
-    rem = n
-    cur = offset
-    while rem > 0:
-        part = os.pread(fd, rem, cur)
-        if not part:
-            break
-        chunks.append(part)
-        rem -= len(part)
-        cur += len(part)
-    return b"".join(chunks)
+    if n <= 0:
+        return b""
+    if hasattr(os, "pread"):
+        chunks: list[bytes] = []
+        rem = n
+        cur = offset
+        while rem > 0:
+            part = os.pread(fd, rem, cur)
+            if not part:
+                break
+            chunks.append(part)
+            rem -= len(part)
+            cur += len(part)
+        return b"".join(chunks)
+    # Non-POSIX fallback (Windows): serialize seek-read-restore on an isolated descriptor
+    with _WIN_PREAD_LOCK:
+        chunks = []
+        rem = n
+        saved = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            os.lseek(fd, offset, os.SEEK_SET)
+            while rem > 0:
+                part = os.read(fd, rem)
+                if not part:
+                    break
+                chunks.append(part)
+                rem -= len(part)
+        except BaseException:
+            try:
+                os.lseek(fd, saved, os.SEEK_SET)
+            except OSError:
+                pass
+            raise
+        os.lseek(fd, saved, os.SEEK_SET)
+        return b"".join(chunks)
 
 
 _VERIFY_ERR_MESSAGES = {
@@ -551,12 +582,22 @@ class RadixDpStore:
         self._collision_q: queue.Queue = queue.Queue()
         self._collision_thread: threading.Thread | None = None
         self._lock_fh = open(self._lock_path, "a+b", buffering=0)
+        self._win_locked = False
         self._registered_dir = False
         self._archive_fh = None
         self._tombstones_fh = None
         try:
             if fcntl is not None:
                 fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif msvcrt is not None:
+                try:
+                    self._lock_fh.seek(0)
+                    msvcrt.locking(self._lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    self._win_locked = True
+                except OSError as exc:
+                    raise BlockingIOError(
+                        errno.EAGAIN, f"RadixDpStore directory {self.data_dir} is locked by another process"
+                    ) from exc
             with self._ACTIVE_DIRS_LOCK:
                 if self._res_dir in self._ACTIVE_DIRS:
                     raise BlockingIOError(errno.EAGAIN, f"RadixDpStore directory {self.data_dir} is already open")
@@ -1165,7 +1206,13 @@ class RadixDpStore:
         with self._lock:
             if self._closed or self._archive_fh is None:
                 return
-            fd = os.dup(self._archive_fh.fileno())
+            if hasattr(os, "pread"):
+                fd = os.dup(self._archive_fh.fileno())
+            else:
+                # On Windows, os.dup() shares the kernel file offset with _archive_fh;
+                # open an independent read-only handle so background collision reads never
+                # race with concurrent appends on _archive_fh.
+                fd = os.open(str(self.archive_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
             already_pruned = set(self._tombstoned_rids)
 
         forged_found: list[int] = []
@@ -1659,6 +1706,13 @@ class RadixDpStore:
                     self._ACTIVE_DIRS.discard(self._res_dir)
                 self._registered_dir = False
             if self._lock_fh is not None:
+                if getattr(self, "_win_locked", False) and msvcrt is not None:
+                    try:
+                        self._lock_fh.seek(0)
+                        msvcrt.locking(self._lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                    self._win_locked = False
                 try:
                     self._lock_fh.close()
                 except OSError:
@@ -3932,6 +3986,23 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    """Build a redirect-blocking URL opener that also loads any bundled Mozilla CA
+    certificate store (certs/cacert.pem inside PyInstaller releases) unless the user
+    explicitly configured SSL_CERT_FILE or SSL_CERT_DIR."""
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    ca_bundle = solver_mod.ROOT_DIR / "certs" / "cacert.pem"
+    if not os.environ.get("SSL_CERT_FILE") and not os.environ.get("SSL_CERT_DIR") and ca_bundle.is_file():
+        try:
+            ctx = ssl.create_default_context()
+        except (ssl.SSLError, OSError):
+            ctx = ssl.create_default_context(cafile=str(ca_bundle))
+        else:
+            ctx.load_verify_locations(cafile=str(ca_bundle))
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
 class CoordinatorClient:
     """Zero-dependency HTTP/1.1 client for talking to a remote or local CoordinatorHTTPServer."""
 
@@ -3960,7 +4031,7 @@ class CoordinatorClient:
         self.timeout_sec = float(timeout_sec)
         self.transport = transport
         self.allow_insecure_http = bool(allow_insecure_http)
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._opener = _build_https_opener()
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         hdrs: dict[str, str] = {"User-Agent": "eccp131-worker/1.0"}
@@ -5099,11 +5170,11 @@ def check_spot_gpu_health(
                 "--min-power-limit-watts requires CUDA nvidia-smi and is not supported on Metal backend"
             )
         smi_target = _resolve_nvidia_smi_target(device_id)
-        smi_env = {k: v for k, v in os.environ.items() if not k.startswith("ECCP131_")}
+        smi_env = solver_mod._sanitized_external_env()
         try:
             out = subprocess.check_output(
                 [
-                    "nvidia-smi",
+                    solver_mod._find_nvidia_smi(),
                     "-i",
                     smi_target,
                     "--query-gpu=power.limit",
@@ -5336,7 +5407,7 @@ class DistributedLeaseWorker:
             transport=transport,
             allow_insecure_http=allow_insecure_http,
         )
-        self.work_dir = Path(work_dir)
+        self.work_dir = Path(work_dir).expanduser()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         host_short = _sanitize_hostname_prefix(socket.gethostname(), max_len=32)
         raw_wid = (worker_id.strip() if worker_id else f"{host_short}-gpu{device_id}")[:128]
@@ -6228,10 +6299,18 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         )
         return EXIT_CODE_GPU_HEALTH_FAILED
 
+    raw_work_dir = getattr(args, "work_dir", None)
+    work_dir_str = raw_work_dir.strip() if isinstance(raw_work_dir, str) else (str(raw_work_dir).strip() if raw_work_dir else "")
+    work_dir_path = (
+        Path(work_dir_str).expanduser()
+        if work_dir_str
+        else (Path.home() / ".eccp131_worker")
+    )
+
     if len(gpu_ids) == 1:
         worker = DistributedLeaseWorker(
             coordinator_url=args.coordinator,
-            work_dir=args.work_dir,
+            work_dir=work_dir_path,
             worker_id=args.worker_id,
             team=norm_team,
             auth_token=auth_token,
@@ -6255,6 +6334,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
 
         signal.signal(signal.SIGTERM, _handle_sig)
         signal.signal(signal.SIGINT, _handle_sig)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _handle_sig)
         try:
             res = worker.run(release_on_stop=args.release_on_stop)
         except SpotGpuHealthError as exc:
@@ -6281,16 +6362,17 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             else _sanitize_hostname_prefix(socket.gethostname(), max_len=28)
         ) or "node"
         wid = f"{prefix}-gpu{gid}"
-        cmd = [
-            sys.executable,
-            "-O",
-            "-u",
-            str(Path(__file__).resolve()),
+        base_cmd = (
+            [sys.executable]
+            if getattr(sys, "frozen", False)
+            else [sys.executable, "-O", "-u", str(Path(__file__).resolve())]
+        )
+        cmd = base_cmd + [
             "worker",
             "--coordinator",
             args.coordinator,
             "--work-dir",
-            str(Path(args.work_dir) / f"gpu_{gid}"),
+            str(work_dir_path / f"gpu_{gid}"),
             "--gpus",
             str(gid),
             "--backend",
@@ -6323,17 +6405,31 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             cmd.append("--release-on-stop")
         if args.allow_insecure_http:
             cmd.append("--allow-insecure-http")
-        return subprocess.Popen(cmd, env=child_env)
+        popen_kwargs: dict = {"env": child_env}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return subprocess.Popen(cmd, **popen_kwargs)
+
+    def _signal_child_graceful(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+                return
+            except OSError:
+                if proc.poll() is not None:
+                    return
+        try:
+            proc.terminate()
+        except OSError:
+            pass
 
     def _forward_stop(_signum, _frame):
         nonlocal stopping
         stopping = True
         for p in list(procs.values()):
-            if p.poll() is None:
-                try:
-                    p.terminate()
-                except OSError:
-                    pass
+            _signal_child_graceful(p)
 
     client = CoordinatorClient(
         args.coordinator,
@@ -6342,6 +6438,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     )
     signal.signal(signal.SIGTERM, _forward_stop)
     signal.signal(signal.SIGINT, _forward_stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _forward_stop)
 
     try:
         if eff_status_interval_sec > 0.0 and not stopping:
@@ -6397,13 +6495,9 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
                     if not stopping:
                         procs[gid] = _spawn_for_gpu(gid)
     finally:
-        # Ensure all live child GPU processes receive graceful SIGTERM before waiting the 15s budget
+        # Ensure all live child GPU processes receive graceful stop before waiting the 15s budget
         for proc in procs.values():
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            _signal_child_graceful(proc)
         # Wait across all child GPU processes concurrently against a shared 15s preemption budget
         deadline = time.monotonic() + 15.0
         for proc in procs.values():
@@ -6472,6 +6566,8 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
 
         signal.signal(signal.SIGTERM, _shutdown_sig)
         signal.signal(signal.SIGINT, _shutdown_sig)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _shutdown_sig)
 
         host_b, port_b = srv.server_address[:2]
         host_fmt = f"[{host_b}]" if ":" in str(host_b) else str(host_b)
@@ -6517,7 +6613,11 @@ def main(argv: list[str] | None = None) -> int:
 
     ap_w = sub.add_parser("worker", help="Run single- or multi-GPU distributed lease worker")
     ap_w.add_argument("--coordinator", required=True, help="Coordinator base URL (e.g. https://coord.example.com or http://127.0.0.1:13100)")
-    ap_w.add_argument("--work-dir", required=True, help="Local directory for .dpbin spool and live GPU slot checkpoints")
+    ap_w.add_argument(
+        "--work-dir",
+        default=None,
+        help="Local directory for .dpbin spool and live GPU slot checkpoints (default: ~/.eccp131_worker)",
+    )
     ap_w.add_argument("--gpus", default="all", help="Comma-separated GPU device IDs or 'all' (default: all)")
     ap_w.add_argument("--backend", choices=VALID_GPU_BACKENDS, default="auto", help="GPU backend: auto (CUDA if available, else Apple Silicon Metal), cuda, or metal (default: auto)")
     ap_w.add_argument("--worker-id", default=None, help="Worker identifier prefix (default: <hostname>-gpu<id>)")
