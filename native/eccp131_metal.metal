@@ -30,6 +30,8 @@ using namespace metal;
 constant uint FC_W [[function_constant(0)]];
 constant uint FC_B [[function_constant(1)]];
 constant bool FC_USE_TG_TBL [[function_constant(2)]];
+constant uint FC_INV_LEVELS [[function_constant(3)]];
+constant uint FC_SH_PREF_SLOTS [[function_constant(4)]];
 
 constant uint EVENT_DP          = 2u;
 constant uint EVENT_ABANDONED   = 3u;
@@ -391,6 +393,16 @@ inline u140m mod_neg28_nz(u140m a) {
     return r;
 }
 
+inline void mont_red_col_mask(thread ulong &c0, thread ulong &c1, thread ulong &c2,
+                              thread ulong &c3, thread ulong &c4) {
+    uint m = (uint(c0) * N0INV28) & MASK28;
+    c0 = mad_wide_u32(m, P0, c0);
+    c1 = mad_wide_u32(m, P1, c1 + ulong(shr28_u32(c0)));
+    c2 = mad_wide_u32(m, P2, c2);
+    c3 = mad_wide_u32(m, P3, c3);
+    c4 = mad_wide_u32(m, P4, c4);
+}
+
 /* 5x28 Montgomery multiplication (masked row-0 m handles both canonical < 2p and
  * excess-borrow redundant b < 3p with b.v[0..3] < 2 * 2^28 without exceeding 2^60). */
 inline u140m mont_mul28(u140m a, u140m b) {
@@ -411,6 +423,7 @@ inline u140m mont_mul28(u140m a, u140m b) {
         t0 = t1 + ulong(shr28_u32(t0));
         t1 = t2; t2 = t3; t3 = t4;
     }
+    #pragma unroll
     for (int i = 1; i < 5; i++) {
         uint ai = a.v[i];
         t0 = mad_wide_u32(ai, b.v[0], t0);
@@ -434,16 +447,6 @@ inline u140m mont_mul28(u140m a, u140m b) {
     r.v[3] = uint(t3) & MASK28;
     r.v[4] = shr28_u32(t3);
     return r;
-}
-
-inline void mont_red_col_mask(thread ulong &c0, thread ulong &c1, thread ulong &c2,
-                              thread ulong &c3, thread ulong &c4) {
-    uint m = (uint(c0) * N0INV28) & MASK28;
-    c0 = mad_wide_u32(m, P0, c0);
-    c1 = mad_wide_u32(m, P1, c1 + ulong(shr28_u32(c0)));
-    c2 = mad_wide_u32(m, P2, c2);
-    c3 = mad_wide_u32(m, P3, c3);
-    c4 = mad_wide_u32(m, P4, c4);
 }
 
 inline u140m mont_sqr28(u140m a) {
@@ -522,6 +525,7 @@ inline u140m mont_mul_sub_p_28(u140m a, u140m b, u140m y1) {
         t0 = t1 + ulong(shr28_u32(t0));
         t1 = t2; t2 = t3; t3 = t4;
     }
+    #pragma unroll
     for (int i = 1; i < 5; i++) {
         uint ai = a.v[i];
         ulong bi = (i == 1) ? ulong(P1_EX0 - y1.v[0])
@@ -811,35 +815,137 @@ inline void emit_event(
 
 /* Threadgroup + device fallback prefix storage (each slot: uint4 lo + uint hi) */
 inline void store_pref(
-    uint slot, uint sh_slots, uint nthreads, uint tid, uint lid, uint tg_size,
+    uint slot, uint nthreads, uint tid, uint lid, uint tg_size,
     threadgroup uint4 *sh_pref_lo, threadgroup uint *sh_pref_hi,
     device uint4 *pref_lo_buf, device uint *pref_hi_buf,
     u140m val
 ) {
-    if (slot < sh_slots) {
+    if (slot < FC_SH_PREF_SLOTS) {
         uint sidx = slot * tg_size + lid;
         sh_pref_lo[sidx] = uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
         sh_pref_hi[sidx] = val.v[4];
     } else {
-        uint pidx = (slot - sh_slots) * nthreads + tid;
+        uint pidx = (slot - FC_SH_PREF_SLOTS) * nthreads + tid;
         pref_lo_buf[pidx] = uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
         pref_hi_buf[pidx] = val.v[4];
     }
 }
 
 inline u140m load_pref(
-    uint slot, uint sh_slots, uint nthreads, uint tid, uint lid, uint tg_size,
+    uint slot, uint nthreads, uint tid, uint lid, uint tg_size,
     threadgroup const uint4 *sh_pref_lo, threadgroup const uint *sh_pref_hi,
     device const uint4 *pref_lo_buf, device const uint *pref_hi_buf
 ) {
-    if (slot < sh_slots) {
+    if (slot < FC_SH_PREF_SLOTS) {
         uint sidx = slot * tg_size + lid;
         uint4 lo = sh_pref_lo[sidx];
         return make_u140(lo.x, lo.y, lo.z, lo.w, sh_pref_hi[sidx]);
     }
-    uint pidx = (slot - sh_slots) * nthreads + tid;
+    uint pidx = (slot - FC_SH_PREF_SLOTS) * nthreads + tid;
     uint4 lo = pref_lo_buf[pidx];
     return make_u140(lo.x, lo.y, lo.z, lo.w, pref_hi_buf[pidx]);
+}
+
+/* Workgroup-cooperative M-way Montgomery tree batch inversion (M = 1 << FC_INV_LEVELS).
+ * Precondition: caller already stored acc into sh_inv_lo/hi[lid] and executed a threadgroup
+ * barrier, and tg_size = inv_w << FC_INV_LEVELS where inv_w is a multiple of SIMD width.
+ * Only lanes [0..inv_w-1] execute Pornin XGCD (100% SIMD-convergent), cutting inversion cost
+ * by 2x/4x/8x while reusing only tg_size * 20 B of threadgroup memory with zero hazards. */
+inline u140m cooperative_mont_inv_after_store(
+    u140m acc,
+    uint lid,
+    uint tg_size,
+    threadgroup uint4 *sh_inv_lo,
+    threadgroup uint  *sh_inv_hi
+) {
+    const uint s1 = tg_size >> 1;
+    u140m sib1 = acc;
+    u140m p1 = acc;
+    if (lid < s1) {
+        uint4 lo = sh_inv_lo[lid + s1];
+        sib1 = make_u140(lo.x, lo.y, lo.z, lo.w, sh_inv_hi[lid + s1]);
+        p1 = mont_mul28(acc, sib1);
+        if (FC_INV_LEVELS >= 2u) {
+            sh_inv_lo[lid] = uint4(p1.v[0], p1.v[1], p1.v[2], p1.v[3]);
+            sh_inv_hi[lid] = p1.v[4];
+        }
+    }
+    if (FC_INV_LEVELS >= 2u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint s2 = tg_size >> 2;
+    u140m sib2 = p1;
+    u140m p2 = p1;
+    if (FC_INV_LEVELS >= 2u && lid < s2) {
+        uint4 lo = sh_inv_lo[lid + s2];
+        sib2 = make_u140(lo.x, lo.y, lo.z, lo.w, sh_inv_hi[lid + s2]);
+        p2 = mont_mul28(p1, sib2);
+        if (FC_INV_LEVELS >= 3u) {
+            sh_inv_lo[lid] = uint4(p2.v[0], p2.v[1], p2.v[2], p2.v[3]);
+            sh_inv_hi[lid] = p2.v[4];
+        }
+    }
+    if (FC_INV_LEVELS >= 3u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint s3 = tg_size >> 3;
+    u140m sib3 = p2;
+    u140m p3 = p2;
+    if (FC_INV_LEVELS >= 3u && lid < s3) {
+        uint4 lo = sh_inv_lo[lid + s3];
+        sib3 = make_u140(lo.x, lo.y, lo.z, lo.w, sh_inv_hi[lid + s3]);
+        p3 = mont_mul28(p2, sib3);
+    }
+
+    const uint inv_w = tg_size >> FC_INV_LEVELS;
+    u140m inv_cur = p3;
+    if (lid < inv_w) {
+        u140m root = (FC_INV_LEVELS == 1u) ? p1 : ((FC_INV_LEVELS == 2u) ? p2 : p3);
+        inv_cur = mont_inv28_divsteps_ee<true>(root);
+    }
+
+    if (FC_INV_LEVELS >= 3u) {
+        if (lid < s3) {
+            u140m inv_hi = mont_mul28(inv_cur, p2);
+            inv_cur = mont_mul28(inv_cur, sib3);
+            sh_inv_lo[lid + s3] = uint4(inv_hi.v[0], inv_hi.v[1], inv_hi.v[2], inv_hi.v[3]);
+            sh_inv_hi[lid + s3] = inv_hi.v[4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid >= s3 && lid < s2) {
+            uint4 lo = sh_inv_lo[lid];
+            inv_cur = make_u140(lo.x, lo.y, lo.z, lo.w, sh_inv_hi[lid]);
+        }
+    }
+
+    if (FC_INV_LEVELS >= 2u) {
+        if (lid < s2) {
+            u140m inv_hi = mont_mul28(inv_cur, p1);
+            inv_cur = mont_mul28(inv_cur, sib2);
+            sh_inv_lo[lid + s2] = uint4(inv_hi.v[0], inv_hi.v[1], inv_hi.v[2], inv_hi.v[3]);
+            sh_inv_hi[lid + s2] = inv_hi.v[4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid >= s2 && lid < s1) {
+            uint4 lo = sh_inv_lo[lid];
+            inv_cur = make_u140(lo.x, lo.y, lo.z, lo.w, sh_inv_hi[lid]);
+        }
+    }
+
+    if (lid < s1) {
+        u140m inv_hi = mont_mul28(inv_cur, acc);
+        inv_cur = mont_mul28(inv_cur, sib1);
+        sh_inv_lo[lid + s1] = uint4(inv_hi.v[0], inv_hi.v[1], inv_hi.v[2], inv_hi.v[3]);
+        sh_inv_hi[lid + s1] = inv_hi.v[4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid >= s1) {
+        uint4 lo = sh_inv_lo[lid];
+        inv_cur = make_u140(lo.x, lo.y, lo.z, lo.w, sh_inv_hi[lid]);
+    }
+    return inv_cur;
 }
 
 /* Copy host-prebiased walk table into threadgroup memory when FC_USE_TG_TBL is enabled. */
@@ -954,12 +1060,22 @@ kernel void eccp131_walk_fast_metal_kernel(
     threadgroup uint4 *sh_rxp_lo  = reinterpret_cast<threadgroup uint4 *>(tg_raw);
     threadgroup uint4 *sh_ryp_lo  = sh_rxp_lo + TABLE_LEN;
     threadgroup uint2 *sh_rxy_hi  = reinterpret_cast<threadgroup uint2 *>(sh_ryp_lo + TABLE_LEN);
-    const uint sh_slots = FC_USE_TG_TBL ? aux.sh_pref_slots : 0u;
-    threadgroup uint4 *sh_pref_lo = reinterpret_cast<threadgroup uint4 *>(tg_raw + TABLE_LEN * 10u);
-    threadgroup uint  *sh_pref_hi = reinterpret_cast<threadgroup uint *>(sh_pref_lo + sh_slots * tg_size);
+    const uint tbl_u32 = FC_USE_TG_TBL ? (TABLE_LEN * 10u) : 0u;
+    threadgroup uint4 *sh_inv_lo  = reinterpret_cast<threadgroup uint4 *>(tg_raw + tbl_u32);
+    threadgroup uint  *sh_inv_hi  = tg_raw + tbl_u32 + tg_size * 4u;
+    threadgroup atomic_uint *sh_wg_act = reinterpret_cast<threadgroup atomic_uint *>(tg_raw + tbl_u32 + tg_size * 5u);
+    const uint inv_u32 = (FC_INV_LEVELS > 0u) ? (tg_size * 5u + 4u) : 0u;
+    threadgroup uint4 *sh_pref_lo = reinterpret_cast<threadgroup uint4 *>(tg_raw + tbl_u32 + inv_u32);
+    threadgroup uint  *sh_pref_hi = reinterpret_cast<threadgroup uint *>(sh_pref_lo + FC_SH_PREF_SLOTS * tg_size);
 
     if (FC_USE_TG_TBL) {
         load_sh_table_copy(lid, tg_size, g_tbl, sh_rxp_lo, sh_ryp_lo, sh_rxy_hi);
+    }
+    if (FC_INV_LEVELS > 0u && lid == 0u) {
+        atomic_store_explicit(&sh_wg_act[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&sh_wg_act[1], 0u, memory_order_relaxed);
+    }
+    if (FC_USE_TG_TBL || FC_INV_LEVELS > 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -998,7 +1114,7 @@ kernel void eccp131_walk_fast_metal_kernel(
                 }
             }
             if (i + 1u < B) {
-                store_pref(i, sh_slots, nthreads, tid, lid, tg_size,
+                store_pref(i, nthreads, tid, lid, tg_size,
                            sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf, acc);
             }
         }
@@ -1007,43 +1123,80 @@ kernel void eccp131_walk_fast_metal_kernel(
     ulong local_steps = 0UL;
 
     for (uint s = 0u; s < num_steps; s++) {
-        if (use_reg_active && simd_all(!valid || (am & FULL_MASK) == 0UL)) break;
-
-        /* All 32 SIMD lanes execute mont_inv28_divsteps_ee in lockstep (convergent simd_all). */
-        u140m inv = mont_inv28_divsteps_ee<true>(acc);
+        u140m inv;
+        if (FC_INV_LEVELS == 0u) {
+            if (use_reg_active && simd_all(!valid || (am & FULL_MASK) == 0UL)) break;
+            inv = mont_inv28_divsteps_ee<true>(acc);
+        } else {
+            const uint cur_b = s & 1u;
+            const uint nxt_b = cur_b ^ 1u;
+            sh_inv_lo[lid] = uint4(acc.v[0], acc.v[1], acc.v[2], acc.v[3]);
+            sh_inv_hi[lid] = acc.v[4];
+            if (use_reg_active) {
+                bool sg_has_act = simd_any(valid && (am & FULL_MASK) != 0UL);
+                if (sg_has_act && simd_is_first()) {
+                    atomic_fetch_or_explicit(&sh_wg_act[cur_b], 1u, memory_order_relaxed);
+                }
+                if (lid == 0u) {
+                    atomic_store_explicit(&sh_wg_act[nxt_b], 0u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (use_reg_active && atomic_load_explicit(&sh_wg_act[cur_b], memory_order_relaxed) == 0u) {
+                break;
+            }
+            inv = cooperative_mont_inv_after_store(acc, lid, tg_size, sh_inv_lo, sh_inv_hi);
+        }
         const uint dir = s & 1u;
 
         if (use_reg_active && simd_all(valid && am == FULL_MASK)) {
-            /* Ultra-fast uniform SIMD path: all lanes valid, all B slots active, 0 degeneracies */
+            /* Ultra-fast uniform SIMD path: all lanes valid, all B slots active, 0 degeneracies.
+             * Software-pipelined: prefetches walk k+1's (xy4, xlo, ylo, prev) before walk k's
+             * 5M+1S math block to hide unified-memory/L2 load latency behind ALU execution. */
             uint i = dir ? 0u : (B - 1u);
             const uint di_step = dir ? 1u : 0xffffffffu;
             uint idx = i * nthreads + tid;
             const uint idx_step = dir ? nthreads : (0u - nthreads);
 
+            uint cur_slot = dir ? i : (i - 1u);
+            uint2 cur_xy4 = xy4_buf[idx];
+            uint4 cur_xlo = x_lo_buf[idx];
+            uint4 cur_ylo = y_lo_buf[idx];
+            u140m cur_prev = (B > 1u)
+                ? load_pref(cur_slot, nthreads, tid, lid, tg_size,
+                            sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf)
+                : one_m;
+
             for (uint k = 0u; k < B; k++) {
-                const uint slot = dir ? i : (i - 1u);
                 const bool has_pref = (k + 1u < B);
 
-                uint2 xy4 = xy4_buf[idx];
-                uint4 xlo = x_lo_buf[idx];
-                uint4 ylo = y_lo_buf[idx];
+                u140m di = has_pref ? mont_mul28(inv, cur_prev) : inv;
 
-                u140m di;
-                if (has_pref) {
-                    u140m prev = load_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
-                                           sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf);
-                    di = mont_mul28(inv, prev);
-                } else {
-                    di = inv;
-                }
-
-                uint j = xy4.x >> 24;
+                uint j = cur_xy4.x >> 24;
                 u140m rxp, ryp;
                 tbl_load_rxp_ryp(j, g_tbl, sh_rxp_lo, sh_ryp_lo, sh_rxy_hi, rxp, ryp);
-                u140m x1 = make_u140(xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu);
-                u140m y1 = make_u140(ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu);
+                u140m x1 = make_u140(cur_xlo.x, cur_xlo.y, cur_xlo.z, cur_xlo.w, cur_xy4.x & 0x00ffffffu);
+                u140m y1 = make_u140(cur_ylo.x, cur_ylo.y, cur_ylo.z, cur_ylo.w, cur_xy4.y & 0x00ffffffu);
                 if (has_pref) {
                     inv = mont_mul28(inv, sub_pre_28(rxp, x1));
+                }
+
+                /* Prefetch walk k+1 state & prefix before the 3M+1S curve-addition ALU block */
+                uint next_i = i + di_step;
+                uint next_idx = idx + idx_step;
+                uint next_slot = dir ? next_i : (next_i - 1u);
+                uint2 next_xy4 = cur_xy4;
+                uint4 next_xlo = cur_xlo;
+                uint4 next_ylo = cur_ylo;
+                u140m next_prev = cur_prev;
+                if (has_pref) {
+                    next_xy4 = xy4_buf[next_idx];
+                    next_xlo = x_lo_buf[next_idx];
+                    next_ylo = y_lo_buf[next_idx];
+                    if (k + 2u < B) {
+                        next_prev = load_pref(next_slot, nthreads, tid, lid, tg_size,
+                                              sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf);
+                    }
                 }
 
                 u140m lam = mont_mul28(di, sub_red_28(ryp, y1));
@@ -1095,11 +1248,16 @@ kernel void eccp131_walk_fast_metal_kernel(
 
                 acc = (k == 0u) ? d_new : mont_mul28(acc, d_new);
                 if (has_pref) {
-                    store_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                    store_pref(cur_slot, nthreads, tid, lid, tg_size,
                                sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf, acc);
                 }
-                i += di_step;
-                idx += idx_step;
+                i = next_i;
+                idx = next_idx;
+                cur_slot = next_slot;
+                cur_xy4 = next_xy4;
+                cur_xlo = next_xlo;
+                cur_ylo = next_ylo;
+                cur_prev = next_prev;
             }
             local_steps += ulong(B);
         } else if (valid) {
@@ -1122,7 +1280,7 @@ kernel void eccp131_walk_fast_metal_kernel(
                     uint4 xlo = x_lo_buf[idx];
                     uint4 ylo = y_lo_buf[idx];
                     u140m di = has_pref
-                        ? mont_mul28(inv, load_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                        ? mont_mul28(inv, load_pref(slot, nthreads, tid, lid, tg_size,
                                                     sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf))
                         : inv;
 
@@ -1183,7 +1341,7 @@ kernel void eccp131_walk_fast_metal_kernel(
                 }
                 next_acc = (k == 0u) ? d_new : mont_mul28(next_acc, d_new);
                 if (has_pref) {
-                    store_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                    store_pref(slot, nthreads, tid, lid, tg_size,
                                sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf, next_acc);
                 }
             }
@@ -1253,12 +1411,22 @@ kernel void eccp131_walk_metal_kernel(
     threadgroup uint4 *sh_rxp_lo  = reinterpret_cast<threadgroup uint4 *>(tg_raw);
     threadgroup uint4 *sh_ryp_lo  = sh_rxp_lo + TABLE_LEN;
     threadgroup uint2 *sh_rxy_hi  = reinterpret_cast<threadgroup uint2 *>(sh_ryp_lo + TABLE_LEN);
-    const uint sh_slots = FC_USE_TG_TBL ? aux.sh_pref_slots : 0u;
-    threadgroup uint4 *sh_pref_lo = reinterpret_cast<threadgroup uint4 *>(tg_raw + TABLE_LEN * 10u);
-    threadgroup uint  *sh_pref_hi = reinterpret_cast<threadgroup uint *>(sh_pref_lo + sh_slots * tg_size);
+    const uint tbl_u32 = FC_USE_TG_TBL ? (TABLE_LEN * 10u) : 0u;
+    threadgroup uint4 *sh_inv_lo  = reinterpret_cast<threadgroup uint4 *>(tg_raw + tbl_u32);
+    threadgroup uint  *sh_inv_hi  = tg_raw + tbl_u32 + tg_size * 4u;
+    threadgroup atomic_uint *sh_wg_act = reinterpret_cast<threadgroup atomic_uint *>(tg_raw + tbl_u32 + tg_size * 5u);
+    const uint inv_u32 = (FC_INV_LEVELS > 0u) ? (tg_size * 5u + 4u) : 0u;
+    threadgroup uint4 *sh_pref_lo = reinterpret_cast<threadgroup uint4 *>(tg_raw + tbl_u32 + inv_u32);
+    threadgroup uint  *sh_pref_hi = reinterpret_cast<threadgroup uint *>(sh_pref_lo + FC_SH_PREF_SLOTS * tg_size);
 
     if (FC_USE_TG_TBL) {
         load_sh_table_copy(lid, tg_size, g_tbl, sh_rxp_lo, sh_ryp_lo, sh_rxy_hi);
+    }
+    if (FC_INV_LEVELS > 0u && lid == 0u) {
+        atomic_store_explicit(&sh_wg_act[0], 0u, memory_order_relaxed);
+        atomic_store_explicit(&sh_wg_act[1], 0u, memory_order_relaxed);
+    }
+    if (FC_USE_TG_TBL || FC_INV_LEVELS > 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -1297,7 +1465,7 @@ kernel void eccp131_walk_metal_kernel(
                 }
             }
             if (i + 1u < B) {
-                store_pref(i, sh_slots, nthreads, tid, lid, tg_size,
+                store_pref(i, nthreads, tid, lid, tg_size,
                            sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf, acc);
             }
         }
@@ -1308,9 +1476,30 @@ kernel void eccp131_walk_metal_kernel(
     uint fast_remaining = 0u;
 
     for (uint s = 0u; s < num_steps; s++) {
-        if (use_reg_active && simd_all(!valid || (am & FULL_MASK) == 0UL)) break;
-
-        u140m inv = mont_inv28_divsteps_ee<true>(acc);
+        u140m inv;
+        if (FC_INV_LEVELS == 0u) {
+            if (use_reg_active && simd_all(!valid || (am & FULL_MASK) == 0UL)) break;
+            inv = mont_inv28_divsteps_ee<true>(acc);
+        } else {
+            const uint cur_b = s & 1u;
+            const uint nxt_b = cur_b ^ 1u;
+            sh_inv_lo[lid] = uint4(acc.v[0], acc.v[1], acc.v[2], acc.v[3]);
+            sh_inv_hi[lid] = acc.v[4];
+            if (use_reg_active) {
+                bool sg_has_act = simd_any(valid && (am & FULL_MASK) != 0UL);
+                if (sg_has_act && simd_is_first()) {
+                    atomic_fetch_or_explicit(&sh_wg_act[cur_b], 1u, memory_order_relaxed);
+                }
+                if (lid == 0u) {
+                    atomic_store_explicit(&sh_wg_act[nxt_b], 0u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (use_reg_active && atomic_load_explicit(&sh_wg_act[cur_b], memory_order_relaxed) == 0u) {
+                break;
+            }
+            inv = cooperative_mont_inv_after_store(acc, lid, tg_size, sh_inv_lo, sh_inv_hi);
+        }
         const uint dir = s & 1u;
 
         bool fast_step = true;
@@ -1353,7 +1542,7 @@ kernel void eccp131_walk_metal_kernel(
 
                 u140m di;
                 if (has_pref) {
-                    u140m prev = load_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                    u140m prev = load_pref(slot, nthreads, tid, lid, tg_size,
                                            sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf);
                     di = mont_mul28(inv, prev);
                 } else {
@@ -1407,7 +1596,7 @@ kernel void eccp131_walk_metal_kernel(
 
                 acc = (k == 0u) ? d_new : mont_mul28(acc, d_new);
                 if (has_pref) {
-                    store_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                    store_pref(slot, nthreads, tid, lid, tg_size,
                                sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf, acc);
                 }
                 i += di_step;
@@ -1446,7 +1635,7 @@ kernel void eccp131_walk_metal_kernel(
                     uint4 xlo = x_lo_buf[idx];
                     uint4 ylo = y_lo_buf[idx];
                     u140m di = has_pref
-                        ? mont_mul28(inv, load_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                        ? mont_mul28(inv, load_pref(slot, nthreads, tid, lid, tg_size,
                                                     sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf))
                         : inv;
 
@@ -1535,7 +1724,7 @@ kernel void eccp131_walk_metal_kernel(
                 }
                 next_acc = (k == 0u) ? d_new : mont_mul28(next_acc, d_new);
                 if (has_pref) {
-                    store_pref(slot, sh_slots, nthreads, tid, lid, tg_size,
+                    store_pref(slot, nthreads, tid, lid, tg_size,
                                sh_pref_lo, sh_pref_hi, pref_lo_buf, pref_hi_buf, next_acc);
                 }
             }

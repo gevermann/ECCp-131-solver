@@ -256,8 +256,8 @@
       </div>
       <div class="card">
         <div class="k-label">Apple Silicon Metal 3.0</div>
-        <div class="k-val">1.19 B/s</div>
-        <div class="k-sub">1.68 B equiv/s on base 10-core M6 &middot; 100% bit-identical to CUDA &amp; C11</div>
+        <div class="k-val">1.78 B/s</div>
+        <div class="k-sub">2.51 B equiv/s on base 10-core M6 (1.80 B/s @ B=48) &middot; bit-identical to CUDA</div>
       </div>
     </section>
 
@@ -574,11 +574,14 @@
           across all 21 Pornin boundary vectors and planted 131-bit DL recovery tests.
         </p>
         <p>
-          <strong>Zero SDK Installs &amp; Watchdog-Safe:</strong> Embedded SPIR-V 1.3 compute shaders load
-          <code>vulkan-1.dll</code> / <code>libvulkan.so.1</code> dynamically from standard Adrenalin / Mesa drivers
-          with device-local VRAM buffers and Windows 2s TDR-safe command-buffer chunking. On a base 10-core Apple M6,
-          native Metal delivers <strong>1.19 B raw/s (1.68 B equiv/s)</strong> and Vulkan (via MoltenVK) reaches
-          <strong>1.36 B raw/s (1.92 B equiv/s)</strong> at <code>16,384t &times; B=16</code>.
+          <strong>Zero SDK Installs, Cooperative Inversion &amp; Watchdog-Safe:</strong> Both Metal 3.0 and
+          embedded SPIR-V 1.3 Vulkan shaders fuse <strong>workgroup-cooperative batch inversion</strong>
+          (cutting Pornin XGCD overhead 2&times;&ndash;4&times;), on-chip shared-memory/LDS prefix staging,
+          software-pipelined walk prefetching, and Windows 2s TDR-safe command-buffer chunking, loading
+          <code>vulkan-1.dll</code> / <code>libvulkan.so.1</code> dynamically from standard Adrenalin / Mesa drivers.
+          On a base 10-core Apple M6, native Metal delivers <strong>1.78 B raw/s (2.51 B equiv/s)</strong> at default
+          <code>32,768t &times; B=32</code> (up to <strong>1.80 B/s</strong> at <code>B=48</code>) and Vulkan
+          (via MoltenVK) reaches <strong>1.75 B raw/s (2.48 B equiv/s)</strong>.
         </p>
       </div>
 
@@ -741,11 +744,21 @@
               <td><strong>Apple M6 (10-core)</strong></td>
               <td>Metal 3.0</td>
               <td class="num">32</td>
-              <td class="num">1.19</td>
-              <td class="num">1.68</td>
+              <td class="num">1.78</td>
+              <td class="num">2.51</td>
               <td class="num">&mdash;</td>
               <td class="num">&mdash;</td>
-              <td>Native macOS, <code>w=30</code>, zero Xcode needed</td>
+              <td>2-way coop XGCD + 8-slot SRAM pref (1.80 @ B=48)</td>
+            </tr>
+            <tr>
+              <td><strong>Apple M6 (10-core)</strong></td>
+              <td>Vulkan 1.1 (MoltenVK)</td>
+              <td class="num">32</td>
+              <td class="num">1.75</td>
+              <td class="num">2.48</td>
+              <td class="num">&mdash;</td>
+              <td class="num">&mdash;</td>
+              <td>4-way coop XGCD + 6-slot LDS pref + pipelining</td>
             </tr>
           </tbody>
         </table>

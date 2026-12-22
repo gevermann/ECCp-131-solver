@@ -402,7 +402,24 @@ jobs:
             -gencode arch=compute_100,code=sm_100 ^
             -gencode arch=compute_120,code=sm_120 ^
             -gencode arch=compute_120,code=compute_120 ^
-            -Xcompiler /MT,/O2 --shared native\eccp131_cuda.cu -o native\eccp131_cuda.dll || exit /b 1
+            -Xcompiler /MT,/O2 -c native\eccp131_cuda.cu -o native\eccp131_cuda.obj || exit /b 1
+          nvcc --threads 1 --cudart static -Wno-deprecated-gpu-targets -Xcompiler /MT --shared native\eccp131_cuda.obj -o native\eccp131_cuda.dll || exit /b 1
+          cuobjdump --list-elf native\eccp131_cuda.dll > "%TEMP%\eccp131_elfs.txt" || (
+            del /q "%TEMP%\eccp131_elfs.txt" 2>nul
+            exit /b 1
+          )
+          type "%TEMP%\eccp131_elfs.txt"
+          findstr /i "sm_61" "%TEMP%\eccp131_elfs.txt" >nul || (echo ERROR: missing sm_61 in Windows fatbin >&2 & del /q "%TEMP%\eccp131_elfs.txt" 2>nul & exit /b 1)
+          findstr /i "sm_89" "%TEMP%\eccp131_elfs.txt" >nul || (echo ERROR: missing sm_89 in Windows fatbin >&2 & del /q "%TEMP%\eccp131_elfs.txt" 2>nul & exit /b 1)
+          findstr /i "sm_120" "%TEMP%\eccp131_elfs.txt" >nul || (echo ERROR: missing sm_120 in Windows fatbin >&2 & del /q "%TEMP%\eccp131_elfs.txt" 2>nul & exit /b 1)
+          del /q "%TEMP%\eccp131_elfs.txt" 2>nul
+          cuobjdump --list-ptx native\eccp131_cuda.dll > "%TEMP%\eccp131_ptx.txt" || (
+            del /q "%TEMP%\eccp131_ptx.txt" 2>nul
+            exit /b 1
+          )
+          type "%TEMP%\eccp131_ptx.txt"
+          findstr /i /c:"sm_120" /c:"compute_120" "%TEMP%\eccp131_ptx.txt" >nul || (echo ERROR: missing compute_120/sm_120 PTX in Windows fatbin >&2 & del /q "%TEMP%\eccp131_ptx.txt" 2>nul & exit /b 1)
+          del /q "%TEMP%\eccp131_ptx.txt" 2>nul
           del /q native\*.obj native\*.lib native\*.exp 2>nul
           dir native\*.dll
           dumpbin /nologo /dependents native\eccp131_cuda.dll native\eccp131_vulkan.dll native\eccp131_cpu_replay.dll native\eccp131_radix_store.dll > "%TEMP%\eccp131_dll_deps.txt" || (

@@ -604,6 +604,32 @@ class EccP131MetalTests(unittest.TestCase):
                     self.assertEqual((st["x"], st["y"], st["branch_j"], st["snap_x"]),
                                      (ref[0], ref[1], ref[4], ref[5]))
 
+        # 5. Cooperative batch inversion modes (L=0, L=1, L=2, L=3) + shared prefixes (without TG_TBL)
+        for tg_sz, inv_lvl, sh_pref in ((32, 0, 0), (64, 1, 8), (128, 2, 6), (256, 3, 0)):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ECCP131_METAL_TG_SIZE": str(tg_sz),
+                    "ECCP131_METAL_INV_LEVELS": str(inv_lvl),
+                    "ECCP131_METAL_MAX_SH_PREF": str(sh_pref),
+                    "ECCP131_METAL_TG_TBL": "0",
+                },
+                clear=False,
+            ):
+                with s131.EccP131MetalSolver(w=30, num_threads=137, batch_per_thread=12,
+                                             rng_t=itertools.count(30000 + tg_sz).__next__) as scop:
+                    scop.step(1050, auto_replace=False)
+                    self.assertTrue(scop.is_phase_aligned)
+                    for idx in (0, 1, 31, 63, 64, 127, 136, 137 * 7 + 33, 137 * 11 + 136):
+                        st = scop.get_walk_state(idx)
+                        ref = s131.replay_walk_fast(30000 + tg_sz + idx, st["steps"], table, w=30)
+                        self.assertIsNotNone(ref)
+                        self.assertEqual(
+                            (st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                            (ref[0], ref[1], ref[4], ref[5]),
+                            f"Metal coop mismatch for tg={tg_sz} L={inv_lvl} sh_pref={sh_pref} idx={idx}",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()
