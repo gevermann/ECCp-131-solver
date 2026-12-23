@@ -505,15 +505,13 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
         let note = "";
         if (state.joinTab === "windows") {
           cmd =
+            `cd $HOME\n` +
             `curl.exe -fsSL -o eccp131-worker.zip ${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip\n` +
-            `if ($LASTEXITCODE -eq 0) {\n` +
-            `  Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .\n` +
-            `  .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs}\n` +
-            `}`;
+            `if ($LASTEXITCODE -eq 0) { Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .; .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs} }`;
           renderJoinSteps("Windows Pre-Built Binary (PowerShell — zero Python, CUDA, or Vulkan SDK needed)", [
             ["Direct Download", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
             ["Requirements", "Windows 10/11 64-bit · NVIDIA (GTX 10/16, RTX 20–50, Driver 572.61+) OR AMD Radeon (RX Vega / RX 5000–9000, Adrenalin) OR Intel Arc"],
-            ["Verify / Benchmark", ".\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
+            ["Verify / Benchmark", "cd $HOME; .\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
             ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; re-run to resume automatically"]
           ]);
           note = "Paste into Windows PowerShell (5.1 or 7+). Auto-detects NVIDIA CUDA (sm_61..sm_120) or AMD / Intel Vulkan 1.1 Compute with zero Python or SDK installs. Built directly from public GitHub Actions; if Windows SmartScreen prompts on an unsigned binary, click More info → Run anyway or build from source.";
