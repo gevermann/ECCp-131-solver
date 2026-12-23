@@ -65,9 +65,10 @@ const techArticleLd = {
         <p>
           Repeating this addition <code>&ell;</code> times starting from a public base point <code>P</code>{" "}
           produces a public key <code>Q = &ell;&middot;P</code>. Using double-and-add, computing <code>Q</code>{" "}
-          from a 131-bit secret <code>&ell;</code> takes fewer than <strong>200 steps</strong> (microseconds).
-          Going backwards &mdash; recovering <code>&ell;</code> given only <code>P</code> and <code>Q</code> &mdash;
-          is the <strong>Elliptic Curve Discrete Logarithm Problem (ECDLP)</strong>.
+          from a 131-bit secret <code>&ell;</code> takes fewer than <strong>200 operations on average</strong>{" "}
+          (~195 doublings and additions, up to ~260 worst-case &mdash; microseconds). Going backwards &mdash;
+          recovering <code>&ell;</code> given only <code>P</code> and <code>Q</code> &mdash; is the{" "}
+          <strong>Elliptic Curve Discrete Logarithm Problem (ECDLP)</strong>.
         </p>
       </div>
 
@@ -104,11 +105,13 @@ const techArticleLd = {
     <h2>2. The 1997 Certicom ECCp-131 Challenge Curve</h2>
     <p>
       In November 1997, Certicom published a ladder of elliptic curve challenges (<code>ECCp-79</code> through{" "}
-      <code>ECCp-359</code>) to benchmark real-world progress against the ECDLP. Smaller prime curves fell quickly:{" "}
-      <code>ECCp-97</code> in 1999 and <code>ECCp-109</code> in 2002 (taking ~10,000 volunteers 549 days). The
-      special Koblitz binary curve <code>ECC2K-130</code> fell in 2009&ndash;2010 using a fast Frobenius
-      automorphism. <strong>ECCp-131 is the smallest general prime-field Certicom challenge still unsolved
-      nearly three decades later.</strong>
+      <code>ECCp-359</code>) to benchmark real-world progress against the ECDLP. Smaller curves fell over the
+      following decade: <code>ECCp-97</code> in 1999, the Koblitz binary curve <code>ECC2K-108</code> in 2000,{" "}
+      <code>ECCp-109</code> in 2002 (~10,000 volunteers over 549 days), and <code>ECC2-109</code> in 2004. The
+      standing general prime-field ECDLP record is the 112-bit curve <code>secp112r1</code>, solved in 2009 by
+      Bos et al. on ~200 PlayStation&nbsp;3 consoles (a distributed 2009&ndash;2010 effort against the binary
+      Koblitz curve <code>ECC2K-130</code> was never completed). <strong>ECCp-131 is the smallest general
+      prime-field Certicom challenge still unsolved nearly three decades later.</strong>
     </p>
     <div style="overflow-x: auto;">
       <table>
@@ -206,9 +209,9 @@ const techArticleLd = {
       </svg>
       <div class="fig-cap">
         <strong>Parallel Pollard&rsquo;s rho with Distinguished Points:</strong> Thousands of GPUs launch independent
-        walks from unique seeds. Because each next step depends <em>only</em> on the current point&rsquo;s{" "}
-        <code>x</code>-coordinate, any two walks that ever touch the same curve point follow the exact same trail
-        until both submit the identical Distinguished Point to the coordinator.
+        walks from unique seeds. Because each next step is deterministic and age-independent (using the current
+        point&rsquo;s <code>x</code>-coordinate plus a 1-byte local 2-cycle branch index), any two walks that
+        land on the same state lock step and coalesce onto the identical Distinguished Point.
       </div>
     </div>
     <p>
@@ -239,8 +242,9 @@ const techArticleLd = {
           every curve point pairs with its negation for free. After each step we canonicalize <code>&#123;X, &minus;X&#125;</code>{" "}
           to the even-<code>y</code> representative, halving the state space to <code>n/2</code> and cutting
           expected steps by <strong><code>&radic;2 = 1.414&times;</code></strong>: from <code>49.3Q</code> plain
-          steps down to <strong><code>34.9 quintillion</code> raw steps</strong>. Stateless 2-cycle breaking and
-          canonical-vertex cycle escapes keep merged walks coalesced even when they arrive at different ages.
+          steps down to <strong><code>34.9 quintillion</code> raw steps</strong>. Local, age-independent 2-cycle
+          breaking and canonical-vertex cycle escapes (catching short cycles up to length 16) keep merged walks
+          coalesced even when they arrive at different ages.
         </p>
       </div>
       <div class="mini-box">
@@ -338,6 +342,35 @@ const techArticleLd = {
     </div>
   </section>
 
+  <section class="card" id="references">
+    <h2>References &amp; Further Reading</h2>
+    <ul class="ref-list">
+      <li>
+        <strong>Certicom Research (1997 / 2009):</strong> <em>Certicom ECC Challenge</em>{" "}
+        (<code>challenge-2009.pdf</code>, p. 48) &mdash; official ECCp-131 curve parameters and target public key.
+      </li>
+      <li>
+        <strong>J. W. Bos, M. E. Kaihara, T. Kleinjung, A. K. Lenstra &amp; P. L. Montgomery (2009 / IJACT 2012):</strong>{" "}
+        <em>Solving a 112-bit Prime Elliptic Curve Discrete Logarithm Problem on Game Consoles Using Sloppy Reduction</em>{" "}
+        &mdash; standing general prime-field ECDLP record (<code>secp112r1</code>).
+      </li>
+      <li>
+        <strong>J. W. Bos, T. Kleinjung &amp; A. K. Lenstra (ANTS-IX, 2010):</strong>{" "}
+        <em>On the Use of the Negation Map in the Pollard Rho Method</em>, LNCS 6197, pp. 66&ndash;82 &mdash;
+        combinatorial analysis of fruitless cycles in negation-map <code>r</code>-adding walks.
+      </li>
+      <li>
+        <strong>D. J. Bernstein, T. Lange &amp; P. Schwabe (PKC 2011):</strong>{" "}
+        <em>On the Correct Use of the Negation Map in the Pollard Rho Method</em> (<a class="inline-link" href="https://eprint.iacr.org/2011/003" target="_blank" rel="noopener noreferrer">IACR ePrint 2011/003 &nearr;</a>) &mdash; branchless negation-map Pollard&rsquo;s rho walks.
+      </li>
+      <li>
+        <strong>ecdlp.live:</strong>{" "}
+        <a class="inline-link" href="https://ecdlp.live/algorithms" target="_blank" rel="noopener noreferrer">ecdlp.live/algorithms &nearr;</a>{" "}
+        &mdash; interactive visual guide to Baby-step Giant-step, Pollard&rsquo;s rho, and Pollard&rsquo;s Kangaroo.
+      </li>
+    </ul>
+  </section>
+
   <footer slot="footer">
     Open-source MIT implementation &amp; C11/CUDA/Metal/Vulkan source code on{" "}
     <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">github.com/gevermann/ECCp-131-solver</a>{" "}
@@ -415,4 +448,14 @@ const techArticleLd = {
     font-size: 0.94rem;
   }
   .callout strong { color: var(--accent); }
+  .ref-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: var(--muted);
+    font-size: 0.87rem;
+    line-height: 1.65;
+  }
+  .ref-list li { margin-bottom: 8px; }
+  .ref-list li:last-child { margin-bottom: 0; }
+  .ref-list strong { color: var(--text); }
 </style>
