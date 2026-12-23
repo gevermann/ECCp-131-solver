@@ -3698,6 +3698,7 @@ __global__ void eccp131_init_slots_kernel(
 typedef struct {
     int device_id;
     cudaStream_t stream;
+    cudaEvent_t sync_event;
     DeviceTable131 *d_table;
     u140m *d_init_bases;
     u140m init_bases_key[6];
@@ -4303,6 +4304,12 @@ ECCP131_API void *eccp131_cuda_create_on_device(
         eccp131_cuda_destroy(ctx);
         return NULL;
     }
+    /* Blocking-sync event avoids 100% CPU busy-spinning inside cudaStreamSynchronize
+     * on multi-GPU hosts while adding negligible (~20 us) latency per ~135 ms step. */
+    if (cudaEventCreateWithFlags(&ctx->sync_event, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ctx->sync_event = NULL;
+    }
 
     /* Check WarpSpec 15+1 eligibility (sm_80+, num_threads % 480 == 0, B in {10, 12, 14, 16, 18}, <= 99 KiB SMEM) */
     ctx->use_warpspec = 0;
@@ -4413,7 +4420,11 @@ ECCP131_API void *eccp131_cuda_create_on_device(
     if (err == cudaSuccess) err = cudaMemsetAsync(ctx->d_t, 0, total_walks * sizeof(uint64_t), ctx->stream);
     if (err == cudaSuccess) err = cudaMemsetAsync(ctx->d_steps, 0, total_walks * sizeof(uint64_t), ctx->stream);
     if (err == cudaSuccess) err = cudaMemsetAsync(ctx->d_snap, 0, total_walks * sizeof(uint64_t), ctx->stream);
-    cudaError_t sync_err = cudaStreamSynchronize(ctx->stream);
+    cudaError_t sync_err = ctx->sync_event
+        ? ((cudaEventRecord(ctx->sync_event, ctx->stream) == cudaSuccess)
+           ? cudaEventSynchronize(ctx->sync_event)
+           : cudaGetLastError())
+        : cudaStreamSynchronize(ctx->stream);
     if (err == cudaSuccess) err = sync_err;
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
@@ -4497,6 +4508,15 @@ ECCP131_API int eccp131_cuda_set_cycle_escapes(void *vctx, uint64_t val) {
     return 0;
 }
 
+static inline cudaError_t eccp131_sync_stream(EccP131Context *ctx) {
+    if (ctx->sync_event) {
+        cudaError_t e = cudaEventRecord(ctx->sync_event, ctx->stream);
+        if (e != cudaSuccess) return e;
+        return cudaEventSynchronize(ctx->sync_event);
+    }
+    return cudaStreamSynchronize(ctx->stream);
+}
+
 ECCP131_API int eccp131_cuda_export_slots(
     void *vctx,
     void *out_x_lo,
@@ -4524,7 +4544,7 @@ ECCP131_API int eccp131_cuda_export_slots(
     if (err == cudaSuccess) err = cudaMemcpyAsync(out_t, ctx->d_t, n * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream);
     if (err == cudaSuccess) err = cudaMemcpyAsync(out_steps, ctx->d_steps, n * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream);
     if (err == cudaSuccess) err = cudaMemcpyAsync(out_snap, ctx->d_snap, n * sizeof(uint64_t), cudaMemcpyDeviceToHost, ctx->stream);
-    if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+    if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
         ctx->poisoned = 1;
@@ -4599,7 +4619,7 @@ ECCP131_API int eccp131_cuda_import_slots(
     if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->d_t, in_t, n * sizeof(uint64_t), cudaMemcpyHostToDevice, ctx->stream);
     if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->d_steps, in_steps, n * sizeof(uint64_t), cudaMemcpyHostToDevice, ctx->stream);
     if (err == cudaSuccess) err = cudaMemcpyAsync(ctx->d_snap, in_snap, n * sizeof(uint64_t), cudaMemcpyHostToDevice, ctx->stream);
-    if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+    if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
         ctx->poisoned = 1;
@@ -4696,7 +4716,7 @@ ECCP131_API int eccp131_cuda_get_slot(
             (void)cudaGetLastError();
             return -1;
         }
-        if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+        if (eccp131_sync_stream(ctx) != cudaSuccess) {
             (void)cudaGetLastError();
             return -1;
         }
@@ -4841,7 +4861,7 @@ ECCP131_API int eccp131_cuda_init_slots_batch(
     uint32_t inf_cnt = 0u;
     cudaError_t err = cudaMemcpyAsync(&inf_cnt, &ctx->d_counters->overflow, sizeof(uint32_t),
                                       cudaMemcpyDeviceToHost, ctx->stream);
-    if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+    if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
     if (err != cudaSuccess) {
         (void)cudaGetLastError();
         ctx->poisoned = 1;
@@ -5036,7 +5056,7 @@ ECCP131_API uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *
             if (rem > 0u && queued_ops >= 256u) {
                 err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
                                       cudaMemcpyDeviceToHost, ctx->stream);
-                if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+                if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
                 if (err != cudaSuccess) break;
                 queued_ops = 0u;
                 if (ctx->h_counters->overflow != 0u ||
@@ -5056,7 +5076,7 @@ ECCP131_API uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *
         if (!counters_synced) {
             err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
                                   cudaMemcpyDeviceToHost, ctx->stream);
-            if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+            if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
             if (err != cudaSuccess) {
                 (void)cudaGetLastError();
                 ctx->poisoned = 1;
@@ -5093,7 +5113,7 @@ ECCP131_API uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *
         }
         err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
                               cudaMemcpyDeviceToHost, ctx->stream);
-        if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+        if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
         if (err != cudaSuccess) {
             (void)cudaGetLastError();
             ctx->poisoned = 1;
@@ -5119,7 +5139,7 @@ ECCP131_API uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *
                 err = cudaMemcpyAsync(ctx->h_counters, ctx->d_counters, sizeof(RunCounters),
                                       cudaMemcpyDeviceToHost, ctx->stream);
             }
-            if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+            if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
             if (err != cudaSuccess) {
                 (void)cudaGetLastError();
                 ctx->poisoned = 1;
@@ -5150,7 +5170,7 @@ ECCP131_API uint64_t eccp131_cuda_run(void *vctx, uint32_t num_steps, uint32_t *
     if (ev > 0ULL) {
         err = cudaMemcpyAsync(ctx->h_events, ctx->d_events, (size_t)ev * sizeof(EccP131Event),
                               cudaMemcpyDeviceToHost, ctx->stream);
-        if (err == cudaSuccess) err = cudaStreamSynchronize(ctx->stream);
+        if (err == cudaSuccess) err = eccp131_sync_stream(ctx);
         if (err != cudaSuccess) {
             (void)cudaGetLastError();
             ctx->poisoned = 1;
@@ -5185,6 +5205,11 @@ ECCP131_API void eccp131_cuda_destroy(void *vctx) {
     if (dev_guard.ok) {
         if (ctx->stream) {
             (void)cudaStreamSynchronize(ctx->stream);
+        }
+        if (ctx->sync_event) {
+            (void)cudaEventDestroy(ctx->sync_event);
+        }
+        if (ctx->stream) {
             (void)cudaStreamDestroy(ctx->stream);
         }
         if (ctx->d_table)      cudaFree(ctx->d_table);

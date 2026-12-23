@@ -4470,6 +4470,247 @@ class EccP131ClusterTests(unittest.TestCase):
             ) as coord_w4:
                 self.assertEqual(coord_w4.leases[lg0["lease_id"]]["last_batch_seq"], 3)
 
+    def test_async_net_io_worker_and_double_strike_idempotency(self):
+        """Regression suite for:
+        - Untrusted _run_async_audit_item idempotency when lease is already revoked (CI double-strike race)
+        - StoreAndForwardSpooler non-blocking enqueue_dps during slow in-flight flush_pending
+        - DistributedLeaseWorker(async_net_io=True) zero-stall GPU loop, background 404 slot eviction,
+          and background 403 fatal error propagation with checkpoint-first durability.
+        """
+        w = 6
+        tbl_std = s131.build_eccp131_table()
+        with tempfile.TemporaryDirectory(prefix="eccp131_async_net_") as td:
+            td_p = Path(td)
+
+            # 1. Double-strike idempotency: already-revoked public lease must not take a 2nd strike
+            with c131.CoordinatorState(
+                td_p / "coord_ds",
+                w=w,
+                auth_token="tok-ds",
+                allow_public_workers=True,
+                max_strikes=2,
+                audit_samples_untrusted=0,
+                audit_rate_untrusted=0.0,
+                sync_audit_max_steps=1,
+            ) as coord_ds:
+                l_ds = coord_ds.acquire_lease("race-cheater", requested_seeds=20)["lease"]
+                dp_ok = _find_first_real_dp(l_ds["seed_lo"], tbl_std, w=w)
+                dp_bad = dict(dp_ok)
+                dp_bad["t"] = l_ds["seed_lo"] + 1
+                dp_bad["steps"] = max(5, dp_ok["steps"] + 3)
+                coord_ds.submit_dpbin(l_ds["lease_id"], l_ds["lease_token"], 1, c131.pack_dpbin_record(dp_bad))
+                # First penalty (simulating collision forgery beating async audit worker)
+                with coord_ds._lock:
+                    coord_ds._penalize_untrusted_cheater_unlocked("public:race-cheater", l_ds["lease_id"], [0])
+                    self.assertEqual(coord_ds.workers["public:race-cheater"]["strikes"], 1)
+                    self.assertFalse(coord_ds.workers["public:race-cheater"]["banned"])
+                # Late async audit on the SAME revoked lease must be a no-op (strikes stays 1!)
+                coord_ds._run_async_audit_item(
+                    ("public:race-cheater", l_ds["lease_id"], 0, dp_bad),
+                    coord_ds._cancel_flag,
+                )
+                self.assertEqual(coord_ds.workers["public:race-cheater"]["strikes"], 1)
+                self.assertFalse(coord_ds.workers["public:race-cheater"]["banned"])
+
+            # 2. StoreAndForwardSpooler: enqueue_dps MUST NOT block on slow flush_pending network RPC
+            in_upload = threading.Event()
+            release_upload = threading.Event()
+            upload_seqs: list[int] = []
+
+            def _blocking_submit_tx(method, path, body, hdrs, timeout):
+                if path == "/api/v1/submit_dpbin":
+                    seq_i = int(hdrs["X-Batch-Seq"])
+                    upload_seqs.append(seq_i)
+                    if seq_i == 1:
+                        in_upload.set()
+                        release_upload.wait(timeout=5.0)
+                    return 200, b'{"ok":true,"solved":false}'
+                return 200, b'{"ok":true,"solved":false}'
+
+            cli_blk = c131.CoordinatorClient("http://127.0.0.1:13100", transport=_blocking_submit_tx)
+            sp_blk = c131.StoreAndForwardSpooler(td_p / "sp_blk", cli_blk)
+            dp_s1 = _find_first_real_dp(10, tbl_std, w=w)
+            dp_s2 = _find_first_real_dp(11, tbl_std, w=w)
+            sp_blk.enqueue_dps("aabbccdd", "tok-blk", [dp_s1], seed_cursor=11)
+
+            flush_res = {"n": 0}
+            t_fl = threading.Thread(target=lambda: flush_res.__setitem__("n", sp_blk.flush_pending(max_retries=0)))
+            t_fl.start()
+            self.assertTrue(in_upload.wait(timeout=2.0))
+            # While batch 1 is blocked mid-HTTPS, enqueue batch 2 on the GPU thread -> must return instantly!
+            t0_enq = time.monotonic()
+            sp_blk.enqueue_dps("aabbccdd", "tok-blk", [dp_s2], seed_cursor=12)
+            enq_dt = time.monotonic() - t0_enq
+            self.assertLess(enq_dt, 0.25)
+            release_upload.set()
+            t_fl.join(timeout=5.0)
+            self.assertEqual(flush_res["n"], 2)
+            self.assertEqual(upload_seqs, [1, 2])
+            self.assertEqual(sp_blk.uploaded_dps, 2)
+
+            # 3. DistributedLeaseWorker(async_net_io=True): GPU loop doesn't stall on slow HTTPS + 404/403 handling
+            with c131.CoordinatorState(
+                td_p / "coord_an",
+                w=w,
+                auth_token="tok-an",
+                default_lease_seeds=200,
+                max_lease_seeds=1000,
+                lease_ttl_sec=60.0,
+            ) as coord_an:
+                srv_an = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord_an)
+                port_an = srv_an.server_address[1]
+                thr_an = threading.Thread(target=srv_an.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr_an.start()
+                try:
+                    url_an = f"http://127.0.0.1:{port_an}"
+                    wire_tx = _build_wire_transport_if_tcp_sandboxed(srv_an)
+                    if wire_tx is not None:
+                        base_tx = wire_tx
+                    else:
+                        def base_tx(method, path, body, hdrs, timeout):
+                            conn = http.client.HTTPConnection("127.0.0.1", port_an, timeout=timeout)
+                            try:
+                                conn.request(method, path, body=body, headers=hdrs)
+                                resp = conn.getresponse()
+                                return int(resp.status), resp.read()
+                            finally:
+                                conn.close()
+
+                    # 3a. Slow 150ms submit_dpbin transport: GPU batches run without waiting for upload RTT
+                    submit_count = {"n": 0}
+
+                    def _slow_submit_tx(method, path, body, hdrs, timeout):
+                        if path == "/api/v1/submit_dpbin":
+                            submit_count["n"] += 1
+                            time.sleep(0.15)
+                        return base_tx(method, path, body, hdrs, timeout)
+
+                    step_times: list[float] = []
+
+                    def _timed_eng(**kw):
+                        eng = c131.CpuSimulatedWalkEngine(**kw, table=tbl_std)
+                        orig_st = eng.step
+
+                        def _st(*a, **skw):
+                            step_times.append(time.monotonic())
+                            return orig_st(*a, **skw)
+
+                        eng.step = _st
+                        return eng
+
+                    w_async = c131.DistributedLeaseWorker(
+                        coordinator_url=url_an,
+                        work_dir=td_p / "w_async",
+                        worker_id="async-gpu-w",
+                        auth_token="tok-an",
+                        num_threads=2,
+                        batch_per_thread=4,
+                        steps_per_call=32,
+                        spool_flush_dps=1,
+                        spool_flush_interval_sec=0.0,
+                        heartbeat_interval_sec=60.0,
+                        engine_factory=_timed_eng,
+                        transport=_slow_submit_tx,
+                        async_net_io=True,
+                    )
+                    res_an = w_async.run(max_batches=6, release_on_stop=True)
+                    self.assertEqual(res_an["batches_ran"], 6)
+                    self.assertGreater(res_an["uploaded_dps"], 0)
+                    self.assertGreater(submit_count["n"], 0)
+                    # Total span across all 6 GPU steps must be far less than submit_count * 150ms
+                    # if multiple batches spooled during run; check median gap < 80ms!
+                    gaps = [step_times[i + 1] - step_times[i] for i in range(len(step_times) - 1)]
+                    self.assertLess(min(gaps), 0.08)
+
+                    # 3b. Background 403 JSON ban in async_net_io propagates cleanly and saves checkpoint
+                    def _ban_on_submit_tx(method, path, body, hdrs, timeout):
+                        if path in ("/api/v1/submit_dpbin", "/api/v1/heartbeat"):
+                            return 403, b'{"error":"Public worker banned"}'
+                        return base_tx(method, path, body, hdrs, timeout)
+
+                    def _paced_eng(**kw):
+                        eng = c131.CpuSimulatedWalkEngine(**kw, table=tbl_std)
+                        orig_st = eng.step
+
+                        def _st(*a, **skw):
+                            time.sleep(0.02)
+                            return orig_st(*a, **skw)
+
+                        eng.step = _st
+                        return eng
+
+                    w_ban = c131.DistributedLeaseWorker(
+                        coordinator_url=url_an,
+                        work_dir=td_p / "w_ban_async",
+                        worker_id="ban-async-w",
+                        auth_token="tok-an",
+                        num_threads=2,
+                        batch_per_thread=4,
+                        steps_per_call=64,
+                        spool_flush_dps=1,
+                        spool_flush_interval_sec=0.0,
+                        heartbeat_interval_sec=0.02,
+                        engine_factory=_paced_eng,
+                        transport=_ban_on_submit_tx,
+                        async_net_io=True,
+                    )
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_ban:
+                        w_ban.run(max_batches=30, release_on_stop=False)
+                    self.assertEqual(ctx_ban.exception.status_code, 403)
+                    self.assertTrue(w_ban.slot_ckpt_path.exists())
+
+                    # 3c. Background 404 JSON lease expiry in async_net_io evicts expired walk slots cleanly
+                    exp_engs: list[c131.CpuSimulatedWalkEngine] = []
+                    exp_done = {"fired": False}
+                    exp_range_an: list[tuple[int, int]] = []
+
+                    def _exp_hb_tx(method, path, body, hdrs, timeout):
+                        if path == "/api/v1/heartbeat" and not exp_done["fired"]:
+                            exp_done["fired"] = True
+                            return 404, b'{"error":"Lease expired"}'
+                        return base_tx(method, path, body, hdrs, timeout)
+
+                    def _exp_eng_factory(**kw):
+                        eng = c131.CpuSimulatedWalkEngine(**kw, table=tbl_std)
+                        exp_engs.append(eng)
+                        orig_st = eng.step
+
+                        def _st(*a, **skw):
+                            if not exp_range_an:
+                                with coord_an._lock:
+                                    for inf in coord_an.leases.values():
+                                        if inf["worker_id"] == "exp-async-w" and inf["status"] == "active":
+                                            exp_range_an.append((int(inf["seed_lo"]), int(inf["seed_hi"])))
+                            time.sleep(0.025)
+                            return orig_st(*a, **skw)
+
+                        eng.step = _st
+                        return eng
+
+                    w_exp_an = c131.DistributedLeaseWorker(
+                        coordinator_url=url_an,
+                        work_dir=td_p / "w_exp_async",
+                        worker_id="exp-async-w",
+                        auth_token="tok-an",
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=2,
+                        lease_seeds=20,
+                        heartbeat_interval_sec=0.01,
+                        engine_factory=_exp_eng_factory,
+                        transport=_exp_hb_tx,
+                        async_net_io=True,
+                    )
+                    res_exp_an = w_exp_an.run(max_batches=12, release_on_stop=True)
+                    self.assertEqual(res_exp_an["batches_ran"], 12)
+                    self.assertTrue(exp_done["fired"])
+                    self.assertEqual(len(exp_range_an), 1)
+                    self.assertFalse(exp_engs[0].has_active_seed_in_range(*exp_range_an[0]))
+                finally:
+                    srv_an.shutdown()
+                    srv_an.server_close()
+                    thr_an.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

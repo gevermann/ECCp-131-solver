@@ -1561,6 +1561,10 @@ class RadixDpStore:
             self.forged_records_pruned += len(added)
             return added
 
+    def is_record_tombstoned(self, rec_id: int) -> bool:
+        with self._lock:
+            return rec_id in self._tombstoned_rids
+
     def _shard_compaction_threshold(self, shard_id: int, sorted_pref: int) -> int:
         """Staggered per-shard geometric compaction threshold spreading 256 shards across
         [1/10 .. 1/6] so late-campaign compactions never fire in a correlated 256-shard herd."""
@@ -3755,6 +3759,10 @@ class CoordinatorState:
             wrec_pre = self.workers.get(wkey)
             if wrec_pre is not None and wrec_pre.get("banned", False):
                 return
+            if wkey.startswith("public:"):
+                l_pre = self.leases.get(lease_id)
+                if (l_pre is not None and l_pre.get("status") == "revoked") or self.store.is_record_tombstoned(rec_id):
+                    return
         ov = self.store.start_overrides.get(dp_u["t"]) if self.store.start_overrides else None
         rc, rep = audit_or_replay_dp_walk(
             dp_u["t"],
@@ -3774,6 +3782,15 @@ class CoordinatorState:
                 return
             if rc != 0 or rep is None or (rep[0], rep[1]) != (dp_u["x"], dp_u["y"]):
                 if wkey.startswith("public:"):
+                    wrec_post = self.workers.get(wkey)
+                    l_post = self.leases.get(lease_id)
+                    if (
+                        (wrec_post is not None and wrec_post.get("banned", False))
+                        or (l_post is not None and l_post.get("status") == "revoked")
+                        or self.store.is_record_tombstoned(rec_id)
+                    ):
+                        # Already penalized by concurrent collision forgery or another audit worker
+                        return
                     self._penalize_untrusted_cheater_unlocked(wkey, lease_id, [rec_id])
                 else:
                     self._penalize_trusted_bad_record_unlocked(wkey, lease_id, rec_id, int(dp_u["steps"]))
@@ -4261,7 +4278,14 @@ class CoordinatorState:
             if exc.cheated and not trusted:
                 with self._lock:
                     if not self._closed:
-                        self._penalize_untrusted_cheater_unlocked(wkey, lease_id)
+                        w_cur = self.workers.get(wkey)
+                        l_cur = self.leases.get(lease_id)
+                        if (
+                            (w_cur is None or not w_cur.get("banned", False))
+                            and l_cur is not None
+                            and l_cur.get("status") != "revoked"
+                        ):
+                            self._penalize_untrusted_cheater_unlocked(wkey, lease_id)
             raise
 
         # Phase 3: Re-check lease state, reserve exact async audit permits BEFORE ingesting
@@ -5620,6 +5644,7 @@ class StoreAndForwardSpooler:
         self.spool_dir.mkdir(parents=True, exist_ok=True)
         self._res_spool_dir = self.spool_dir.resolve(strict=False)
         self.client = client
+        self._flush_lock = threading.Lock()
         self._lock = threading.Lock()
         self._seq_by_lease: dict[str, int] = {}
         self._file_id_by_lease: dict[str, int] = {}
@@ -5838,22 +5863,25 @@ class StoreAndForwardSpooler:
                 changed = True
         return changed
 
-    def _resync_lease_spool_sequences_unlocked(self, lease_id: str, lease_token: str) -> bool:
+    def _resync_lease_spool_sequences(self, lease_id: str, lease_token: str) -> bool:
         """After quarantining a corrupt/invalid segment, resync remaining segments for
-        ``lease_id`` against the coordinator's ``last_batch_seq`` in-place."""
+        ``lease_id`` against the coordinator's ``last_batch_seq`` in-place (network RPC
+        executes outside self._lock so concurrent enqueue_dps never blocks)."""
         lid = validate_lease_id(lease_id)
         try:
             hb = self.client.heartbeat(lid, lease_token, steps_delta=0)
             base_seq = int(hb.get("last_batch_seq", 0))
         except CoordinatorHTTPError as exc:
             if exc.status_code in (403, 404, 409) and _is_coordinator_json_error(exc.body):
-                return self._quarantine_all_for_dead_lease_unlocked(lid, str(exc))
+                with self._lock:
+                    return self._quarantine_all_for_dead_lease_unlocked(lid, str(exc))
             return False
         except Exception:
             # Leave remaining segments untouched on transient network outage; flush_pending's
             # 409 gap recovery will renumber them losslessly once connectivity returns!
             return False
-        return self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
+        with self._lock:
+            return self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
 
     def flush_pending(
         self,
@@ -5863,72 +5891,85 @@ class StoreAndForwardSpooler:
     ) -> int:
         """Upload all spooled batches in strict FIFO order per lease, deleting local spool
         files only after durable coordinator `200 OK` acknowledgement, renumbering sequence
-        gaps losslessly without quarantining valid segments, and quarantining dead/corrupt segments."""
+        gaps losslessly without quarantining valid segments, and quarantining dead/corrupt segments.
+
+        Releases `self._lock` during network RPCs and retry sleeps (using `self._flush_lock`
+        to serialize flushers) so concurrent GPU-thread `enqueue_dps()` calls never stall."""
         sent_batches = 0
         deadline = (
             time.monotonic() + float(max_wall_sec)
             if (max_wall_sec is not None and float(max_wall_sec) > 0.0)
             else None
         )
-        with self._lock:
+        if deadline is not None:
+            rem_acq = deadline - time.monotonic()
+            if rem_acq <= 0.0 or not self._flush_lock.acquire(timeout=rem_acq):
+                return 0
+        else:
+            self._flush_lock.acquire()
+        try:
             while True:
-                if deadline is not None and sent_batches > 0 and time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     break
-                metas = sorted(self.spool_dir.glob("spool_*.json"))
-                if not metas:
-                    self._pending_dps_by_file.clear()
-                    break
-                live_meta_names = {m.name for m in metas}
-                for stale_name in [k for k in self._pending_dps_by_file if k not in live_meta_names]:
-                    self._pending_dps_by_file.pop(stale_name, None)
+                with self._lock:
+                    metas = sorted(self.spool_dir.glob("spool_*.json"))
+                    if not metas:
+                        self._pending_dps_by_file.clear()
+                        break
+                    live_meta_names = {m.name for m in metas}
+                    for stale_name in [k for k in self._pending_dps_by_file if k not in live_meta_names]:
+                        self._pending_dps_by_file.pop(stale_name, None)
+
                 progressed = False
                 budget_exhausted = False
                 for meta_path in metas:
-                    if deadline is not None and sent_batches > 0 and time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         budget_exhausted = True
                         break
-                    if not meta_path.exists():
-                        self._pending_dps_by_file.pop(meta_path.name, None)
-                        continue
-                    bin_path = meta_path.with_suffix(".dpbin")
-                    if not bin_path.exists():
-                        self._pending_dps_by_file.pop(meta_path.name, None)
-                        meta_path.unlink(missing_ok=True)
-                        progressed = True
-                        continue
-                    try:
-                        doc = json.loads(meta_path.read_text(encoding="utf-8"))
-                        if not isinstance(doc, dict):
-                            raise TypeError("Spool metadata root must be a JSON object")
-                        lid = validate_lease_id(doc["lease_id"])
-                        lease_token_val = doc["lease_token"]
-                        if not isinstance(lease_token_val, str) or not lease_token_val:
-                            raise ValueError("Invalid lease_token")
-                        raw_bseq = doc["batch_seq"]
-                        if isinstance(raw_bseq, bool) or not isinstance(raw_bseq, int) or raw_bseq < 1:
-                            raise ValueError("Invalid batch_seq")
-                        batch_seq_val = int(raw_bseq)
-                        raw_cursor = doc.get("seed_cursor")
-                        if raw_cursor is None:
-                            seed_cursor_val = None
-                        else:
-                            if isinstance(raw_cursor, bool) or not isinstance(raw_cursor, int):
-                                raise ValueError("Invalid seed_cursor")
-                            seed_cursor_val = int(raw_cursor)
-                        raw_sdelta = doc.get("steps_delta", 0)
-                        if isinstance(raw_sdelta, bool) or not isinstance(raw_sdelta, int) or raw_sdelta < 0:
-                            raise ValueError("Invalid steps_delta")
-                        steps_delta_val = int(raw_sdelta)
-                        raw_cnt = doc["count"]
-                        if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt < 1:
-                            raise ValueError("Invalid count")
-                        count_val = int(raw_cnt)
-                        self._pending_dps_by_file[meta_path.name] = count_val
-                    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                        if self._quarantine_rejected_segment_unlocked(meta_path, bin_path, f"Corrupt spool metadata: {exc}"):
+                    with self._lock:
+                        if not meta_path.exists():
+                            self._pending_dps_by_file.pop(meta_path.name, None)
+                            continue
+                        bin_path = meta_path.with_suffix(".dpbin")
+                        if not bin_path.exists():
+                            self._pending_dps_by_file.pop(meta_path.name, None)
+                            meta_path.unlink(missing_ok=True)
                             progressed = True
-                        continue
-                    raw = bin_path.read_bytes()
+                            continue
+                        try:
+                            doc = json.loads(meta_path.read_text(encoding="utf-8"))
+                            if not isinstance(doc, dict):
+                                raise TypeError("Spool metadata root must be a JSON object")
+                            lid = validate_lease_id(doc["lease_id"])
+                            lease_token_val = doc["lease_token"]
+                            if not isinstance(lease_token_val, str) or not lease_token_val:
+                                raise ValueError("Invalid lease_token")
+                            raw_bseq = doc["batch_seq"]
+                            if isinstance(raw_bseq, bool) or not isinstance(raw_bseq, int) or raw_bseq < 1:
+                                raise ValueError("Invalid batch_seq")
+                            batch_seq_val = int(raw_bseq)
+                            raw_cursor = doc.get("seed_cursor")
+                            if raw_cursor is None:
+                                seed_cursor_val = None
+                            else:
+                                if isinstance(raw_cursor, bool) or not isinstance(raw_cursor, int):
+                                    raise ValueError("Invalid seed_cursor")
+                                seed_cursor_val = int(raw_cursor)
+                            raw_sdelta = doc.get("steps_delta", 0)
+                            if isinstance(raw_sdelta, bool) or not isinstance(raw_sdelta, int) or raw_sdelta < 0:
+                                raise ValueError("Invalid steps_delta")
+                            steps_delta_val = int(raw_sdelta)
+                            raw_cnt = doc["count"]
+                            if isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt < 1:
+                                raise ValueError("Invalid count")
+                            count_val = int(raw_cnt)
+                            self._pending_dps_by_file[meta_path.name] = count_val
+                        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                            if self._quarantine_rejected_segment_unlocked(meta_path, bin_path, f"Corrupt spool metadata: {exc}"):
+                                progressed = True
+                            continue
+                        raw = bin_path.read_bytes()
+
                     attempt = 0
                     resynced = False
                     while True:
@@ -5941,21 +5982,23 @@ class StoreAndForwardSpooler:
                                 seed_cursor=seed_cursor_val,
                                 steps_delta=steps_delta_val,
                             )
-                            if res.get("solved"):
-                                self.campaign_solved = True
-                            self.uploaded_dps += count_val
-                            self.last_upload_monotonic_by_lease[lid] = time.monotonic()
-                            self._pending_dps_by_file.pop(meta_path.name, None)
-                            bin_path.unlink(missing_ok=True)
-                            meta_path.unlink(missing_ok=True)
+                            with self._lock:
+                                if res.get("solved"):
+                                    self.campaign_solved = True
+                                self.uploaded_dps += count_val
+                                self.last_upload_monotonic_by_lease[lid] = time.monotonic()
+                                self._pending_dps_by_file.pop(meta_path.name, None)
+                                bin_path.unlink(missing_ok=True)
+                                meta_path.unlink(missing_ok=True)
                             sent_batches += 1
                             progressed = True
                             break
                         except CoordinatorHTTPError as exc:
                             is_coord_err = _is_coordinator_json_error(exc.body)
                             if exc.status_code in (403, 404, 413, 422) and is_coord_err:
-                                q_ok = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
-                                r_ok = self._resync_lease_spool_sequences_unlocked(lid, lease_token_val)
+                                with self._lock:
+                                    q_ok = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
+                                r_ok = self._resync_lease_spool_sequences(lid, lease_token_val)
                                 if q_ok or r_ok:
                                     progressed = True
                                 resynced = q_ok or r_ok
@@ -5967,7 +6010,8 @@ class StoreAndForwardSpooler:
                                     base_seq = int(hb.get("last_batch_seq", 0))
                                 except CoordinatorHTTPError as hb_exc:
                                     if hb_exc.status_code in (403, 404, 409) and _is_coordinator_json_error(hb_exc.body):
-                                        q_dead = self._quarantine_all_for_dead_lease_unlocked(lid, str(hb_exc))
+                                        with self._lock:
+                                            q_dead = self._quarantine_all_for_dead_lease_unlocked(lid, str(hb_exc))
                                         if q_dead:
                                             progressed = True
                                         resynced = q_dead
@@ -5985,12 +6029,13 @@ class StoreAndForwardSpooler:
                                     continue
 
                                 cur_seq = batch_seq_val
-                                q_stale = False
-                                if cur_seq <= base_seq or cur_seq == base_seq + 1:
-                                    # Genuinely stale (<= base_seq) or field conflict at expected seq
-                                    q_stale = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
-                                # For cur_seq > base_seq + 1 (sequence gap), keep meta_path & bin_path intact!
-                                r_gap = self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
+                                with self._lock:
+                                    q_stale = False
+                                    if cur_seq <= base_seq or cur_seq == base_seq + 1:
+                                        # Genuinely stale (<= base_seq) or field conflict at expected seq
+                                        q_stale = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
+                                    # For cur_seq > base_seq + 1 (sequence gap), keep meta_path & bin_path intact!
+                                    r_gap = self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
                                 if q_stale or r_gap:
                                     progressed = True
                                 resynced = q_stale or r_gap
@@ -6009,6 +6054,8 @@ class StoreAndForwardSpooler:
                         break
                 if budget_exhausted or not progressed:
                     break
+        finally:
+            self._flush_lock.release()
         return sent_batches
 
 
@@ -6065,6 +6112,7 @@ class MultiLeaseSeedAllocator:
     def __init__(self, initial_leases: list[LeaseSeedAllocator], acquire_next_fn):
         if not initial_leases:
             raise ValueError("initial_leases must be non-empty")
+        self._lock = threading.Lock()
         self.leases: list[LeaseSeedAllocator] = list(initial_leases)
         self._acquire_next_fn = acquire_next_fn
         self._prefetched_lease: LeaseSeedAllocator | None = None
@@ -6072,28 +6120,35 @@ class MultiLeaseSeedAllocator:
 
     @property
     def current(self) -> LeaseSeedAllocator:
-        return self.leases[-1]
+        with self._lock:
+            return self.leases[-1]
 
     def __call__(self) -> int:
         while True:
-            cur = self.leases[-1]
-            if cur.remaining > 0:
-                return cur()
-            if cur.exhausted_steps_anchor is None:
-                cur.exhausted_steps_anchor = self.per_slot_steps_executed
-            nxt = self._prefetched_lease
-            self._prefetched_lease = None
-            if nxt is None:
-                nxt = self._acquire_next_fn()
+            with self._lock:
+                cur = self.leases[-1]
+                if cur.remaining > 0:
+                    return cur()
+                if cur.exhausted_steps_anchor is None:
+                    cur.exhausted_steps_anchor = self.per_slot_steps_executed
+                nxt = self._prefetched_lease
+                self._prefetched_lease = None
+                if nxt is not None:
+                    self.leases.append(nxt)
+                    continue
+            # Acquire outside self._lock so background net thread never blocks during rotation
+            nxt = self._acquire_next_fn()
             if nxt is None:
                 raise StopIteration("Campaign solved or no further lease available")
-            self.leases.append(nxt)
+            with self._lock:
+                self.leases.append(nxt)
 
     def find_lease_for_seed(self, t: int) -> LeaseSeedAllocator | None:
-        for lease in reversed(self.leases):
-            if lease.contains_seed(t):
-                return lease
-        return None
+        with self._lock:
+            for lease in reversed(self.leases):
+                if lease.contains_seed(t):
+                    return lease
+            return None
 
 
 class CpuSimulatedWalkEngine:
@@ -6896,6 +6951,7 @@ class DistributedLeaseWorker:
         transport=None,
         allow_insecure_http: bool = False,
         backend: str = "auto",
+        async_net_io: bool | None = None,
     ):
         if not isinstance(backend, str) or backend not in VALID_GPU_BACKENDS:
             raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {backend!r}")
@@ -6964,11 +7020,13 @@ class DistributedLeaseWorker:
             else (DEFAULT_STATUS_INTERVAL_SEC if engine_factory is None else 0.0)
         )
         self.engine_factory = engine_factory
+        self.async_net_io = (engine_factory is None) if async_net_io is None else bool(async_net_io)
 
         self.spooler = StoreAndForwardSpooler(self.work_dir / f"spool_gpu{device_id}", self.client)
         self.slot_ckpt_path = self.work_dir / f"slots_gpu{device_id}.ckpt"
         self.lease_meta_path = self.work_dir / f"lease_gpu{device_id}.json"
         self._stop_event = threading.Event()
+        self._net_lock = threading.Lock()
         self._next_net_retry_t = 0.0
         self._net_fail_count = 0
         self._net_down_logged = False
@@ -6993,28 +7051,40 @@ class DistributedLeaseWorker:
     def request_stop(self) -> None:
         self._stop_event.set()
 
+    def _get_next_net_retry_t(self) -> float:
+        with self._net_lock:
+            return self._next_net_retry_t
+
     def _record_net_failure(self) -> None:
-        self._net_fail_count += 1
-        delay = min(30.0, 0.5 * (2 ** min(self._net_fail_count - 1, 6)))
-        self._next_net_retry_t = time.monotonic() + delay
-        if not self._net_down_logged:
-            self._net_down_logged = True
+        log_down = False
+        with self._net_lock:
+            self._net_fail_count += 1
+            delay = min(30.0, 0.5 * (2 ** min(self._net_fail_count - 1, 6)))
+            self._next_net_retry_t = time.monotonic() + delay
+            if not self._net_down_logged:
+                self._net_down_logged = True
+                log_down = True
+        if log_down:
             self._log(
                 f"{self._worker_tag()} | Coordinator unreachable; spooling DPs locally and retrying in background"
             )
 
     def _record_net_success(self) -> None:
-        self._net_fail_count = 0
-        self._next_net_retry_t = 0.0
-        if self._net_down_logged:
-            self._net_down_logged = False
+        log_up = False
+        with self._net_lock:
+            self._net_fail_count = 0
+            self._next_net_retry_t = 0.0
+            if self._net_down_logged:
+                self._net_down_logged = False
+                log_up = True
+        if log_up:
             self._log(
                 f"{self._worker_tag()} | Coordinator connection restored "
                 f"(DPs uploaded: {self.spooler.uploaded_dps:,})"
             )
 
     def _try_upload_spool_nonblocking(self) -> bool:
-        if time.monotonic() < self._next_net_retry_t:
+        if time.monotonic() < self._get_next_net_retry_t():
             return False
         try:
             sent = self.spooler.flush_pending(max_retries=0, max_wall_sec=5.0)
@@ -7229,9 +7299,14 @@ class DistributedLeaseWorker:
     def _save_worker_checkpoint(self, solver, multi: MultiLeaseSeedAllocator, cfg_digest_hex: str) -> None:
         ret_sha = solver.save_slot_checkpoint(self.slot_ckpt_path)
         ckpt_sha = ret_sha if isinstance(ret_sha, str) and len(ret_sha) == 64 else _sha256_file(self.slot_ckpt_path)
+        with multi._lock:
+            leases_snap = list(multi.leases)
+            steps_exec = multi.per_slot_steps_executed
+        with self.spooler._lock:
+            seq_snap = dict(self.spooler._seq_by_lease)
         leases_payload = [
-            l_obj.to_dict(last_batch_seq=self.spooler._seq_by_lease.get(l_obj.lease_id, 0))
-            for l_obj in multi.leases
+            l_obj.to_dict(last_batch_seq=seq_snap.get(l_obj.lease_id, 0))
+            for l_obj in leases_snap
         ]
         _atomic_write_json(
             self.lease_meta_path,
@@ -7240,7 +7315,7 @@ class DistributedLeaseWorker:
                 "cfg_digest_hex": cfg_digest_hex,
                 "slot_ckpt_sha256": ckpt_sha,
                 "team": self.team,
-                "per_slot_steps_executed": multi.per_slot_steps_executed,
+                "per_slot_steps_executed": steps_exec,
                 "leases": leases_payload,
                 "saved_at_unix": time.time(),
             },
@@ -7252,31 +7327,59 @@ class DistributedLeaseWorker:
         self.lease_meta_path.unlink(missing_ok=True)
         self.slot_ckpt_path.unlink(missing_ok=True)
 
-    def _retire_drained_leases(self, engine, multi: MultiLeaseSeedAllocator, max_steps: int) -> None:
+    def _retire_drained_leases(
+        self,
+        engine,
+        multi: MultiLeaseSeedAllocator,
+        max_steps: int,
+        defer_releases: list[tuple[str, str, int]] | None = None,
+    ) -> None:
         """Release any exhausted older leases once zero GPU/CPU slots still carry their seeds."""
-        if len(multi.leases) <= 1 or time.monotonic() < self._next_net_retry_t:
-            return
-        if not self._try_upload_spool_nonblocking():
-            return
-        kept: list[LeaseSeedAllocator] = []
-        for idx, l_obj in enumerate(multi.leases):
-            is_last = idx == len(multi.leases) - 1
+        with multi._lock:
+            if len(multi.leases) <= 1:
+                return
+        if defer_releases is None:
+            if time.monotonic() < self._get_next_net_retry_t():
+                return
+            if not self._try_upload_spool_nonblocking():
+                return
+        with multi._lock:
+            cur_leases = list(multi.leases)
+            steps_exec = multi.per_slot_steps_executed
+        to_release: list[LeaseSeedAllocator] = []
+        for idx, l_obj in enumerate(cur_leases):
+            is_last = idx == len(cur_leases) - 1
             if is_last or l_obj.remaining > 0 or self.spooler.has_pending_for_lease(l_obj.lease_id):
-                kept.append(l_obj)
                 continue
             drained = False
             if hasattr(engine, "has_active_seed_in_range"):
                 drained = not engine.has_active_seed_in_range(l_obj.seed_lo, l_obj.seed_hi)
             elif l_obj.exhausted_steps_anchor is not None:
-                drained = (multi.per_slot_steps_executed - l_obj.exhausted_steps_anchor) >= max_steps
+                drained = (steps_exec - l_obj.exhausted_steps_anchor) >= max_steps
             if drained:
+                to_release.append(l_obj)
+        if not to_release:
+            return
+        rel_ids = {l_obj.lease_id for l_obj in to_release}
+        released_actual: list[LeaseSeedAllocator] = []
+        with multi._lock:
+            kept: list[LeaseSeedAllocator] = []
+            for idx, l_obj in enumerate(multi.leases):
+                is_last = idx == len(multi.leases) - 1
+                if not is_last and l_obj.lease_id in rel_ids and l_obj.remaining <= 0:
+                    released_actual.append(l_obj)
+                else:
+                    kept.append(l_obj)
+            multi.leases = kept
+        for l_obj in released_actual:
+            if defer_releases is not None:
+                with self._net_lock:
+                    defer_releases.append((l_obj.lease_id, l_obj.lease_token, l_obj.cursor))
+            else:
                 try:
                     self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
                 except Exception:
                     pass
-            else:
-                kept.append(l_obj)
-        multi.leases = kept
 
     def _build_engine(self, campaign: dict, rng_t, init_walks: bool):
         w = int(campaign["w"])
@@ -7569,7 +7672,7 @@ class DistributedLeaseWorker:
             start_steps = int(getattr(engine, "steps_done", 0))
             last_status_steps = start_steps
             final_steps_done = start_steps
-            unreported_steps = 0
+            unreported_steps_box = [0]
             staged_dps: list[dict] = []
 
             n_thr = getattr(engine, "num_threads", self._resolved_num_threads)
@@ -7587,20 +7690,323 @@ class DistributedLeaseWorker:
                 f"lease={cur_l0.lease_id[:8]} ({cur_l0.remaining:,} seeds left, {'resumed' if resumed else 'fresh'})"
             )
 
+            # Background async network uploader/heartbeat/prefetch thread (enabled for all real GPU
+            # workers so high-latency HTTPS uploads and heartbeats cause 0.0% GPU idle stalls).
+            net_stop_ev = threading.Event()
+            net_wake_ev = threading.Event()
+            pending_releases: list[tuple[str, str, int]] = []
+            pending_expired_ids: set[str] = set()
+            fatal_net_exc: list[BaseException | None] = [None]
+            net_thread: threading.Thread | None = None
+            tot_walks_for_prefetch = max(int(tot_w or 1), 1)
+
+            def _net_io_loop() -> None:
+                last_net_hb_t = run_start_t
+                reported_expired: set[str] = set()
+                while not net_stop_ev.is_set() and not self._stop_event.is_set() and not self.spooler.campaign_solved:
+                    # 1. Process any deferred drained-lease releases off the GPU thread
+                    rels_now: list[tuple[str, str, int]] = []
+                    with self._net_lock:
+                        if pending_releases:
+                            rels_now = list(pending_releases)
+                            pending_releases.clear()
+                    for r_lid, r_tok, r_cur in rels_now:
+                        if net_stop_ev.is_set() or self._stop_event.is_set():
+                            return
+                        try:
+                            self.client.release(r_lid, r_tok, seed_cursor=r_cur)
+                        except Exception:
+                            pass
+
+                    if net_stop_ev.is_set() or self._stop_event.is_set() or self.spooler.campaign_solved:
+                        return
+
+                    # 2. Upload any spooled .dpbin segments off the GPU thread
+                    now_n = time.monotonic()
+                    if self.spooler.pending_dps > 0 and now_n >= self._get_next_net_retry_t():
+                        try:
+                            self._try_upload_spool_nonblocking()
+                        except CoordinatorHTTPError as exc:
+                            with self._net_lock:
+                                if fatal_net_exc[0] is None:
+                                    fatal_net_exc[0] = exc
+                            return
+                        except Exception:
+                            pass
+
+                    # 3. Periodic heartbeats & standby lease prefetch off the GPU thread
+                    now_n = time.monotonic()
+                    if (
+                        not net_stop_ev.is_set()
+                        and not self._stop_event.is_set()
+                        and not self.spooler.campaign_solved
+                        and (now_n - last_net_hb_t) >= self.heartbeat_interval_sec
+                        and now_n >= self._get_next_net_retry_t()
+                    ):
+                        try:
+                            up_ok = self._try_upload_spool_nonblocking()
+                        except CoordinatorHTTPError as exc:
+                            with self._net_lock:
+                                if fatal_net_exc[0] is None:
+                                    fatal_net_exc[0] = exc
+                            return
+                        if not up_ok:
+                            last_net_hb_t = time.monotonic()
+                        else:
+                            now_hb = time.monotonic()
+                            with multi._lock:
+                                cur_list = list(multi.leases)
+                                pf_snap = multi._prefetched_lease
+                            hb_aborted = False
+                            for idx_l, l_obj in enumerate(cur_list):
+                                if net_stop_ev.is_set() or self._stop_event.is_set() or self.spooler.campaign_solved:
+                                    hb_aborted = True
+                                    break
+                                if l_obj.lease_id in reported_expired:
+                                    continue
+                                is_last_l = idx_l == len(cur_list) - 1
+                                last_ok = max(
+                                    l_obj.last_ok_monotonic,
+                                    self.spooler.last_upload_monotonic_by_lease.get(l_obj.lease_id, 0.0),
+                                )
+                                s_rep = 0
+                                if is_last_l:
+                                    # Atomically claim unreported steps BEFORE I/O (refund on failure!)
+                                    with self._net_lock:
+                                        s_rep = min(unreported_steps_box[0], MAX_STEPS_DELTA)
+                                        unreported_steps_box[0] -= s_rep
+                                if (
+                                    self.heartbeat_interval_sec >= 1.0
+                                    and s_rep == 0
+                                    and (now_hb - last_ok) < (self.heartbeat_interval_sec * 0.5)
+                                ):
+                                    continue
+                                try:
+                                    hb = self.client.heartbeat(
+                                        l_obj.lease_id,
+                                        l_obj.lease_token,
+                                        seed_cursor=l_obj.cursor,
+                                        steps_delta=s_rep,
+                                    )
+                                    l_obj.last_ok_monotonic = time.monotonic()
+                                    self._record_net_success()
+                                    if hb.get("solved"):
+                                        self.spooler.campaign_solved = True
+                                except CoordinatorHTTPError as exc:
+                                    if s_rep:
+                                        with self._net_lock:
+                                            unreported_steps_box[0] += s_rep
+                                    if exc.status_code == 403 and _is_coordinator_json_error(exc.body):
+                                        with self._net_lock:
+                                            if fatal_net_exc[0] is None:
+                                                fatal_net_exc[0] = exc
+                                        return
+                                    if exc.status_code in (404, 409) and _is_coordinator_json_error(exc.body):
+                                        self._record_net_success()
+                                        reported_expired.add(l_obj.lease_id)
+                                        with self._net_lock:
+                                            pending_expired_ids.add(l_obj.lease_id)
+                                        continue
+                                    self._record_net_failure()
+                                    hb_aborted = True
+                                    break
+                                except Exception:
+                                    if s_rep:
+                                        with self._net_lock:
+                                            unreported_steps_box[0] += s_rep
+                                    self._record_net_failure()
+                                    hb_aborted = True
+                                    break
+
+                            if (
+                                not hb_aborted
+                                and pf_snap is not None
+                                and not self.spooler.campaign_solved
+                                and not net_stop_ev.is_set()
+                            ):
+                                if (
+                                    self.heartbeat_interval_sec < 1.0
+                                    or (now_hb - pf_snap.last_ok_monotonic) >= (self.heartbeat_interval_sec * 0.5)
+                                ):
+                                    try:
+                                        hb_pf = self.client.heartbeat(
+                                            pf_snap.lease_id,
+                                            pf_snap.lease_token,
+                                            seed_cursor=pf_snap.cursor,
+                                            steps_delta=0,
+                                        )
+                                        pf_snap.last_ok_monotonic = time.monotonic()
+                                        if hb_pf.get("solved"):
+                                            self.spooler.campaign_solved = True
+                                    except CoordinatorHTTPError as exc:
+                                        if exc.status_code == 403 and _is_coordinator_json_error(exc.body):
+                                            with self._net_lock:
+                                                if fatal_net_exc[0] is None:
+                                                    fatal_net_exc[0] = exc
+                                            return
+                                        if exc.status_code in (404, 409) and _is_coordinator_json_error(exc.body):
+                                            promoted_exp = False
+                                            with multi._lock:
+                                                if multi._prefetched_lease is pf_snap:
+                                                    multi._prefetched_lease = None
+                                                else:
+                                                    promoted_exp = any(
+                                                        l_cur.lease_id == pf_snap.lease_id for l_cur in multi.leases
+                                                    )
+                                            if promoted_exp:
+                                                reported_expired.add(pf_snap.lease_id)
+                                                with self._net_lock:
+                                                    pending_expired_ids.add(pf_snap.lease_id)
+                                    except Exception:
+                                        pass
+
+                            # Opportunistic standby lease prefetch off the GPU thread
+                            if (
+                                not hb_aborted
+                                and not net_stop_ev.is_set()
+                                and not self._stop_event.is_set()
+                                and not self.spooler.campaign_solved
+                            ):
+                                need_pf = False
+                                with multi._lock:
+                                    if multi.leases and multi._prefetched_lease is None and len(multi.leases) < 4:
+                                        cur_top = multi.leases[-1]
+                                        lease_span = cur_top.seed_hi - cur_top.seed_lo
+                                        prefetch_thresh = min(tot_walks_for_prefetch, lease_span // 4)
+                                        if (
+                                            lease_span >= max(tot_walks_for_prefetch * 2, 1024)
+                                            and 0 < cur_top.remaining <= prefetch_thresh
+                                        ):
+                                            need_pf = True
+                                if need_pf:
+                                    try:
+                                        pf_new, _ = self._acquire_one_lease(campaign=campaign, retry_transient=False)
+                                        if pf_new is not None:
+                                            installed = False
+                                            with multi._lock:
+                                                if (
+                                                    not net_stop_ev.is_set()
+                                                    and not self._stop_event.is_set()
+                                                    and multi._prefetched_lease is None
+                                                ):
+                                                    multi._prefetched_lease = pf_new
+                                                    installed = True
+                                            if not installed:
+                                                try:
+                                                    self.client.release(
+                                                        pf_new.lease_id, pf_new.lease_token, seed_cursor=pf_new.cursor
+                                                    )
+                                                except Exception:
+                                                    pass
+                                    except Exception:
+                                        pass
+                            last_net_hb_t = time.monotonic()
+
+                    # 4. Sleep until woken by GPU spool enqueue / stop / next heartbeat or retry
+                    if net_stop_ev.is_set() or self._stop_event.is_set() or self.spooler.campaign_solved:
+                        return
+                    now_w = time.monotonic()
+                    if self.spooler.pending_dps > 0 and now_w >= self._get_next_net_retry_t():
+                        continue
+                    with self._net_lock:
+                        has_rels = bool(pending_releases)
+                    if has_rels:
+                        continue
+                    wait_hb = max(0.05, self.heartbeat_interval_sec - (now_w - last_net_hb_t))
+                    wait_retry = max(0.05, self._get_next_net_retry_t() - now_w) if self.spooler.pending_dps > 0 else wait_hb
+                    wait_s = min(1.0, wait_hb, wait_retry)
+                    net_wake_ev.wait(timeout=wait_s)
+                    net_wake_ev.clear()
+
+            if self.async_net_io:
+                net_thread = threading.Thread(
+                    target=_net_io_loop,
+                    name=f"Worker-NetIO-gpu{self.device_id}",
+                    daemon=True,
+                )
+                net_thread.start()
+
             def _flush_staged_dps(try_upload: bool = True) -> None:
-                nonlocal unreported_steps, last_spool_t
+                nonlocal last_spool_t
                 if staged_dps:
                     batch_out = list(staged_dps)
                     staged_dps.clear()
-                    unreported_steps = self._spool_harvested_dps(
-                        batch_out, multi, unreported_steps, try_upload=try_upload
-                    )
+                    # Atomically claim unreported steps BEFORE spooling (refund unconsumed/failed steps!)
+                    with self._net_lock:
+                        claimed_steps = min(unreported_steps_box[0], MAX_STEPS_DELTA)
+                        unreported_steps_box[0] -= claimed_steps
+                    sync_upload = try_upload and (not self.async_net_io)
+                    try:
+                        rem_unrep = self._spool_harvested_dps(
+                            batch_out, multi, claimed_steps, try_upload=sync_upload
+                        )
+                    except BaseException:
+                        if claimed_steps > 0:
+                            with self._net_lock:
+                                unreported_steps_box[0] += claimed_steps
+                        raise
+                    if rem_unrep > 0:
+                        with self._net_lock:
+                            unreported_steps_box[0] += rem_unrep
                     last_spool_t = time.monotonic()
+                    if try_upload and self.async_net_io:
+                        net_wake_ev.set()
 
             try:
                 while not self._stop_event.is_set() and not self.spooler.campaign_solved:
                     if max_batches is not None and batches_ran >= max_batches:
                         break
+
+                    if self.async_net_io:
+                        with self._net_lock:
+                            f_exc = fatal_net_exc[0]
+                            exp_ids_now = set(pending_expired_ids)
+                            pending_expired_ids.clear()
+                        if f_exc is not None:
+                            raise f_exc
+                        if exp_ids_now:
+                            expired_objs: list[LeaseSeedAllocator] = []
+                            need_repl = False
+                            with multi._lock:
+                                alive_now: list[LeaseSeedAllocator] = []
+                                for l_obj in multi.leases:
+                                    if l_obj.lease_id in exp_ids_now:
+                                        expired_objs.append(l_obj)
+                                    else:
+                                        alive_now.append(l_obj)
+                                if not alive_now and multi._prefetched_lease is not None:
+                                    alive_now.append(multi._prefetched_lease)
+                                    multi._prefetched_lease = None
+                                multi.leases = alive_now
+                                need_repl = not alive_now
+                            if need_repl and not self.spooler.campaign_solved and not self._stop_event.is_set():
+                                try:
+                                    repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
+                                except StopIteration:
+                                    break
+                                if repl_l is None:
+                                    self.spooler.campaign_solved = True
+                                else:
+                                    with multi._lock:
+                                        multi.leases.append(repl_l)
+                            if expired_objs and not self.spooler.campaign_solved and not self._stop_event.is_set():
+                                self._log(
+                                    f"{tag_id} | Dropped {len(expired_objs)} expired lease(s); refreshing affected walk slots"
+                                )
+                                exp_ranges = [(exp_l.seed_lo, exp_l.seed_hi) for exp_l in expired_objs]
+                                if hasattr(engine, "replace_active_seeds_in_ranges"):
+                                    try:
+                                        engine.replace_active_seeds_in_ranges(exp_ranges)
+                                    except StopIteration:
+                                        pass
+                                elif hasattr(engine, "replace_active_seeds_in_range"):
+                                    for exp_lo, exp_hi in exp_ranges:
+                                        try:
+                                            engine.replace_active_seeds_in_range(exp_lo, exp_hi)
+                                        except StopIteration:
+                                            break
+                            if self.spooler.campaign_solved or self._stop_event.is_set():
+                                break
 
                     prev_steps = engine.steps_done
                     stopped_by_exhaustion = False
@@ -7613,13 +8019,15 @@ class DistributedLeaseWorker:
                         err_dps = engine.pop_pending_dps() if hasattr(engine, "pop_pending_dps") else []
                         if err_dps:
                             staged_dps.extend(err_dps)
-                        unreported_steps += max(0, engine.steps_done - prev_steps)
+                        with self._net_lock:
+                            unreported_steps_box[0] += max(0, engine.steps_done - prev_steps)
                         _flush_staged_dps(try_upload=False)
                         raise
 
                     multi.per_slot_steps_executed += self.steps_per_call
                     step_delta = max(0, engine.steps_done - prev_steps)
-                    unreported_steps += step_delta
+                    with self._net_lock:
+                        unreported_steps_box[0] += step_delta
                     batches_ran += 1
 
                     if dps:
@@ -7636,11 +8044,19 @@ class DistributedLeaseWorker:
 
                     if len(multi.leases) > 1 and (now_m - last_retire_t) >= 30.0:
                         _flush_staged_dps(try_upload=False)
-                        self._retire_drained_leases(engine, multi, max_steps)
+                        if self.async_net_io:
+                            self._retire_drained_leases(engine, multi, max_steps, defer_releases=pending_releases)
+                            net_wake_ev.set()
+                        else:
+                            self._retire_drained_leases(engine, multi, max_steps)
                         last_retire_t = time.monotonic()
 
                     now_m = time.monotonic()
-                    if (now_m - last_hb_t) >= self.heartbeat_interval_sec and now_m >= self._next_net_retry_t:
+                    if (
+                        not self.async_net_io
+                        and (now_m - last_hb_t) >= self.heartbeat_interval_sec
+                        and now_m >= self._get_next_net_retry_t()
+                    ):
                         _flush_staged_dps(try_upload=False)
                         if not self._try_upload_spool_nonblocking():
                             last_hb_t = time.monotonic()
@@ -7649,10 +8065,11 @@ class DistributedLeaseWorker:
                         alive_leases: list[LeaseSeedAllocator] = []
                         expired_leases: list[LeaseSeedAllocator] = []
                         hb_aborted = False
-                        cur_list = list(multi.leases)
+                        with multi._lock:
+                            cur_list = list(multi.leases)
                         for idx_l, l_obj in enumerate(cur_list):
                             is_last_l = idx_l == len(cur_list) - 1
-                            s_rep = min(unreported_steps, MAX_STEPS_DELTA) if is_last_l else 0
+                            s_rep = min(unreported_steps_box[0], MAX_STEPS_DELTA) if is_last_l else 0
                             last_ok = max(
                                 l_obj.last_ok_monotonic,
                                 self.spooler.last_upload_monotonic_by_lease.get(l_obj.lease_id, 0.0),
@@ -7672,7 +8089,7 @@ class DistributedLeaseWorker:
                                     steps_delta=s_rep,
                                 )
                                 if s_rep:
-                                    unreported_steps -= s_rep
+                                    unreported_steps_box[0] = max(0, unreported_steps_box[0] - s_rep)
                                 l_obj.last_ok_monotonic = time.monotonic()
                                 self._record_net_success()
                                 alive_leases.append(l_obj)
@@ -7724,12 +8141,16 @@ class DistributedLeaseWorker:
                                 repl_l = multi._prefetched_lease
                                 multi._prefetched_lease = None
                                 if repl_l is None:
-                                    repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
+                                    try:
+                                        repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
+                                    except StopIteration:
+                                        break
                                 if repl_l is None:
                                     self.spooler.campaign_solved = True
                                 else:
                                     alive_leases.append(repl_l)
-                            multi.leases = alive_leases
+                            with multi._lock:
+                                multi.leases = alive_leases
                             if expired_leases and not self.spooler.campaign_solved and not self._stop_event.is_set():
                                 self._log(
                                     f"{tag_id} | Dropped {len(expired_leases)} expired lease(s); refreshing affected walk slots"
@@ -7794,6 +8215,8 @@ class DistributedLeaseWorker:
                             last_status_t = now_s
                             last_status_steps = cur_steps
             finally:
+                net_stop_ev.set()
+                net_wake_ev.set()
                 final_steps_done = int(getattr(engine, "steps_done", start_steps))
                 if self._stop_event.is_set() and not self.spooler.campaign_solved and sys.exc_info()[0] is None:
                     stop_act = (
@@ -7803,8 +8226,10 @@ class DistributedLeaseWorker:
                     )
                     self._log(f"{tag_id} | Stop requested - {stop_act}...")
                 # Preemption & mid-run error durability order:
-                # 1. Spool any staged in-RAM DPs and save volatile GPU walk slots to local disk FIRST!
-                # 2. Best-effort flush spooled .dpbin segments and heartbeat/release leases.
+                # 1. Spool any staged in-RAM DPs and save volatile GPU walk slots to local disk FIRST
+                #    (never waits on in-flight background HTTPS requests!).
+                # 2. Join background net thread, drain deferred releases, flush spooled .dpbin segments,
+                #    and heartbeat/release leases.
                 try:
                     _flush_staged_dps(try_upload=False)
                 except Exception:
@@ -7819,45 +8244,72 @@ class DistributedLeaseWorker:
                         if sys.exc_info()[0] is None:
                             raise
 
-                try:
-                    self.spooler.flush_pending(max_retries=1)
-                except CoordinatorHTTPError as exc:
-                    if exc.status_code == 403 and _is_coordinator_json_error(exc.body) and sys.exc_info()[0] is None:
-                        raise
-                except Exception:
-                    pass
+                net_still_alive = False
+                if net_thread is not None:
+                    net_thread.join(timeout=5.0)
+                    net_still_alive = net_thread.is_alive()
+                with self._net_lock:
+                    f_exc_final = fatal_net_exc[0]
+                    rem_rels = list(pending_releases)
+                    pending_releases.clear()
 
-                # Release any unused standby prefetched lease cleanly on stop
-                if multi._prefetched_lease is not None:
-                    pf_unused = multi._prefetched_lease
-                    multi._prefetched_lease = None
-                    try:
-                        self.client.release(pf_unused.lease_id, pf_unused.lease_token, seed_cursor=pf_unused.cursor)
-                    except Exception:
-                        pass
+                # Only run final network RPCs if net_thread exited cleanly within the preemption
+                # budget (otherwise checkpoint + spool are already durable on disk — exit fast!).
+                if not net_still_alive:
+                    for r_lid, r_tok, r_cur in rem_rels:
+                        try:
+                            self.client.release(r_lid, r_tok, seed_cursor=r_cur)
+                        except Exception:
+                            pass
 
-                if not self.spooler.campaign_solved:
-                    if release_on_stop:
-                        for l_obj in multi.leases:
-                            try:
-                                self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
-                            except Exception:
-                                pass
-                        self._clear_worker_checkpoint()
-                    else:
-                        for idx_l, l_obj in enumerate(multi.leases):
-                            s_rep = min(unreported_steps, MAX_STEPS_DELTA) if idx_l == len(multi.leases) - 1 else 0
-                            try:
-                                self.client.heartbeat(
-                                    l_obj.lease_id,
-                                    l_obj.lease_token,
-                                    seed_cursor=l_obj.cursor,
-                                    steps_delta=s_rep,
-                                )
-                                if s_rep:
-                                    unreported_steps -= s_rep
-                            except Exception:
-                                pass
+                    if f_exc_final is None:
+                        try:
+                            self.spooler.flush_pending(max_retries=1, max_wall_sec=5.0)
+                        except CoordinatorHTTPError as exc:
+                            if exc.status_code == 403 and _is_coordinator_json_error(exc.body) and sys.exc_info()[0] is None:
+                                raise
+                        except Exception:
+                            pass
+
+                    # Release any unused standby prefetched lease cleanly on stop
+                    with multi._lock:
+                        pf_unused = multi._prefetched_lease
+                        multi._prefetched_lease = None
+                        final_leases = list(multi.leases)
+                    if pf_unused is not None:
+                        try:
+                            self.client.release(pf_unused.lease_id, pf_unused.lease_token, seed_cursor=pf_unused.cursor)
+                        except Exception:
+                            pass
+
+                    if f_exc_final is None and not self.spooler.campaign_solved:
+                        if release_on_stop:
+                            for l_obj in final_leases:
+                                try:
+                                    self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
+                                except Exception:
+                                    pass
+                            self._clear_worker_checkpoint()
+                        else:
+                            with self._net_lock:
+                                rem_unrep_final = unreported_steps_box[0]
+                                unreported_steps_box[0] = 0
+                            for idx_l, l_obj in enumerate(final_leases):
+                                s_rep = min(rem_unrep_final, MAX_STEPS_DELTA) if idx_l == len(final_leases) - 1 else 0
+                                try:
+                                    self.client.heartbeat(
+                                        l_obj.lease_id,
+                                        l_obj.lease_token,
+                                        seed_cursor=l_obj.cursor,
+                                        steps_delta=s_rep,
+                                    )
+                                    if s_rep:
+                                        rem_unrep_final = max(0, rem_unrep_final - s_rep)
+                                except Exception:
+                                    pass
+
+                if f_exc_final is not None and sys.exc_info()[0] is None:
+                    raise f_exc_final
 
         total_dt = max(0.0, time.monotonic() - run_start_t)
         sess_steps = max(0, final_steps_done - start_steps)
