@@ -202,6 +202,14 @@ jobs:
               apt-get install -y --no-install-recommends build-essential python3 python3-pip python3-dev binutils
               make clean
               make cuda-fatbin ARCH_FLAGS=""
+              ELFS=$(cuobjdump --list-elf native/libeccp131_cuda.so)
+              printf "%s\n" "$ELFS"
+              grep -q "sm_61" <<< "$ELFS" || { echo "ERROR: missing sm_61 in Linux fatbin" >&2; exit 1; }
+              grep -q "sm_89" <<< "$ELFS" || { echo "ERROR: missing sm_89 in Linux fatbin" >&2; exit 1; }
+              grep -q "sm_120" <<< "$ELFS" || { echo "ERROR: missing sm_120 in Linux fatbin" >&2; exit 1; }
+              PTX=$(cuobjdump --list-ptx native/libeccp131_cuda.so)
+              printf "%s\n" "$PTX"
+              grep -Eq "sm_120|compute_120" <<< "$PTX" || { echo "ERROR: missing compute_120/sm_120 PTX in Linux fatbin" >&2; exit 1; }
               LDD_OUT=$(ldd native/libeccp131_cuda.so)
               printf "%s\n" "$LDD_OUT"
               if grep -q "libcudart" <<< "$LDD_OUT"; then
