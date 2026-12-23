@@ -359,14 +359,14 @@ jobs:
             "label=sha-$short" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
-      - name: Install CUDA Toolkit 12.8.1 (nvcc + cudart only)
+      - name: Install CUDA Toolkit 12.8.1 (nvcc + cudart + cuobjdump)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $installer = "$env:TEMP\cuda_12.8.1_windows_network.exe"
           curl.exe -fsSL -o $installer "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
-          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8" -Wait -PassThru
+          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8", "cuobjdump_12.8" -Wait -PassThru
           if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
             throw "CUDA 12.8.1 network installer failed with exit code $($proc.ExitCode)"
           }
@@ -375,7 +375,11 @@ jobs:
           if (-not (Test-Path "$cudaBin\nvcc.exe")) {
             throw "nvcc.exe not found at $cudaBin"
           }
+          if (-not (Test-Path "$cudaBin\cuobjdump.exe")) {
+            throw "cuobjdump.exe not found at $cudaBin"
+          }
           & "$cudaBin\nvcc.exe" --version
+          & "$cudaBin\cuobjdump.exe" --version
 
       - name: Build Windows x64 C11 + Vulkan + CUDA fatbin DLLs (sm_61..sm_120, static cudart)
         shell: cmd
