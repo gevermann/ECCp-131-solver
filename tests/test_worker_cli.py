@@ -727,7 +727,8 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
         self.assertEqual(headers_txt, (REPO_ROOT / "site" / "public" / "_headers").read_text(encoding="utf-8"))
         self.assertIn("Referrer-Policy: strict-origin-when-cross-origin", headers_txt)
         self.assertIn("style-src 'self' 'unsafe-inline'", headers_txt)
-        self.assertIn("script-src 'self' 'unsafe-inline'", headers_txt)
+        self.assertIn("script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com", headers_txt)
+        self.assertIn("connect-src 'self' https://coord.eccp131.org https://cloudflareinsights.com", headers_txt)
 
         self.assertTrue((web_dir / "favicon.svg").is_file())
         self.assertTrue((web_dir / "favicon-96x96.png").is_file())
