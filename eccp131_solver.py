@@ -231,7 +231,8 @@ ADA_SM89_BATCH_PER_THREAD = 16
 TABLE_LEN = 256
 TABLE_MASK = 255
 SNAP_MASK = 1023
-SNAP_WINDOW = 8
+SNAP_WINDOW = 16
+DEFAULT_MAX_LEN_MULT = 10
 DEFAULT_STEPS_PER_CALL = 4 * (SNAP_MASK + 1)
 WALK_CONFIG_MAGIC = (TABLE_LEN << 32) | (SNAP_MASK << 8) | SNAP_WINDOW
 
@@ -2249,7 +2250,7 @@ class _EccP131GpuSolverBase:
         if total_walks > INT32_MAX:
             raise ValueError("total_walks exceeds 32-bit device buffer addressing limits")
         if max_len is None:
-            max_len = min(UINT64_MAX, 20 * (1 << w))
+            max_len = min(UINT64_MAX, DEFAULT_MAX_LEN_MULT * (1 << w))
         if type(max_len) is not int or not (1 <= max_len <= UINT64_MAX):
             raise ValueError(f"max_len must be an int in [1, {UINT64_MAX}]")
         if max_events is None:

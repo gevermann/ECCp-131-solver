@@ -311,8 +311,9 @@ const gpuArticleLd = {
       <div class="arch-item">
         <h3>Split Fast/Snap, Zero-Straggler &amp; 100% L2</h3>
         <p>
-          Strips snapshot and <code>max_len</code> checks out of the 1,016-step pure-fast ping-pong loop
-          (<code>active = 99.9992%</code>), catches up escaped short-cycle walks on-GPU with zero host sync, keeps
+          Strips snapshot and <code>max_len</code> checks out of the 1,008-step pure-fast ping-pong loop
+          (<code>SNAP_WINDOW=16</code> catches fruitless cycles through length 16; <code>active = 99.9992%</code>),
+          catches up escaped short-cycle walks on-GPU with zero host sync, keeps
           all 5 prefix slots/bank inside <code>97.5 KiB</code> SMEM (<code>0</code> global prefix traffic at{" "}
           <code>B=12</code>), uses coherent <code>L1::no_allocate</code> streaming loads &amp; stores
           (<code>STG.E.NA</code>), and fits all 979,200 walks in <code>39.2 MB</code> of L2. In <code>v0.2.3</code>,

@@ -59,7 +59,7 @@ const homeLd = {
   </header>
 
   <section class="grid-4">
-    <div class="card" title="Total work completed so far, inferred cryptographically from verified checkpoints (Verified DPs × 2^w)">
+    <div class="card" title="Total collision-capable work archived so far, summed directly from verified checkpoint walk lengths (sum of dp.steps across unique verified DPs)">
       <div class="k-label">Steps Completed So Far</div>
       <div id="k-steps" class="k-val accent">&mdash;</div>
       <div id="k-steps-sub" class="k-sub">Avg. target: <span class="mono">34.9 quintillion</span> steps</div>
@@ -153,7 +153,7 @@ const homeLd = {
         <p>
           Each GPU runs hundreds of thousands of random walks across the curve at once. Whenever a walk lands on
           a rare landmark (<strong>1 in ~1.07 billion steps</strong> at <code>w=30</code>), it sends a tiny 52-byte
-          checkpoint. When any two walks hit the same landmark, the secret key falls out instantly.
+          checkpoint. When any two walks hit the same landmark, replaying those two walks recovers the secret key.
         </p>
       </div>
       <a class="inline-link" href="/gpu">How our GPUs hit 34.2B steps/s &rarr;</a>
@@ -163,7 +163,7 @@ const homeLd = {
         <h2>Does this threaten Bitcoin or HTTPS?</h2>
         <p>
           <strong>No.</strong> Every +2 bits doubles the difficulty. Modern 256-bit curves (Bitcoin, HTTPS, Signal)
-          are <strong>~8.6 quintillion times harder</strong> than this 131-bit puzzle &mdash; completely out of reach.
+          are <strong>~5&ndash;8.6 quintillion times harder</strong> than this 131-bit puzzle &mdash; completely out of reach.
           ECCp-131 is a pure 1997 research benchmark for open GPU math.
         </p>
       </div>
@@ -224,17 +224,21 @@ const homeLd = {
 
   <footer slot="footer" class="dash-footer">
     <div>
-      <strong>Verification &amp; Fair Accounting:</strong> Leaderboard rankings count only cryptographically verified,
-      curve-valid distinguished points (never self-reported step counters). Each verified <code>w</code>-bit checkpoint
-      represents <code>2<sup>w</sup></code> expected negation-map walk steps on average, so{" "}
-      <em>Steps Completed</em> reflects each team&rsquo;s or contributor&rsquo;s verified work done so far
-      (<code>Verified DPs &times; 2<sup>w</sup></code>). Untrusted public batches undergo C11 first-DP walk-replay
-      spot auditing; caught cheaters are automatically banned and scrubbed from both individual and team totals.
+      <strong>Verification &amp; Fair Accounting:</strong> Leaderboard rankings and collision odds count only
+      cryptographically verified, curve-valid distinguished points (never unverified self-reported step counters).
+      Progress and birthday odds sum the exact verified walk length (<code>dp.steps</code>) of each unique archived
+      checkpoint &mdash; accurately accounting for both long checkpointed runs and shorter volunteer sessions &mdash;
+      while live 15-minute search speed tracks verified checkpoint arrival rate (<code>DPs &times; 2<sup>w</sup></code>).
+      Untrusted public batches undergo C11 first-DP walk-replay spot auditing; caught cheaters are automatically
+      banned and scrubbed from both individual and team totals.
     </div>
     <div>
-      <strong>Prize &amp; Research Attribution Notice:</strong> Certicom/BlackBerry&rsquo;s 1997 ECC Challenge rules
-      permit the sponsor to modify or discontinue the historical $20,000 prize at any time, so no cash payout is
-      guaranteed. Participation is for open cryptographic research; verified contributors and teams are permanently
+      <strong>Prize Donation Pledge &amp; Research Attribution:</strong> Certicom/BlackBerry&rsquo;s 1997 ECC
+      Challenge rules permit the sponsor to modify or discontinue the historical $20,000 prize at any time, so no
+      payout is guaranteed. If the challenge is solved and any prize is awarded, <strong>100% of net proceeds will
+      be donated to the{" "}
+      <a class="inline-link" href="https://www.eff.org" target="_blank" rel="noopener noreferrer">Electronic Frontier Foundation (EFF)</a></strong>.
+      Participation is purely for open cryptographic research; verified contributors and teams are permanently
       credited in the final archival report and IACR ePrint submission.
     </div>
     <div>
@@ -542,7 +546,7 @@ const homeLd = {
               ["Team / Sponsor", "", ""],
               ["Members (Live/All)", "num", ""],
               ["Verified Checkpoints", "num", "Cryptographically verified distinguished points (DPs) submitted so far"],
-              ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w; avg. campaign target is 34.9 quintillion)"],
+              ["Steps Completed", "num", "Verified walk steps archived so far (sum of verified dp.steps; avg. campaign target is 34.9 quintillion)"],
               ["Share", "num", "Percentage of total verified work completed so far"]
             ]
           : [
@@ -550,7 +554,7 @@ const homeLd = {
               ["Contributor", "", ""],
               ["Team", "", ""],
               ["Verified Checkpoints", "num", "Cryptographically verified distinguished points (DPs) submitted so far"],
-              ["Steps Completed", "num", "Verified work completed so far (Verified DPs × 2^w; avg. campaign target is 34.9 quintillion)"],
+              ["Steps Completed", "num", "Verified walk steps archived so far (sum of verified dp.steps; avg. campaign target is 34.9 quintillion)"],
               ["Share", "num", "Percentage of total verified work completed so far"]
             ];
         cols.forEach(([label, cls, tip]) => {
@@ -753,15 +757,13 @@ const homeLd = {
         let note = "";
         if (state.joinTab === "windows") {
           cmd =
+            `cd $HOME\n` +
             `curl.exe -fsSL -o eccp131-worker.zip ${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip\n` +
-            `if ($LASTEXITCODE -eq 0) {\n` +
-            `  Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .\n` +
-            `  .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs}\n` +
-            `}`;
+            `if ($LASTEXITCODE -eq 0) { Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .; .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs} }`;
           renderJoinSteps("Windows Pre-Built Binary (PowerShell — zero Python, CUDA, or Vulkan SDK needed)", [
             ["Direct Download", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
             ["Requirements", "Windows 10/11 64-bit · NVIDIA (GTX 10/16, RTX 20–50, Driver 572.61+) OR AMD Radeon (RX Vega / RX 5000–9000, Adrenalin) OR Intel Arc"],
-            ["Verify / Benchmark", ".\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
+            ["Verify / Benchmark", "cd $HOME; .\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
             ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; re-run to resume automatically"]
           ]);
           note = "Paste into Windows PowerShell (5.1 or 7+). Auto-detects NVIDIA CUDA (sm_61..sm_120) or AMD / Intel Vulkan 1.1 Compute with zero Python or SDK installs. Built directly from public GitHub Actions; if Windows SmartScreen prompts on an unsigned binary, click More info → Run anyway or build from source.";
