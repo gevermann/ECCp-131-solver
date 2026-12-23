@@ -597,6 +597,147 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
         self.assertIsNotNone(m_gen)
         self.assertNotIn("__CUDA_ARCH__", m_gen.group(1))
 
+    def test_seo_assets_and_about_page(self):
+        import json
+        import xml.etree.ElementTree as ET
+
+        web_dir = REPO_ROOT / "web"
+        expected_pages = {
+            "index.html": "https://eccp131.org/",
+            "math.html": "https://eccp131.org/math",
+            "gpu.html": "https://eccp131.org/gpu",
+            "blog.html": "https://eccp131.org/blog",
+            "blog/dabbling-in-cryptography.html": "https://eccp131.org/blog/dabbling-in-cryptography",
+            "about.html": "https://eccp131.org/about",
+        }
+        for fname, canonical in expected_pages.items():
+            html = (web_dir / fname).read_text(encoding="utf-8")
+            lower = html.lower()
+            for forbidden in ("mac mini", "launchd", "launchctl", "cloudflared", "cloudflare tunnel"):
+                self.assertNotIn(forbidden, lower, f"forbidden term {forbidden!r} in {fname}")
+            self.assertRegex(html, rf'<link rel="canonical" href="{re.escape(canonical)}"\s*/?>')
+            self.assertRegex(html, r'<link rel="icon" type="image/svg\+xml" href="/favicon\.svg"\s*/?>')
+            self.assertRegex(html, r'<link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96\.png"\s*/?>')
+            self.assertRegex(html, r'<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon\.png"\s*/?>')
+            self.assertRegex(html, r'<link rel="alternate" type="application/rss\+xml"[^>]+href="/rss\.xml"\s*/?>')
+            m_desc = re.search(r'<meta name="description" content="([^"]+)"\s*/?>', html)
+            self.assertIsNotNone(m_desc, f"missing description in {fname}")
+            self.assertLessEqual(len(m_desc.group(1)), 165, f"description too long in {fname}")
+            self.assertRegex(html, r'<meta property="og:image" content="https://eccp131\.org/og-card\.png"\s*/?>')
+            self.assertIn('<meta property="og:image:alt" content="', html)
+            self.assertRegex(html, r'<meta name="twitter:card" content="summary_large_image"\s*/?>')
+            self.assertRegex(html, r'<meta name="twitter:creator" content="@dadstrengthday"\s*/?>')
+            self.assertIn('<meta name="twitter:image:alt" content="', html)
+            self.assertIn('href="/blog"', html)
+            self.assertIn('href="/about"', html)
+            ld_blocks = re.findall(
+                r'<script type="application/ld\+json">(.*?)</script>', html, flags=re.DOTALL
+            )
+            self.assertGreaterEqual(len(ld_blocks), 1, f"missing JSON-LD in {fname}")
+            for blk in ld_blocks:
+                parsed = json.loads(blk)
+                self.assertEqual(parsed.get("@context"), "https://schema.org")
+
+        # Verify Probability chart appears above the 3-card plain-English overview on index.html
+        idx_html = (web_dir / "index.html").read_text(encoding="utf-8")
+        self.assertLess(
+            idx_html.index("Probability of Finding the Solution"),
+            idx_html.index("How big is the target?"),
+        )
+
+        # Verify custom 404 page exists with noindex and no canonical tag
+        not_found_html = (web_dir / "404.html").read_text(encoding="utf-8")
+        self.assertRegex(not_found_html, r'<meta name="robots" content="noindex"\s*/?>')
+        self.assertNotIn('rel="canonical"', not_found_html)
+
+        # Verify every dadstrengthdaily.com editorial backlink across all HTML pages omits nofollow and noreferrer
+        dsd_pages_with_links = set()
+        for html_file in sorted(web_dir.rglob("*.html")):
+            rel_name = html_file.relative_to(web_dir).as_posix()
+            txt = html_file.read_text(encoding="utf-8")
+            dsd_anchors = re.findall(r'<a\b[^>]*href="https://dadstrengthdaily\.com"[^>]*>', txt)
+            if dsd_anchors:
+                dsd_pages_with_links.add(rel_name)
+                for tag in dsd_anchors:
+                    self.assertNotIn("nofollow", tag.lower(), f"nofollow on DSD link in {rel_name}")
+                    self.assertNotIn("noreferrer", tag.lower(), f"noreferrer on DSD link in {rel_name}")
+        self.assertIn("about.html", dsd_pages_with_links)
+        self.assertIn("blog/dabbling-in-cryptography.html", dsd_pages_with_links)
+
+        about_html = (web_dir / "about.html").read_text(encoding="utf-8")
+        self.assertIn("https://x.com/dadstrengthday", about_html)
+        self.assertIn("https://www.threads.com/@dailydadstrength", about_html)
+        self.assertIn("HealthAI", about_html)
+
+        post_html = (web_dir / "blog" / "dabbling-in-cryptography.html").read_text(encoding="utf-8")
+        self.assertIn("https://github.com/gevermann/ecdlp-live-toolkit", post_html)
+        self.assertIn("https://ecdlp.live", post_html)
+        self.assertIn("Applied Cryptography", post_html)
+        self.assertIn("drand", post_html)
+        self.assertIn("Gemini", post_html)
+
+        # Verify Astro blog markdown source stays in sync with built web/blog/*.html (frontmatter-only draft check)
+        blog_src_dir = REPO_ROOT / "site" / "src" / "content" / "blog"
+        for md_path in sorted(blog_src_dir.glob("*.md")):
+            md_txt = md_path.read_text(encoding="utf-8")
+            fm_m = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", md_txt, flags=re.DOTALL)
+            self.assertIsNotNone(fm_m, f"missing YAML frontmatter in {md_path.name}")
+            is_draft = bool(
+                re.search(r"^\s*draft\s*:\s*true\s*$", fm_m.group(1), flags=re.MULTILINE | re.IGNORECASE)
+            )
+            built_post = web_dir / "blog" / f"{md_path.stem.lower()}.html"
+            if is_draft:
+                self.assertFalse(
+                    built_post.exists(),
+                    f"draft post {md_path.name} should not be published at {built_post}; run `make web`",
+                )
+            else:
+                self.assertTrue(
+                    built_post.is_file(),
+                    f"missing built blog page for {md_path.name}; run `make web`",
+                )
+
+        robots = (web_dir / "robots.txt").read_text(encoding="utf-8")
+        self.assertIn("Sitemap: https://eccp131.org/sitemap-index.xml", robots)
+
+        ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+        sm_idx = ET.fromstring((web_dir / "sitemap-index.xml").read_text(encoding="utf-8"))
+        sm_locs = [el.text for el in sm_idx.findall("s:sitemap/s:loc", ns)]
+        self.assertEqual(sm_locs, ["https://eccp131.org/sitemap-0.xml"])
+
+        sitemap_root = ET.fromstring((web_dir / "sitemap-0.xml").read_text(encoding="utf-8"))
+        locs = {el.text for el in sitemap_root.findall("s:url/s:loc", ns)}
+        self.assertEqual(locs, set(expected_pages.values()))
+
+        rss_root = ET.fromstring((web_dir / "rss.xml").read_text(encoding="utf-8"))
+        rss_links = [el.text for el in rss_root.findall("./channel/item/link")]
+        self.assertIn("https://eccp131.org/blog/dabbling-in-cryptography", rss_links)
+
+        headers_txt = (web_dir / "_headers").read_text(encoding="utf-8")
+        self.assertEqual(headers_txt, (REPO_ROOT / "site" / "public" / "_headers").read_text(encoding="utf-8"))
+        self.assertIn("Referrer-Policy: strict-origin-when-cross-origin", headers_txt)
+        self.assertIn("style-src 'self' 'unsafe-inline'", headers_txt)
+        self.assertIn("script-src 'self' 'unsafe-inline'", headers_txt)
+
+        self.assertTrue((web_dir / "favicon.svg").is_file())
+        self.assertTrue((web_dir / "favicon-96x96.png").is_file())
+        self.assertTrue((web_dir / "apple-touch-icon.png").is_file())
+        og_bytes = (web_dir / "og-card.png").read_bytes()
+        self.assertTrue(og_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        width = int.from_bytes(og_bytes[16:20], "big")
+        height = int.from_bytes(og_bytes[20:24], "big")
+        self.assertEqual((width, height), (1200, 630))
+
+        # Verify CoordinatorHTTPServer loads /blog and /blog/<slug> static dashboard routes
+        with tempfile.TemporaryDirectory() as td:
+            with c131.CoordinatorState(td, w=4, allow_public_workers=True) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                try:
+                    for route in ("/", "/math", "/gpu", "/blog", "/blog/", "/blog/dabbling-in-cryptography", "/about"):
+                        self.assertIn(route, srv.static_html_pages, f"missing coordinator static route {route}")
+                finally:
+                    srv.server_close()
+
 
 class TestHardwareTelemetryAndSummary(unittest.TestCase):
     def test_sanitize_gpu_info_validation_and_bounds(self):

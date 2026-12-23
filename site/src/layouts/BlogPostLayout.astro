@@ -1,0 +1,150 @@
+---
+import BaseLayout from './BaseLayout.astro';
+import {
+  AUTHOR,
+  OG_IMAGE,
+  PERSON_LD,
+  SITE_NAME,
+  SITE_URL,
+  formatUtcDate,
+  isoDateOnly,
+} from '../data/site';
+
+export interface Props {
+  slug: string;
+  title: string;
+  description: string;
+  pubDate: Date;
+  updatedDate?: Date;
+  eyebrow: string;
+  tags: string[];
+  readingMinutes: number;
+  ogTitle?: string;
+  ogDescription?: string;
+}
+
+const {
+  slug,
+  title,
+  description,
+  pubDate,
+  updatedDate,
+  eyebrow,
+  tags,
+  readingMinutes,
+  ogTitle,
+  ogDescription,
+} = Astro.props;
+
+const canonicalPath = `/blog/${slug}`;
+const canonicalUrl = `${SITE_URL}${canonicalPath}`;
+
+const blogPostingLd = {
+  '@context': 'https://schema.org',
+  '@type': 'BlogPosting',
+  headline: title,
+  description,
+  url: canonicalUrl,
+  mainEntityOfPage: {
+    '@type': 'WebPage',
+    '@id': canonicalUrl,
+  },
+  image: OG_IMAGE,
+  datePublished: isoDateOnly(pubDate),
+  dateModified: isoDateOnly(updatedDate ?? pubDate),
+  keywords: tags.join(', '),
+  author: PERSON_LD,
+  publisher: {
+    '@type': 'Organization',
+    name: SITE_NAME,
+    url: `${SITE_URL}/`,
+  },
+};
+---
+
+<BaseLayout
+  title={`${title} — ${SITE_NAME} Blog`}
+  description={description}
+  canonicalPath={canonicalPath}
+  activeNav="blog"
+  ogType="article"
+  ogTitle={ogTitle ?? title}
+  ogDescription={ogDescription ?? description}
+  jsonLd={blogPostingLd}
+  maxWidth="920px"
+>
+  <article>
+    <header class="hero post-header">
+      <div class="eyebrow">{eyebrow}</div>
+      <h1>{title}</h1>
+      <p class="lead">{description}</p>
+      <div class="post-meta">
+        <span>By <a class="inline-link" href="/about">{AUTHOR.name}</a></span>
+        <span aria-hidden="true">&middot;</span>
+        <time datetime={isoDateOnly(pubDate)}>{formatUtcDate(pubDate)}</time>
+        {updatedDate && (
+          <>
+            <span aria-hidden="true">&middot;</span>
+            <span>Updated <time datetime={isoDateOnly(updatedDate)}>{formatUtcDate(updatedDate)}</time></span>
+          </>
+        )}
+        <span aria-hidden="true">&middot;</span>
+        <span>{readingMinutes} min read</span>
+      </div>
+      {tags.length > 0 && (
+        <div class="tag-row">
+          {tags.map((t) => <span class="tag">{t}</span>)}
+        </div>
+      )}
+    </header>
+
+    <div class="card prose">
+      <slot />
+    </div>
+
+    <aside class="card author-box" aria-label="About the author">
+      <div class="eyebrow accent">About the Author</div>
+      <p>
+        <strong>{AUTHOR.name}</strong> is a computer scientist working in machine learning and <strong>HealthAI</strong>,
+        builder of the open-source <a class="inline-link" href="/">ECCp-131 GPU solver</a>, and author of{" "}
+        <a class="inline-link" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">Dad Strength Daily</a>.
+        Follow along on{" "}
+        <a class="inline-link" href={AUTHOR.xUrl} target="_blank" rel="noopener me">X (@dadstrengthday)</a>,{" "}
+        <a class="inline-link" href={AUTHOR.threadsUrl} target="_blank" rel="noopener me">Threads (@dailydadstrength)</a>,
+        or <a class="inline-link" href={AUTHOR.githubProfileUrl} target="_blank" rel="noopener me">GitHub</a>.
+      </p>
+      <div class="cta-row">
+        <a class="btn" href="/blog">&larr; All Blog Posts</a>
+        <a class="btn sec" href="/">Join the Live Search &rarr;</a>
+        <a class="btn sec" href="/gpu">GPU Solver &amp; Benchmarks &rarr;</a>
+        <a class="btn sec" href="/rss.xml">RSS Feed</a>
+      </div>
+    </aside>
+  </article>
+
+  <footer slot="footer">
+    Written by <a class="inline-link" href="/about">{AUTHOR.name}</a> &middot;{" "}
+    <a class="inline-link" href="/blog">All Blog Posts</a> &middot;{" "}
+    <a class="inline-link" href="/rss.xml">RSS Feed</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.toolkitUrl} target="_blank" rel="noopener noreferrer">ecdlp-live-toolkit</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">ECCp-131-solver (MIT)</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">dadstrengthdaily.com</a>
+  </footer>
+</BaseLayout>
+
+<style>
+  .post-header { margin-bottom: 22px; }
+  .post-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+  .author-box {
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.06), rgba(56, 189, 248, 0.05)), var(--card);
+  }
+</style>

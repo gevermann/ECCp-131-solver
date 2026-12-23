@@ -1,0 +1,32 @@
+---
+import { getCollection, render } from 'astro:content';
+import BlogPostLayout from '../../layouts/BlogPostLayout.astro';
+import { estimateReadingMinutes } from '../../data/site';
+
+export async function getStaticPaths() {
+  const posts = await getCollection('blog', ({ data }) => !data.draft);
+  return posts.map((post) => ({
+    params: { slug: post.id },
+    props: { post },
+  }));
+}
+
+const { post } = Astro.props;
+const { Content } = await render(post);
+const readingMinutes = estimateReadingMinutes(post.body);
+---
+
+<BlogPostLayout
+  slug={post.id}
+  title={post.data.title}
+  description={post.data.description}
+  pubDate={post.data.pubDate}
+  updatedDate={post.data.updatedDate}
+  eyebrow={post.data.eyebrow}
+  tags={post.data.tags}
+  readingMinutes={readingMinutes}
+  ogTitle={post.data.ogTitle}
+  ogDescription={post.data.ogDescription}
+>
+  <Content />
+</BlogPostLayout>

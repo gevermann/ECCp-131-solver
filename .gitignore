@@ -41,3 +41,5 @@ private/
 .cloudflare/
 .nanoclimb/
 nanoclimb/workspaces/
+site/node_modules/
+site/.astro/

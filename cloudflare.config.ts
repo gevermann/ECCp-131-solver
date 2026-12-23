@@ -5,7 +5,7 @@ export default {
     domains: ["eccp131.org", "www.eccp131.org"],
     assets: {
       htmlHandling: "auto-trailing-slash",
-      notFoundHandling: "none",
+      notFoundHandling: "404-page",
     },
   },
 };

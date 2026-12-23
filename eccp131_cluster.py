@@ -3784,7 +3784,12 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
             except OSError:
                 dash_bytes = None
             if dash_bytes is not None:
-                for slug, fname in (("math", "math.html"), ("gpu", "gpu.html")):
+                for slug, fname in (
+                    ("math", "math.html"),
+                    ("gpu", "gpu.html"),
+                    ("blog", "blog.html"),
+                    ("about", "about.html"),
+                ):
                     sp = dp.parent / fname
                     try:
                         if sp.is_file() and not sp.is_symlink() and sp.stat().st_size <= 1_048_576:
@@ -3794,6 +3799,36 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
                             static_pages[f"/{fname}"] = page_bytes
                     except OSError:
                         pass
+                blog_dir = dp.parent / "blog"
+                try:
+                    blog_entries = (
+                        sorted(blog_dir.glob("*.html"))
+                        if blog_dir.is_dir() and not blog_dir.is_symlink()
+                        else []
+                    )
+                except OSError:
+                    blog_entries = []
+                loaded_posts = 0
+                for bp in blog_entries:
+                    if loaded_posts >= 256:
+                        break
+                    stem = bp.stem
+                    if not (
+                        stem
+                        and len(stem) <= 128
+                        and stem.isascii()
+                        and all(ch.isalnum() or ch in ("-", "_") for ch in stem)
+                    ):
+                        continue
+                    try:
+                        if bp.is_file() and not bp.is_symlink() and bp.stat().st_size <= 1_048_576:
+                            post_bytes = bp.read_bytes()
+                            static_pages[f"/blog/{stem}"] = post_bytes
+                            static_pages[f"/blog/{stem}/"] = post_bytes
+                            static_pages[f"/blog/{bp.name}"] = post_bytes
+                            loaded_posts += 1
+                    except OSError:
+                        continue
         if ":" in str(server_address[0]):
             self.address_family = socket.AF_INET6
         self.coord = coord
@@ -3922,11 +3957,11 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
             self.send_header("Cache-Control", "no-cache")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
                 "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
                 "frame-ancestors 'none'",
             )
@@ -6860,7 +6895,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--public-workers", action="store_true", help="Allow unauthenticated public contributors with C11 spot-replay auditing")
     ap_c.add_argument("--trust-proxy-headers", action="store_true", help="Trust X-Forwarded-For / X-Real-IP from loopback reverse proxies (127.0.0.1 / ::1)")
     ap_c.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header for read-only GET /api/v1/status & /api/v1/leaderboard (e.g. https://eccp131.org or '*')")
-    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/ HTML pages (/, /math, /gpu)")
+    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/ HTML pages (/, /math, /gpu, /blog, /about)")
     ap_c.add_argument("--base-seed", type=int, default=1, help="Initial 64-bit walk seed offset (default: 1)")
     ap_c.add_argument("--lease-seeds", type=int, default=1 << 22, help="Default seeds allocated per lease (default: 4,194,304)")
     ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")

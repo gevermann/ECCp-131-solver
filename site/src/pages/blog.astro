@@ -1,0 +1,132 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../layouts/BaseLayout.astro';
+import {
+  AUTHOR,
+  PERSON_LD,
+  SITE_NAME,
+  SITE_URL,
+  estimateReadingMinutes,
+  formatUtcDate,
+  isoDateOnly,
+} from '../data/site';
+
+const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort(
+  (a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf(),
+);
+
+const blogIndexLd = {
+  '@context': 'https://schema.org',
+  '@type': 'Blog',
+  name: `${SITE_NAME} Blog`,
+  description:
+    'Engineering notes on elliptic curve GPU solvers, CUDA/Metal/Vulkan optimization, ecdlp.live, and AI-assisted systems programming.',
+  url: `${SITE_URL}/blog`,
+  author: PERSON_LD,
+  blogPost: posts.map((post) => ({
+    '@type': 'BlogPosting',
+    headline: post.data.title,
+    description: post.data.description,
+    url: `${SITE_URL}/blog/${post.id}`,
+    datePublished: isoDateOnly(post.data.pubDate),
+    author: PERSON_LD,
+  })),
+};
+---
+
+<BaseLayout
+  title={`Blog — ${SITE_NAME} Engineering Notes`}
+  description="Engineering notes on ECCp-131 GPU optimization, CUDA/Metal/Vulkan kernels, ecdlp.live drand racing, and building cryptographic systems with AI."
+  canonicalPath="/blog"
+  activeNav="blog"
+  jsonLd={blogIndexLd}
+  maxWidth="960px"
+>
+  <header class="hero">
+    <div class="eyebrow">Engineering Log &amp; Write-Ups</div>
+    <h1>ECCp-131 Blog</h1>
+    <p class="lead">
+      Field notes on building and optimizing the open-source ECCp-131 GPU solver, low-latency systems engineering
+      from <code>ecdlp.live</code>, and working alongside modern AI models on bit-exact cryptography code.
+    </p>
+    <div class="cta-row">
+      <a class="btn sec" href="/rss.xml">Subscribe via RSS &rarr;</a>
+      <a class="btn sec" href="/gpu">GPU Solver &amp; Benchmarks &rarr;</a>
+    </div>
+  </header>
+
+  <section class="post-list" aria-label="Blog posts">
+    {posts.map((post) => {
+      const mins = estimateReadingMinutes(post.body);
+      return (
+        <a class="card post-card" href={`/blog/${post.id}`}>
+          <div class="post-card-meta">
+            <span class="eyebrow">{post.data.eyebrow}</span>
+            <span class="post-date">
+              <time datetime={isoDateOnly(post.data.pubDate)}>{formatUtcDate(post.data.pubDate)}</time>
+              {" "}&middot; {mins} min read
+            </span>
+          </div>
+          <h2>{post.data.title}</h2>
+          <p>{post.data.description}</p>
+          {post.data.tags.length > 0 && (
+            <div class="tag-row">
+              {post.data.tags.map((t) => <span class="tag">{t}</span>)}
+            </div>
+          )}
+          <span class="read-more">Read post &rarr;</span>
+        </a>
+      );
+    })}
+  </section>
+
+  <footer slot="footer">
+    Written by <a class="inline-link" href="/about">{AUTHOR.name}</a> &middot;{" "}
+    <a class="inline-link" href="/rss.xml">RSS Feed</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">dadstrengthdaily.com</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+  </footer>
+</BaseLayout>
+
+<style>
+  .post-list {
+    display: grid;
+    gap: 16px;
+  }
+  .post-card {
+    display: block;
+    text-decoration: none;
+    margin-bottom: 0;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .post-card:hover {
+    border-color: var(--accent);
+    background: rgba(18, 27, 43, 0.96);
+  }
+  .post-card-meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .post-card-meta .eyebrow { margin-bottom: 0; }
+  .post-date {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .post-card h2 {
+    margin: 4px 0 8px;
+    font-size: 1.32rem;
+    color: var(--text);
+  }
+  .read-more {
+    display: inline-block;
+    margin-top: 14px;
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: var(--accent);
+  }
+</style>
