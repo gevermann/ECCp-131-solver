@@ -3830,6 +3830,104 @@ class EccP131ClusterTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "walk_config mismatch"):
                         w_bad.run(max_batches=1)
 
+    def test_async_audit_reservoir_multi_worker_and_bernoulli_sampling(self):
+        """Verify multi-worker Algorithm-R audit reservoir never 503-blocks high-rate
+        untrusted uploads, guarantees first-batch auditing when audit_samples_untrusted=0,
+        and scales Bernoulli sampling cleanly by DP count rather than batch count."""
+        import secrets
+
+        # 1. Direct _AsyncAuditReservoir invariants (FIFO below cap, replacement at cap, clean close)
+        rng = secrets.SystemRandom()
+        resv = c131._AsyncAuditReservoir(capacity=3, rng=rng)
+        self.assertTrue(resv.enqueue(("a", 1)))
+        self.assertTrue(resv.enqueue(("b", 2)))
+        self.assertTrue(resv.enqueue(("c", 3)))
+        self.assertEqual(resv.stats(), (3, 0, 0))
+        # Overflow triggers reservoir replacement without raising or blocking
+        for i in range(25):
+            resv.enqueue(("extra", i))
+        q_len, active_n, repl_n = resv.stats()
+        self.assertEqual(q_len, 3)
+        self.assertEqual(active_n, 0)
+        self.assertEqual(repl_n, 25)
+        popped = []
+        for _ in range(3):
+            it = resv.pop()
+            self.assertIsNotNone(it)
+            popped.append(it)
+            resv.task_done()
+        self.assertEqual(len(popped), 3)
+        resv.join()
+        resv.close()
+        self.assertIsNone(resv.pop())
+        self.assertFalse(resv.enqueue(("after_close", 0)))
+
+        # 2. Validation of invalid audit_workers values
+        w = 6
+        tbl = s131.build_eccp131_table()
+        with tempfile.TemporaryDirectory(prefix="eccp131_resv_") as td:
+            td_p = Path(td)
+            for bad_aw in (0, -1, 65, True, "4"):
+                with self.assertRaises(ValueError):
+                    c131.CoordinatorState(
+                        td_p / "bad_aw", w=w, auth_token="t", allow_public_workers=True, audit_workers=bad_aw
+                    )
+
+            # 3. End-to-end CoordinatorState with 4 audit workers, tiny cap=2 reservoir,
+            #    audit_samples_untrusted=0, audit_rate_untrusted=0.05, sync_audit_max_steps=0
+            with c131.CoordinatorState(
+                td_p / "coord_resv",
+                w=w,
+                auth_token="fleet-r",
+                allow_public_workers=True,
+                default_lease_seeds=500,
+                max_lease_seeds=1000,
+                audit_samples_untrusted=0,
+                audit_rate_untrusted=0.05,
+                sync_audit_max_steps=0,
+                async_audit_queue_max=2,
+                audit_workers=4,
+            ) as coord:
+                st0 = coord.get_status()
+                self.assertEqual(st0["audit_workers"], 4)
+                self.assertEqual(st0["async_audits_queued"], 0)
+                self.assertEqual(st0["async_audits_active"], 0)
+
+                # 3a. Brand-new cheater submitting forged DP on batch #1 MUST be caught even with
+                #     audit_samples_untrusted=0 (guaranteed first-batch audit!)
+                l_bad = coord.acquire_lease("cheater-b1", requested_seeds=200)["lease"]
+                dp_good = _find_first_real_dp(l_bad["seed_lo"], tbl, w=w)
+                dp_forged = dict(dp_good)
+                dp_forged["steps"] = dp_good["steps"] + 1  # valid curve point & mask, wrong walk steps
+                coord.submit_dpbin(
+                    l_bad["lease_id"], l_bad["lease_token"], 1, c131.pack_dpbin_record(dp_forged), steps_delta=10
+                )
+                coord.flush_background_tasks()
+                self.assertEqual(coord.total_audits_failed, 1)
+                self.assertTrue(coord.workers["public:cheater-b1"]["banned"])
+                self.assertEqual(coord.store.active_records, 0)
+
+                # 3b. Burst of 120 honest single-DP batches > async_audit_queue_max=2 MUST never raise 503
+                #     AND Bernoulli sampling audits ~5% (far fewer than 120, unlike math.ceil!)
+                l_ok = coord.acquire_lease("honest-burst", requested_seeds=200)["lease"]
+                for seq in range(1, 121):
+                    dp_i = _find_first_real_dp(l_ok["seed_lo"] + seq - 1, tbl, w=w)
+                    res = coord.submit_dpbin(
+                        l_ok["lease_id"],
+                        l_ok["lease_token"],
+                        seq,
+                        c131.pack_dpbin_record(dp_i),
+                        steps_delta=dp_i["steps"],
+                    )
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["accepted"], 1)
+                coord.flush_background_tasks()
+                self.assertEqual(coord.store.active_records, 120)
+                self.assertEqual(coord.total_audits_failed, 1)
+                # Batch #1 guaranteed audit + Bernoulli(0.05) over 119 batches (~7 expected, < 50 with overwhelming prob)
+                self.assertGreaterEqual(coord.total_audits_passed, 1)
+                self.assertLess(coord.total_audits_passed, 50)
+
 
 if __name__ == "__main__":
     unittest.main()
