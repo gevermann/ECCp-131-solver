@@ -34,6 +34,7 @@ import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -89,6 +90,7 @@ from eccp131_solver import (
 
 RADIX_SHARDS = 256
 RADIX_ENTRY_STRUCT = struct.Struct("<QQ")  # (key_lo, (key_hi16 << 48) | rec_id48), 16 B
+REC_ID48_MASK = (1 << 48) - 1              # Full 48-bit bitmask for unpacking rec_id from key_hi_rec
 MAX_REC_ID48 = (1 << 48) - 2               # 0xFFFF_FFFF_FFFF reserved as empty cache sentinel
 MAX_STEPS_DELTA = 1 << 50                  # Upper bound on per-request steps_delta telemetry
 _LEASE_ID_CHARS = frozenset("0123456789abcdefABCDEF_-")
@@ -515,6 +517,31 @@ def _radix_collision_worker(
             work_q.task_done()
 
 
+def _radix_compaction_worker(
+    store_ref: weakref.ReferenceType,
+    wake_ev: threading.Event,
+    cancel_flag: ctypes.c_int,
+) -> None:
+    """Dedicated background shard compaction thread so 2 GB shard sorts/merges/fsyncs
+    run completely outside RadixDpStore._lock and CoordinatorState._lock."""
+    while cancel_flag.value == 0:
+        wake_ev.wait(timeout=1.0)
+        wake_ev.clear()
+        if cancel_flag.value != 0:
+            return
+        store = store_ref()
+        if store is None:
+            return
+        while cancel_flag.value == 0:
+            s_id = store._pop_and_reserve_dirty_compact_shard()
+            if s_id is None:
+                break
+            try:
+                store._compact_one_shard_lockfree(s_id, wait_if_busy=False, already_reserved=True, force=False)
+            except Exception:
+                break
+
+
 class RadixDpStore:
     """Disk-backed lossless .dpbin archive + 256-shard C11 LSD-radix collision index.
 
@@ -536,7 +563,7 @@ class RadixDpStore:
         max_steps: int | None = None,
         hot_cache_slots: int = 1 << 20,
         shard_scan_delta_threshold: int = 4096,
-        immediate_small_shard_max_entries: int = 65536,
+        immediate_small_shard_max_entries: int = 64,
         fsync_archive: bool = True,
         start_overrides: dict | None = None,
         on_forged_record=None,
@@ -584,6 +611,11 @@ class RadixDpStore:
         self._cancel_flag = ctypes.c_int(0)
         self._collision_q: queue.Queue = queue.Queue()
         self._collision_thread: threading.Thread | None = None
+        self._compaction_event = threading.Event()
+        self._dirty_compact_shards: set[int] = set()
+        self._compacting_shards: set[int] = set()
+        self._compacting_cond = threading.Condition(self._lock)
+        self._compaction_thread: threading.Thread | None = None
         self._lock_fh = open(self._lock_path, "a+b", buffering=0)
         self._win_locked = False
         self._registered_dir = False
@@ -635,6 +667,7 @@ class RadixDpStore:
 
             cf = self._cancel_flag
             cq = self._collision_q
+            cev = self._compaction_event
             thr = threading.Thread(
                 target=_radix_collision_worker,
                 args=(weakref.ref(self), cq, cf),
@@ -644,12 +677,29 @@ class RadixDpStore:
             thr.start()
             self._collision_thread = thr
 
-            def _cleanup_thread(q_obj: queue.Queue, c_flag: ctypes.c_int, t_obj: threading.Thread):
+            cthr = threading.Thread(
+                target=_radix_compaction_worker,
+                args=(weakref.ref(self), cev, cf),
+                name="RadixDpStore-CompactionWorker",
+                daemon=True,
+            )
+            cthr.start()
+            self._compaction_thread = cthr
+
+            def _cleanup_threads(
+                q_obj: queue.Queue,
+                ev_obj: threading.Event,
+                c_flag: ctypes.c_int,
+                t_col: threading.Thread,
+                t_cmp: threading.Thread,
+            ):
                 c_flag.value = 1
                 q_obj.put(None)
-                t_obj.join(timeout=2.0)
+                ev_obj.set()
+                t_col.join(timeout=2.0)
+                t_cmp.join(timeout=2.0)
 
-            self._finalizer = weakref.finalize(self, _cleanup_thread, cq, cf, thr)
+            self._finalizer = weakref.finalize(self, _cleanup_threads, cq, cev, cf, thr, cthr)
         except BaseException:
             self.close()
             raise
@@ -924,6 +974,13 @@ class RadixDpStore:
         self.total_records = valid_recs
         self._load_tombstones_unlocked(valid_recs)
 
+        # Sweep any orphaned lock-free compaction temp files left by a prior SIGKILL/crash
+        for stale_cmp in self.shards_dir.glob(".shard_*.cmp.*"):
+            try:
+                stale_cmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         # Inspect index_meta.json and shard files; rebuild cleanly from archive.dpbin on any mismatch
         need_full_rebuild = True
         indexed_recs = 0
@@ -949,14 +1006,43 @@ class RadixDpStore:
                         tomb_lt_ir = sum(1 for r in self._tombstoned_rids if r < ir)
                         if 0 <= ct <= tomb_lt_ir and (sum(sc) + ct) == ir:
                             sizes_match = True
+                            tail_truncs: list[tuple[Path, int]] = []
+                            entry_sz = RADIX_ENTRY_STRUCT.size
                             for s_id in range(RADIX_SHARDS):
                                 p_s = self._shard_path(s_id)
                                 actual_sz = p_s.stat().st_size if p_s.exists() else 0
-                                exp_sz = sc[s_id] * RADIX_ENTRY_STRUCT.size
-                                if actual_sz != exp_sz or not (0 <= sp[s_id] <= sc[s_id]):
+                                exp_sz = sc[s_id] * entry_sz
+                                if not (0 <= sp[s_id] <= sc[s_id]):
                                     sizes_match = False
                                     break
+                                if actual_sz == exp_sz:
+                                    continue
+                                # Safe recovery for crash between shard append and index_meta save:
+                                # only allow truncation when every trailing entry has rec_id >= ir.
+                                if actual_sz > exp_sz and ((actual_sz - exp_sz) % entry_sz) == 0:
+                                    extra_bytes = actual_sz - exp_sz
+                                    all_post_ir = True
+                                    with open(p_s, "rb") as sfh_chk:
+                                        sfh_chk.seek(exp_sz)
+                                        tail_raw = sfh_chk.read(extra_bytes)
+                                    if len(tail_raw) != extra_bytes:
+                                        all_post_ir = False
+                                    else:
+                                        for off_t in range(0, extra_bytes, entry_sz):
+                                            _, hi_rec = RADIX_ENTRY_STRUCT.unpack_from(tail_raw, off_t)
+                                            if (hi_rec & REC_ID48_MASK) < ir:
+                                                all_post_ir = False
+                                                break
+                                    if all_post_ir:
+                                        tail_truncs.append((p_s, exp_sz))
+                                        continue
+                                sizes_match = False
+                                break
                             if sizes_match:
+                                for p_trunc, trunc_sz in tail_truncs:
+                                    with open(p_trunc, "r+b") as tfh_t:
+                                        tfh_t.truncate(trunc_sz)
+                                        os.fsync(tfh_t.fileno())
                                 self.shard_counts = list(sc)
                                 self.shard_sorted_prefixes = list(sp)
                                 self._compacted_tombstones = ct
@@ -1074,7 +1160,12 @@ class RadixDpStore:
 
         if (need_full_rebuild or indexed_recs < valid_recs) and self.solution is None:
             for s_id in range(RADIX_SHARDS):
-                if self.shard_counts[s_id] > self.shard_sorted_prefixes[s_id] and self.shard_counts[s_id] > 1:
+                s_total = self.shard_counts[s_id]
+                s_sorted = self.shard_sorted_prefixes[s_id]
+                s_delta = s_total - s_sorted
+                if s_delta <= 0 or s_total <= 1:
+                    continue
+                if need_full_rebuild or s_delta >= self._shard_compaction_threshold(s_id, s_sorted):
                     recovered_pairs.extend(self._scan_shard_unlocked(s_id))
 
         reg_batch = None
@@ -1294,14 +1385,12 @@ class RadixDpStore:
                 # open an independent read-only handle so background collision reads never
                 # race with concurrent appends on _archive_fh.
                 fd = os.open(str(self.archive_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
-            already_pruned = set(self._tombstoned_rids)
 
-        forged_found: list[int] = []
         dups_found: list[int] = []
         solved_tuple: tuple[int, int, dict, int, dict] | None = None
         aborted = False
         try:
-            # Build connected components BEFORE filtering already_pruned so a pruned
+            # Build connected components BEFORE filtering tombstones so a pruned
             # star-anchor record never severs transitive closure between genuine records!
             adj: dict[int, list[int]] = {}
             for rid_a, rid_b in pairs:
@@ -1327,7 +1416,12 @@ class RadixDpStore:
                         if nxt not in visited:
                             visited.add(nxt)
                             stack.append(nxt)
-                comp = sorted(r for r in comp_raw if r not in already_pruned)
+                # Filter against live _tombstoned_rids without cloning the full set under lock
+                with self._lock:
+                    if self._closed:
+                        aborted = True
+                        break
+                    comp = sorted(r for r in comp_raw if r not in self._tombstoned_rids)
                 if len(comp) < 2:
                     continue
 
@@ -1336,6 +1430,7 @@ class RadixDpStore:
                     dp = self._read_dp_by_rec_id_pread(fd, rid)
                     by_x.setdefault(dp["x"], []).append((rid, dp))
 
+                comp_forged: list[int] = []
                 for x_recs in by_x.values():
                     if cancel_flag.value != 0:
                         aborted = True
@@ -1355,11 +1450,24 @@ class RadixDpStore:
                     if len(unique_walks) < 2:
                         continue
 
+                    # Replay shorter walks first so forged pairs fail fast and skip long replays
+                    unique_walks.sort(key=lambda pair_item: (int(pair_item[1]["steps"]), int(pair_item[0])))
+
                     valid_replays: list[tuple[int, dict, int, int]] = []
-                    for rid, dp in unique_walks:
+                    n_walks = len(unique_walks)
+                    for w_idx, (rid, dp) in enumerate(unique_walks):
                         if cancel_flag.value != 0:
                             aborted = True
                             break
+                        # Re-check live tombstones right before each potentially long CPU replay
+                        with self._lock:
+                            if self._closed:
+                                aborted = True
+                                break
+                            if rid in self._tombstoned_rids:
+                                if len(valid_replays) + (n_walks - w_idx - 1) < 2:
+                                    break
+                                continue
                         ov = self.start_overrides.get(dp["t"]) if self.start_overrides else None
                         rc, rep = audit_or_replay_dp_walk(
                             dp["t"],
@@ -1376,7 +1484,11 @@ class RadixDpStore:
                             aborted = True
                             break
                         if rc != 0 or rep is None or (rep[0], rep[1]) != (dp["x"], dp["y"]):
-                            forged_found.append(rid)
+                            comp_forged.append(rid)
+                            # If fewer than 2 valid walks can possibly remain in this collision group,
+                            # stop replaying remaining long walks immediately!
+                            if len(valid_replays) + (n_walks - w_idx - 1) < 2:
+                                break
                             continue
                         valid_replays.append((rid, dp, rep[2], rep[3]))
                     if aborted:
@@ -1392,6 +1504,22 @@ class RadixDpStore:
                             if ECCP131_CURVE.mul(cand_sol, ECCP131_P_POINT) == self.q_point:
                                 solved_tuple = (cand_sol, rid1, dp1, rid2, dp2)
                                 break
+
+                # Flush forged records & ban callback immediately per component so a multi-pair
+                # attack batch bans and tombstones the attacker before component #2 even starts!
+                if comp_forged:
+                    with self._lock:
+                        if not self._closed:
+                            new_comp_forged = self._append_tombstones_unlocked(comp_forged)
+                            self.forged_records_pruned += len(new_comp_forged)
+                        else:
+                            new_comp_forged = []
+                    if new_comp_forged and self._on_forged_record is not None:
+                        for bad_rid in new_comp_forged:
+                            try:
+                                self._on_forged_record(bad_rid)
+                            except Exception:
+                                pass
                 if aborted:
                     break
         finally:
@@ -1408,11 +1536,6 @@ class RadixDpStore:
                 self.duplicate_records_pruned += len(new_dups)
             else:
                 new_dups = []
-            if forged_found:
-                new_forged = self._append_tombstones_unlocked(forged_found)
-                self.forged_records_pruned += len(new_forged)
-            else:
-                new_forged = []
             if solved_tuple is not None and self.solution is None:
                 self._record_solution_unlocked(*solved_tuple)
             if not aborted and cancel_flag.value == 0:
@@ -1424,31 +1547,44 @@ class RadixDpStore:
                 self._on_duplicate_records(list(new_dups))
             except Exception:
                 pass
-        if new_forged and self._on_forged_record is not None:
-            for bad_rid in new_forged:
-                try:
-                    self._on_forged_record(bad_rid)
-                except Exception:
-                    pass
 
     def flush_collisions(self) -> int | None:
         """Wait (without holding store locks) for all queued background collision replays."""
         self._collision_q.join()
         return self.solution
 
-    def mark_records_for_pruning(self, rec_ids) -> None:
+    def mark_records_for_pruning(self, rec_ids) -> list[int]:
         with self._lock:
             if self._closed:
-                return
+                return []
             added = self._append_tombstones_unlocked(rec_ids)
             self.forged_records_pruned += len(added)
+            return added
 
-    def _filter_pruned_entries_c11_unlocked(
-        self, entries_arr, total_n: int, sorted_pref: int
+    def _shard_compaction_threshold(self, shard_id: int, sorted_pref: int) -> int:
+        """Staggered per-shard geometric compaction threshold spreading 256 shards across
+        [1/10 .. 1/6] so late-campaign compactions never fire in a correlated 256-shard herd."""
+        return max(self.shard_scan_delta_threshold, sorted_pref // (6 + (shard_id % 5)))
+
+    def _pop_and_reserve_dirty_compact_shard(self) -> int | None:
+        """Atomically pop a dirty shard and mark it in _compacting_shards under a single lock
+        so flush_compactions() / scan_dirty_shards() never observe a pop->reserve TOCTOU gap."""
+        with self._lock:
+            if self._closed or not self._dirty_compact_shards:
+                return None
+            for s_id in sorted(self._dirty_compact_shards):
+                if s_id not in self._compacting_shards:
+                    self._dirty_compact_shards.discard(s_id)
+                    self._compacting_shards.add(s_id)
+                    return s_id
+            return None
+
+    def _filter_pruned_entries_c11_set(
+        self, entries_arr, total_n: int, sorted_pref: int, pruned_set: set[int]
     ) -> tuple[int, int, list[int]]:
-        if not self._pruned_rids or total_n <= 0:
+        if not pruned_set or total_n <= 0:
             return total_n, sorted_pref, []
-        sorted_pruned = sorted(self._pruned_rids)
+        sorted_pruned = sorted(pruned_set)
         n_p = len(sorted_pruned)
         pruned_c = (ctypes.c_uint64 * n_p)(*sorted_pruned)
         out_kept = ctypes.c_size_t(0)
@@ -1470,12 +1606,53 @@ class RadixDpStore:
         rem_list = [int(out_rem[i]) for i in range(min(removed, n_p))]
         return int(out_kept.value), int(out_sp.value), rem_list
 
+    def _filter_pruned_entries_c11_unlocked(
+        self, entries_arr, total_n: int, sorted_pref: int
+    ) -> tuple[int, int, list[int]]:
+        return self._filter_pruned_entries_c11_set(entries_arr, total_n, sorted_pref, self._pruned_rids)
+
+    def _shard_id_for_x(self, x: int) -> int:
+        """Compute the exact C11 shard_id (0..255) matching eccp131_verify_dpbin_batch."""
+        xm = solver_mod._to_mont(x)
+        shifted = xm >> self.w
+        klo = shifted & 0xFFFFFFFFFFFFFFFF
+        khi = (shifted >> 64) & 0xFFFF
+        mix = ((klo ^ (khi << 32)) * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        return (mix >> 56) & 0xFF
+
+    def _shards_for_pruned_rids_unlocked(self) -> list[int]:
+        """Map uncompacted _pruned_rids directly to their exact shard_id(s) via 52 B archive
+        reads so a single tombstone never forces reading all 256 shards (520 GB)."""
+        if not self._pruned_rids:
+            return []
+        if self._archive_fh is None or len(self._pruned_rids) >= 2048:
+            return list(range(RADIX_SHARDS))
+        fd = self._archive_fh.fileno()
+        hdr_sz = _DPBIN_HDR_STRUCT.size
+        rec_sz = _DPBIN_REC_STRUCT.size
+        target_shards: set[int] = set()
+        try:
+            for rid in self._pruned_rids:
+                if rid < 0 or rid >= self.total_records:
+                    continue
+                raw = _pread_exact(fd, rec_sz, hdr_sz + rid * rec_sz)
+                ok_u, dp_u = unpack_dpbin_record(raw)
+                if not ok_u or dp_u is None:
+                    return list(range(RADIX_SHARDS))
+                s_id = self._shard_id_for_x(dp_u["x"])
+                target_shards.add(s_id)
+                if len(target_shards) >= RADIX_SHARDS:
+                    return list(range(RADIX_SHARDS))
+        except OSError:
+            return list(range(RADIX_SHARDS))
+        return sorted(target_shards)
+
     def _compact_pruned_from_all_shards_unlocked(self) -> bool:
         if not self._pruned_rids:
             return False
         entry_sz = RADIX_ENTRY_STRUCT.size
         any_changed = False
-        for s_id in range(RADIX_SHARDS):
+        for s_id in self._shards_for_pruned_rids_unlocked():
             total_n = self.shard_counts[s_id]
             if total_n <= 0:
                 continue
@@ -1543,7 +1720,7 @@ class RadixDpStore:
 
         out_uniq = ctypes.c_size_t(0)
         out_min_new = ctypes.c_uint64(0)
-        max_pairs = max(64, (total_n - sorted_pref) * 2)
+        max_pairs = min(65536, max(64, (total_n - sorted_pref) * 2))
         pairs_arr = (CollisionPair131 * max_pairs)()
 
         found = int(self.lib.eccp131_sort_and_scan_shard(
@@ -1584,35 +1761,264 @@ class RadixDpStore:
             return [(int(pairs_arr[i].rec_id_a), int(pairs_arr[i].rec_id_b)) for i in range(found)]
         return []
 
-    def scan_dirty_shards(self, force: bool = True, wait_collisions: bool = True) -> int | None:
-        """Compact, deduplicate, and collision-scan dirty radix shards on disk."""
-        queued_pairs: list[tuple[int, int]] = []
+    def _compact_one_shard_lockfree(
+        self,
+        shard_id: int,
+        wait_if_busy: bool = False,
+        already_reserved: bool = False,
+        force: bool = True,
+    ) -> bool:
+        """Compact one shard with read/sort/merge/fsync completely OUTSIDE self._lock.
+
+        Step 1 (<1 ms under lock): reserve shard_id & snapshot immutable prefix [0..snap_n).
+        Step 2 (lock-free): read [0..snap_n), C11 filter + radix sort/merge + scan, write tmp+fsync.
+        Step 3 (<1 ms under lock): append any concurrent tail [snap_n..cur_n), atomically swap shard,
+            register collision pairs and persist index_meta.json together (zero silent solution loss!).
+        """
+        entry_sz = RADIX_ENTRY_STRUCT.size
+        reserved = already_reserved
+        tmp_path: str | None = None
         reg_batch = None
+        try:
+            with self._lock:
+                if not reserved:
+                    while shard_id in self._compacting_shards and not self._closed:
+                        if not wait_if_busy:
+                            return False
+                        self._compacting_cond.wait(timeout=0.5)
+                    if self._closed or self._cancel_flag.value != 0:
+                        return False
+                    self._compacting_shards.add(shard_id)
+                    reserved = True
+                elif self._closed or self._cancel_flag.value != 0:
+                    return False
+
+                snap_n = self.shard_counts[shard_id]
+                snap_sorted = self.shard_sorted_prefixes[shard_id]
+                snap_delta = snap_n - snap_sorted
+                if snap_n <= 1 or snap_sorted >= snap_n:
+                    if snap_sorted != snap_n:
+                        self.shard_sorted_prefixes[shard_id] = snap_n
+                        self._save_index_meta_unlocked()
+                    return False
+                if not force:
+                    thresh = self._shard_compaction_threshold(shard_id, snap_sorted)
+                    small_imm = (
+                        self.immediate_small_shard_max_entries > 0
+                        and snap_n <= self.immediate_small_shard_max_entries
+                        and snap_delta > 0
+                    )
+                    if snap_delta < thresh and not small_imm:
+                        return False
+                snap_pruned = set(self._pruned_rids)
+                s_path = self._shard_path(shard_id)
+
+            if self._cancel_flag.value != 0:
+                return False
+
+            # Step 2: lock-free read of immutable prefix [0..snap_n * 16), C11 sort/scan, tmp write
+            raw = bytearray(snap_n * entry_sz)
+            with open(s_path, "rb") as sfh:
+                got = _read_into_exact(sfh, raw)
+            if got != snap_n * entry_sz:
+                raise RuntimeError(f"Shard {s_path} byte size mismatch ({got} != {snap_n * entry_sz})")
+            if self._cancel_flag.value != 0:
+                return False
+            entries_arr = (RadixEntry131 * snap_n).from_buffer(raw)
+
+            removed_rids: list[int] = []
+            removed_cnt = 0
+            work_n = snap_n
+            work_sorted = snap_sorted
+            if snap_pruned:
+                kept, new_sp, removed_rids = self._filter_pruned_entries_c11_set(
+                    entries_arr, work_n, work_sorted, snap_pruned
+                )
+                removed_cnt = work_n - kept
+                work_n = kept
+                work_sorted = new_sp
+
+            if self._cancel_flag.value != 0:
+                return False
+
+            pairs: list[tuple[int, int]] = []
+            dedup_dropped = 0
+            if work_n > 1 and work_sorted < work_n:
+                out_uniq = ctypes.c_size_t(0)
+                out_min_new = ctypes.c_uint64(0)
+                max_pairs = min(65536, max(64, (work_n - work_sorted) * 2))
+                pairs_arr = (CollisionPair131 * max_pairs)()
+                found = int(self.lib.eccp131_sort_and_scan_shard(
+                    entries_arr,
+                    work_n,
+                    work_sorted,
+                    ctypes.byref(out_uniq),
+                    ctypes.byref(out_min_new),
+                    pairs_arr,
+                    max_pairs,
+                ))
+                if found < 0:
+                    raise RuntimeError(f"eccp131_sort_and_scan_shard failed on shard {shard_id}")
+                uniq_n = int(out_uniq.value)
+                if found > max_pairs:
+                    pairs_arr = (CollisionPair131 * found)()
+                    found2 = int(self.lib.eccp131_rescan_sorted_shard(
+                        entries_arr,
+                        uniq_n,
+                        out_min_new.value,
+                        pairs_arr,
+                        found,
+                    ))
+                    if found2 < 0 or found2 > found:
+                        raise RuntimeError(f"eccp131_rescan_sorted_shard failed on shard {shard_id}")
+                    found = found2
+                dedup_dropped = work_n - uniq_n
+                if found > 0:
+                    pairs = [(int(pairs_arr[i].rec_id_a), int(pairs_arr[i].rec_id_b)) for i in range(found)]
+            else:
+                uniq_n = work_n
+
+            if self._cancel_flag.value != 0:
+                return False
+
+            # Write compacted prefix to temp file + fsync completely outside self._lock (cross-platform safe)
+            fd_t, tmp_path = tempfile.mkstemp(prefix=f".{s_path.name}.cmp.", dir=str(self.shards_dir))
+            fd_owned = False
+            try:
+                if hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(fd_t, 0o600)
+                    except OSError:
+                        pass
+                tfh = os.fdopen(fd_t, "wb", buffering=0)
+                fd_owned = True
+                with tfh:
+                    if uniq_n > 0:
+                        _write_all_unbuffered(tfh, memoryview(raw)[:uniq_n * entry_sz])
+                    os.fsync(tfh.fileno())
+            except BaseException:
+                if not fd_owned:
+                    try:
+                        os.close(fd_t)
+                    except OSError:
+                        pass
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    tmp_path = None
+                raise
+
+            # Step 3 (<1 ms under lock): carry forward concurrent tail, swap atomically, register pairs + meta
+            with self._lock:
+                if self._closed or self._cancel_flag.value != 0:
+                    return False
+                cur_n = self.shard_counts[shard_id]
+                tail_n = max(0, cur_n - snap_n)
+                if tail_n > 0:
+                    tail_buf = bytearray(tail_n * entry_sz)
+                    with open(s_path, "rb") as sfh_tail:
+                        sfh_tail.seek(snap_n * entry_sz)
+                        got_t = _read_into_exact(sfh_tail, tail_buf)
+                    if got_t != tail_n * entry_sz:
+                        raise RuntimeError(f"Shard {s_path} tail read mismatch ({got_t} != {tail_n * entry_sz})")
+                    with open(tmp_path, "r+b", buffering=0) as tfh_tail:
+                        tfh_tail.seek(0, os.SEEK_END)
+                        _write_all_unbuffered(tfh_tail, tail_buf)
+                        os.fsync(tfh_tail.fileno())
+                os.replace(tmp_path, s_path)
+                tmp_path = None
+                _fsync_parent_dir(s_path)
+                new_total = uniq_n + tail_n
+                self.shard_counts[shard_id] = new_total
+                self.shard_sorted_prefixes[shard_id] = uniq_n
+                self._compacted_tombstones += removed_cnt + dedup_dropped
+                if removed_rids:
+                    self._pruned_rids.difference_update(removed_rids)
+                # Clear stale re-enqueue triggered while Step 2 ran unless tail_n itself meets threshold
+                new_thresh = self._shard_compaction_threshold(shard_id, uniq_n)
+                tail_small_imm = (
+                    self.immediate_small_shard_max_entries > 0
+                    and new_total <= self.immediate_small_shard_max_entries
+                    and tail_n > 0
+                    and new_total > 1
+                )
+                if tail_n < new_thresh and not tail_small_imm:
+                    self._dirty_compact_shards.discard(shard_id)
+                if pairs:
+                    reg_batch = self._register_collision_batch_unlocked(pairs)
+                self._save_index_meta_unlocked()
+
+            # Enqueue registered collision batch BEFORE releasing _compacting_shards reservation
+            # so flush_compactions() / scan_dirty_shards(wait_collisions=True) never miss it!
+            if reg_batch is not None:
+                self._collision_q.put(reg_batch)
+                reg_batch = None
+            return True
+        finally:
+            if reg_batch is not None:
+                self._collision_q.put(reg_batch)
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            if reserved:
+                with self._lock:
+                    self._compacting_shards.discard(shard_id)
+                    self._compacting_cond.notify_all()
+
+    def flush_compactions(self) -> None:
+        """Drain any queued asynchronous shard compactions cleanly."""
+        while True:
+            s_id: int | None = None
+            with self._lock:
+                if self._closed or self._cancel_flag.value != 0:
+                    return
+                for cand in sorted(self._dirty_compact_shards):
+                    if cand not in self._compacting_shards:
+                        self._dirty_compact_shards.discard(cand)
+                        self._compacting_shards.add(cand)
+                        s_id = cand
+                        break
+                if s_id is None:
+                    if self._compacting_shards:
+                        self._compacting_cond.wait(timeout=0.5)
+                        continue
+                    return
+            self._compact_one_shard_lockfree(s_id, wait_if_busy=True, already_reserved=True, force=False)
+
+    def scan_dirty_shards(self, force: bool = True, wait_collisions: bool = True) -> int | None:
+        """Compact, deduplicate, and collision-scan dirty radix shards on disk (lock-free sort/fsync)."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("RadixDpStore is closed")
-            any_scanned = False
+            to_scan: list[int] = []
             for s_id in range(RADIX_SHARDS):
                 delta = self.shard_counts[s_id] - self.shard_sorted_prefixes[s_id]
                 if delta <= 0:
                     continue
-                thresh = max(self.shard_scan_delta_threshold, self.shard_sorted_prefixes[s_id] // 8)
+                thresh = self._shard_compaction_threshold(s_id, self.shard_sorted_prefixes[s_id])
                 if force or delta >= thresh:
-                    queued_pairs.extend(self._scan_shard_unlocked(s_id))
-                    any_scanned = True
-            if self._pruned_rids:
-                if self._compact_pruned_from_all_shards_unlocked():
-                    any_scanned = True
-            if queued_pairs:
-                reg_batch = self._register_collision_batch_unlocked(queued_pairs)
-            if any_scanned or reg_batch is not None:
-                self._save_index_meta_unlocked()
+                    to_scan.append(s_id)
 
-        if reg_batch is not None:
-            self._collision_q.put(reg_batch)
+        for s_id in to_scan:
+            self._compact_one_shard_lockfree(s_id, wait_if_busy=True)
+
+        with self._lock:
+            if not self._closed:
+                while self._compacting_shards and not self._closed:
+                    self._compacting_cond.wait(timeout=0.5)
+                if not self._closed and self._pruned_rids:
+                    if self._compact_pruned_from_all_shards_unlocked():
+                        self._save_index_meta_unlocked()
+
         if wait_collisions:
             self.flush_collisions()
             with self._lock:
+                while self._compacting_shards and not self._closed:
+                    self._compacting_cond.wait(timeout=0.5)
                 if not self._closed and self._pruned_rids:
                     if self._compact_pruned_from_all_shards_unlocked():
                         self._save_index_meta_unlocked()
@@ -1716,25 +2122,34 @@ class RadixDpStore:
             if hot_pairs:
                 queued_pairs.extend(hot_pairs)
 
+            wake_compactor = False
             for s_id in touched:
                 s_total = self.shard_counts[s_id]
                 s_sorted = self.shard_sorted_prefixes[s_id]
                 s_delta = s_total - s_sorted
-                # Geometric LSM compaction threshold bounds total campaign I/O to O(N log N)
-                compaction_thresh = max(self.shard_scan_delta_threshold, s_sorted // 8)
+                # Staggered geometric LSM compaction scheduled asynchronously outside locks
+                compaction_thresh = self._shard_compaction_threshold(s_id, s_sorted)
                 if s_delta >= compaction_thresh or (
-                    s_total <= self.immediate_small_shard_max_entries and s_delta > 0 and s_total > 1
+                    self.immediate_small_shard_max_entries > 0
+                    and s_total <= self.immediate_small_shard_max_entries
+                    and s_delta > 0
+                    and s_total > 1
                 ):
-                    queued_pairs.extend(self._scan_shard_unlocked(s_id))
+                    self._dirty_compact_shards.add(s_id)
+                    wake_compactor = True
 
             if queued_pairs:
                 reg_batch = self._register_collision_batch_unlocked(queued_pairs)
             self._save_index_meta_unlocked()
             total_now = self.total_records
 
+        if wake_compactor:
+            self._compaction_event.set()
         if reg_batch is not None:
             self._collision_q.put(reg_batch)
         if wait_collisions:
+            if wake_compactor:
+                self.flush_compactions()
             self.flush_collisions()
 
         return {
@@ -1748,6 +2163,12 @@ class RadixDpStore:
 
     def close(self) -> None:
         self._cancel_flag.value = 1
+        self._compaction_event.set()
+        cthr = self._compaction_thread
+        if cthr is not None:
+            if threading.current_thread() is not cthr:
+                cthr.join(timeout=5.0)
+            self._compaction_thread = None
         thr = self._collision_thread
         if thr is not None:
             self._collision_q.put(None)
@@ -1762,6 +2183,7 @@ class RadixDpStore:
             if self._closed:
                 return
             self._closed = True
+            self._compacting_cond.notify_all()
             if self._tombstones_fh is not None:
                 try:
                     self._tombstones_fh.flush()
@@ -2038,6 +2460,37 @@ def _sanitize_gpu_info(gpu_info: object) -> dict:
     return out
 
 
+def _coordinator_state_persister(
+    coord_ref: weakref.ReferenceType,
+    wake_ev: threading.Event,
+    stop_ev: threading.Event,
+    cancel_flag: ctypes.c_int,
+    interval_sec: float,
+) -> None:
+    """Background debounced state snapshot persister: encodes JSON under lock at most
+    once per interval_sec and executes atomic write + fsync completely outside self._lock."""
+    last_flush_t = 0.0
+    while cancel_flag.value == 0 and not stop_ev.is_set():
+        wake_ev.wait(timeout=max(0.25, interval_sec))
+        if cancel_flag.value != 0 or stop_ev.is_set():
+            return
+        wake_ev.clear()
+        coord = coord_ref()
+        if coord is None:
+            return
+        if interval_sec > 0.0 and last_flush_t > 0.0:
+            wait_rem = interval_sec - (time.monotonic() - last_flush_t)
+            if wait_rem > 0.0:
+                if stop_ev.wait(timeout=wait_rem) or cancel_flag.value != 0:
+                    return
+                wake_ev.clear()
+        try:
+            if coord._flush_dirty_state_snapshot():
+                last_flush_t = time.monotonic()
+        except Exception:
+            pass
+
+
 class CoordinatorState:
     """Thread-safe campaign lease coordinator, two-tier spot-audit verifier, and RadixDpStore owner."""
 
@@ -2053,7 +2506,7 @@ class CoordinatorState:
         base_seed: int = 1,
         default_lease_seeds: int = 1 << 22,
         max_lease_seeds: int = 1 << 26,
-        max_untrusted_lease_seeds: int = 1 << 22,
+        max_untrusted_lease_seeds: int = 1 << 24,
         lease_ttl_sec: float = 1800.0,
         max_batch_dps: int = 4096,
         max_active_leases_per_public_worker: int = 16,
@@ -2117,6 +2570,7 @@ class CoordinatorState:
 
         self.data_dir = Path(data_dir)
         self.state_path = self.data_dir / "coordinator_state.json"
+        self.state_wal_path = self.data_dir / "state_wal.jsonl"
         self.auth_token = auth_token
         # Strict admin separation: HTTP GET /api/v1/status never reveals solution_hex to worker auth_token
         self.admin_token = admin_token
@@ -2140,10 +2594,25 @@ class CoordinatorState:
         self._sysrand = secrets.SystemRandom()
 
         self._lock = threading.Lock()
+        self._state_write_lock = threading.Lock()
+        self._state_persist_event = threading.Event()
+        self._state_persist_stop_event = threading.Event()
+        self._state_dirty = False
+        self._state_gen = 0
+        self._last_written_gen = 0
+        self._wal_fh = None
+        self._wal_epoch = 0
+        self._state_persist_interval_sec = 5.0
+        self._state_persister_thread: threading.Thread | None = None
+        self._last_reap_monotonic = 0.0
         self._lb_cache_lock = threading.Lock()
         self._lb_cache_monotonic = 0.0
         self._lb_cache_snapshot: dict | None = None
         self._lb_cache_ttl_sec = 2.0
+        self._status_cache_monotonic = 0.0
+        self._status_cache_key: tuple | None = None
+        self._status_cache_snapshot: dict | None = None
+        self._status_version = 0
         self._closed = False
         self._state_loaded = False
         self._cancel_flag = ctypes.c_int(0)
@@ -2200,17 +2669,34 @@ class CoordinatorState:
                 thrs.append(thr)
             self._audit_threads = thrs
 
+            sp_ev = self._state_persist_event
+            sp_stop_ev = self._state_persist_stop_event
+            sp_thr = threading.Thread(
+                target=_coordinator_state_persister,
+                args=(weakref.ref(self), sp_ev, sp_stop_ev, cf, self._state_persist_interval_sec),
+                name="Coordinator-StatePersister",
+                daemon=True,
+            )
+            sp_thr.start()
+            self._state_persister_thread = sp_thr
+
             def _cleanup_audit(
                 q_obj: _AsyncAuditReservoir,
+                ev_obj: threading.Event,
+                stop_ev_obj: threading.Event,
                 c_flag: ctypes.c_int,
                 t_objs: list[threading.Thread],
+                t_sp: threading.Thread,
             ):
                 c_flag.value = 1
                 q_obj.close()
+                stop_ev_obj.set()
+                ev_obj.set()
                 for t_obj in t_objs:
                     t_obj.join(timeout=2.0)
+                t_sp.join(timeout=2.0)
 
-            self._finalizer = weakref.finalize(self, _cleanup_audit, aq, cf, thrs)
+            self._finalizer = weakref.finalize(self, _cleanup_audit, aq, sp_ev, sp_stop_ev, cf, thrs, sp_thr)
         except BaseException:
             self.close()
             raise
@@ -2221,20 +2707,27 @@ class CoordinatorState:
         return q_len + active_n
 
     def flush_background_tasks(self) -> None:
-        """Wait for all queued async walk audits and background collision replays to complete."""
+        """Wait for all queued async walk audits, shard compactions, and collision replays to complete."""
         self._async_audit_q.join()
+        self.store.flush_compactions()
         self.store.flush_collisions()
         self._async_audit_q.join()
 
     def close(self) -> None:
         self._cancel_flag.value = 1
         self._async_audit_q.close()
+        self._state_persist_stop_event.set()
+        self._state_persist_event.set()
         thrs = list(self._audit_threads)
         self._audit_threads = []
         cur_t = threading.current_thread()
         for thr in thrs:
             if cur_t is not thr:
                 thr.join(timeout=5.0)
+        sp_thr = self._state_persister_thread
+        self._state_persister_thread = None
+        if sp_thr is not None and cur_t is not sp_thr:
+            sp_thr.join(timeout=5.0)
         fin = getattr(self, "_finalizer", None)
         if fin is not None and fin.alive:
             fin.detach()
@@ -2242,8 +2735,16 @@ class CoordinatorState:
         with self._lock:
             if not self._closed:
                 self._closed = True
-                if self._state_loaded:
-                    self._persist_state_unlocked()
+                try:
+                    if self._state_loaded:
+                        self._persist_state_unlocked(immediate=True)
+                finally:
+                    if self._wal_fh is not None:
+                        try:
+                            self._wal_fh.close()
+                        except OSError:
+                            pass
+                        self._wal_fh = None
         if self.store is not None:
             self.store.close()
 
@@ -2258,9 +2759,170 @@ class CoordinatorState:
         if self._closed:
             raise RuntimeError("CoordinatorState is closed")
 
+    def _open_wal_unlocked(self) -> None:
+        if self._wal_fh is not None:
+            return
+        fh = open(self.state_wal_path, "a+b", buffering=0)
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+        fh.seek(0, os.SEEK_END)
+        self._wal_fh = fh
+
+    def _append_submit_wal_unlocked(self, ev: dict) -> None:
+        """Append a ~200 B durable JSONL record for a committed submit_dpbin batch so
+        SIGKILL before the 5s debounced coordinator_state.json snapshot never loses
+        untrusted forgery attribution, confirmed cursors, or worker/team credit."""
+        if self._wal_fh is None:
+            self._open_wal_unlocked()
+        line = (json.dumps(ev, separators=(",", ":")) + "\n").encode("utf-8")
+        self._wal_fh.seek(0, os.SEEK_END)
+        pos = self._wal_fh.tell()
+        try:
+            _write_all_unbuffered(self._wal_fh, line)
+            if self.store is not None and self.store.fsync_archive:
+                os.fsync(self._wal_fh.fileno())
+        except BaseException:
+            try:
+                self._wal_fh.truncate(pos)
+                self._wal_fh.seek(pos)
+            except OSError:
+                pass
+            raise
+
+    def _replay_submit_wal_unlocked(self, persisted_gen: int, min_bid: int, max_bid: int) -> int:
+        if not self.state_wal_path.exists():
+            return 0
+        replayed = 0
+        dp_weight_now = 1 << self.store.w
+        try:
+            raw_lines = self.state_wal_path.read_bytes().splitlines()
+        except OSError:
+            return 0
+        for raw_ln in raw_lines:
+            if not raw_ln.strip():
+                continue
+            try:
+                ev = json.loads(raw_ln.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(ev, dict) or ev.get("op") != "submit":
+                continue
+            try:
+                g = int(ev["g"])
+                if g <= persisted_gen:
+                    continue
+                lid = str(ev["lid"])
+                seq = int(ev["seq"])
+                cnt = int(ev["cnt"])
+                raw_cnt = int(ev.get("raw_cnt", cnt))
+                rid = int(ev["rid"])
+                cur_val = int(ev["cur"])
+                sd = int(ev.get("sd", 0))
+                sa = int(ev.get("sa", 0))
+                acc_steps = int(ev.get("st", 0))
+                ts = float(ev.get("t", time.time()))
+                exp_at = float(ev.get("exp", ts + self.lease_ttl_sec))
+                sha = str(ev["sha"])
+                trusted = bool(ev.get("tr", False))
+                wkey = str(ev["wk"])
+                lease_team = ev.get("tm") if isinstance(ev.get("tm"), str) and ev.get("tm") else None
+            except (KeyError, TypeError, ValueError):
+                continue
+            if rid < 0 or cnt < 0 or (rid + cnt) > self.store.total_records:
+                continue
+            info = self.leases.get(lid)
+            if not isinstance(info, dict):
+                continue
+            if seq != int(info.get("last_batch_seq", 0)) + 1:
+                continue
+
+            info["confirmed_cursor"] = cur_val
+            info["last_batch_seq"] = seq
+            info["last_batch_sha256"] = sha
+            info["last_batch_accepted"] = cnt
+            info["dps_accepted"] = int(info.get("dps_accepted", 0)) + cnt
+            info["dps_submitted_raw"] = int(info.get("dps_submitted_raw", info.get("dps_accepted", 0) - cnt)) + raw_cnt
+            info["steps_reported"] = int(info.get("steps_reported", 0)) + sd
+            info["expires_at"] = exp_at
+            info["updated_at"] = ts
+
+            self.total_batches_accepted += 1
+            self.total_steps_reported += sd
+            if sa > 0:
+                self.total_audits_passed += sa
+            if cnt > 0:
+                if not trusted:
+                    self._untrusted_rec_spans.append((rid, rid + cnt, wkey, lid))
+                bid_ev = int(ts // ROLLING_BUCKET_SEC)
+                if min_bid <= bid_ev <= max_bid:
+                    bid_now = self._record_rolling_dp_unlocked(ts, wkey, cnt)
+                else:
+                    bid_now = bid_ev
+                self._dp_rec_spans.append((rid, rid + cnt, wkey, lid, lease_team, bid_now))
+
+            wrec = self.workers.get(wkey)
+            if isinstance(wrec, dict):
+                prev_w_dps = int(wrec.get("dps_accepted", 0))
+                prev_w_steps = self._safe_nonneg_int(
+                    wrec.get("dp_steps_accepted"), prev_w_dps * dp_weight_now
+                )
+                wrec["dps_accepted"] = prev_w_dps + cnt
+                wrec["dp_steps_accepted"] = prev_w_steps + acc_steps
+                wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
+                wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + sd
+                wrec["last_seen"] = max(float(wrec.get("last_seen", 0.0)), ts)
+                if lease_team and cnt > 0:
+                    wrec["team"] = lease_team
+                    tdps = wrec.get("team_dps")
+                    if not isinstance(tdps, dict):
+                        tdps = {}
+                        wrec["team_dps"] = tdps
+                    prev_wt_dps = int(tdps.get(lease_team, 0))
+                    tdps[lease_team] = prev_wt_dps + cnt
+                    tsteps = wrec.get("team_dp_steps")
+                    if not isinstance(tsteps, dict):
+                        tsteps = {}
+                        wrec["team_dp_steps"] = tsteps
+                    prev_wt_steps = self._safe_nonneg_int(
+                        tsteps.get(lease_team), prev_wt_dps * dp_weight_now
+                    )
+                    tsteps[lease_team] = prev_wt_steps + acc_steps
+                    tls = wrec.get("team_last_seen")
+                    if not isinstance(tls, dict):
+                        tls = {}
+                        wrec["team_last_seen"] = tls
+                    tls[lease_team] = max(float(tls.get(lease_team, 0.0)), ts)
+                    t_rec = self.teams.get(lease_team)
+                    if t_rec is None:
+                        self.teams[lease_team] = {
+                            "team": lease_team,
+                            "dps_accepted": cnt,
+                            "dp_steps_accepted": acc_steps,
+                            "batches_accepted": 1,
+                            "last_seen": ts,
+                        }
+                    else:
+                        prev_t_dps = int(t_rec.get("dps_accepted", 0))
+                        prev_t_steps = self._safe_nonneg_int(
+                            t_rec.get("dp_steps_accepted"), prev_t_dps * dp_weight_now
+                        )
+                        t_rec["dps_accepted"] = prev_t_dps + cnt
+                        t_rec["dp_steps_accepted"] = prev_t_steps + acc_steps
+                        t_rec["batches_accepted"] = int(t_rec.get("batches_accepted", 0)) + 1
+                        t_rec["last_seen"] = max(float(t_rec.get("last_seen", 0.0)), ts)
+
+            if g > self._state_gen:
+                self._state_gen = g
+            replayed += 1
+        return replayed
+
     def _load_or_init_state(self) -> None:
         if not self.state_path.exists():
-            self._persist_state_unlocked()
+            self._open_wal_unlocked()
+            self._persist_state_unlocked(immediate=True)
             self._state_loaded = True
             return
         doc = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -2268,6 +2930,9 @@ class CoordinatorState:
                 doc.get("walk_config_magic") != WALK_CONFIG_MAGIC or
                 doc.get("cfg_digest_hex") != self.store.cfg_digest.hex()):
             raise ValueError(f"Coordinator state config mismatch in {self.state_path}")
+        persisted_gen = max(0, int(doc.get("state_gen", 0)))
+        self._state_gen = persisted_gen
+        self._last_written_gen = persisted_gen
         self.next_seed = max(self.next_seed, int(doc["next_seed"]))
         self.reclaimed_ranges = [[int(a), int(b)] for a, b in doc.get("reclaimed_ranges", []) if int(a) < int(b)]
         raw_leases = doc.get("leases", {})
@@ -2354,7 +3019,8 @@ class CoordinatorState:
                     sp_t = sp[4] if isinstance(sp[4], str) and sp[4] else None
                     sp_bid = int(sp[5]) if (len(sp) == 6 and sp[5] is not None) else None
                     self._dp_rec_spans.append((int(sp[0]), int(sp[1]), str(sp[2]), str(sp[3]), sp_t, sp_bid))
-        # Rebuild seen-seed trackers for active untrusted leases from persisted archive spans
+        wal_replayed = self._replay_submit_wal_unlocked(persisted_gen, min_bid, max_bid)
+        # Rebuild seen-seed trackers for active untrusted leases from persisted + WAL-replayed archive spans
         active_untrusted = {
             lid: _UntrustedLeaseSeedTracker(int(l_doc["seed_lo"]), int(l_doc["seed_hi"]))
             for lid, l_doc in self.leases.items()
@@ -2374,12 +3040,32 @@ class CoordinatorState:
                     if len(raw_t) == 8:
                         tr.mark_seen(struct.unpack("<Q", raw_t)[0])
         self._untrusted_lease_seeds = active_untrusted
+        self._open_wal_unlocked()
+        if wal_replayed > 0:
+            self._persist_state_unlocked(immediate=True)
+        elif self._wal_fh is not None and self._wal_fh.tell() > 0:
+            # Truncate any stale <= persisted_gen or torn crash-tail bytes before appending
+            # new WAL lines so a partial prior line can never fuse onto the next JSONL record!
+            self._wal_fh.seek(0)
+            self._wal_fh.truncate(0)
+            if self.store is not None and self.store.fsync_archive:
+                os.fsync(self._wal_fh.fileno())
+            self._wal_epoch += 1
         self._state_loaded = True
 
     def _invalidate_leaderboard_cache(self) -> None:
         with self._lb_cache_lock:
             self._lb_cache_snapshot = None
             self._lb_cache_monotonic = 0.0
+            self._status_cache_snapshot = None
+            self._status_cache_monotonic = 0.0
+            self._status_version += 1
+
+    def _invalidate_status_cache(self) -> None:
+        with self._lb_cache_lock:
+            self._status_cache_snapshot = None
+            self._status_cache_monotonic = 0.0
+            self._status_version += 1
 
     def _record_rolling_dp_unlocked(self, ts: float, wkey: str, count: int) -> int:
         bid = int(ts // ROLLING_BUCKET_SEC)
@@ -2529,35 +3215,98 @@ class CoordinatorState:
                 for _, _, _, wk in evictable_pub[:excess]:
                     self.workers.pop(wk, None)
 
-    def _persist_state_unlocked(self) -> None:
+    def _encode_state_snapshot_unlocked(self) -> tuple[bytes, int, int, int]:
         self._prune_tables_unlocked()
-        persisted_spans = [list(x) for x in list(self._untrusted_rec_spans)[-4096:]]
-        persisted_dp_spans = [list(x) for x in list(self._dp_rec_spans)[-4096:]]
+        u_len = len(self._untrusted_rec_spans)
+        u_start = max(0, u_len - 4096)
+        persisted_spans = [list(x) for x in itertools.islice(self._untrusted_rec_spans, u_start, u_len)]
+        d_len = len(self._dp_rec_spans)
+        d_start = max(0, d_len - 4096)
+        persisted_dp_spans = [list(x) for x in itertools.islice(self._dp_rec_spans, d_start, d_len)]
         persisted_buckets = {str(bid): slot for bid, slot in self._recent_dp_buckets.items()}
-        _atomic_write_json(
-            self.state_path,
-            {
-                "version": 3,
-                "w": self.store.w,
-                "walk_config_magic": WALK_CONFIG_MAGIC,
-                "cfg_digest_hex": self.store.cfg_digest.hex(),
-                "started_at": self.started_at,
-                "next_seed": self.next_seed,
-                "reclaimed_ranges": self.reclaimed_ranges,
-                "leases": self.leases,
-                "workers": self.workers,
-                "teams": self.teams,
-                "recent_dp_buckets": persisted_buckets,
-                "untrusted_rec_spans": persisted_spans,
-                "dp_rec_spans": persisted_dp_spans,
-                "total_steps_reported": self.total_steps_reported,
-                "total_batches_accepted": self.total_batches_accepted,
-                "total_audits_passed": self.total_audits_passed,
-                "total_audits_failed": self.total_audits_failed,
-            },
-            mode=0o600,
-            compact=True,
-        )
+        self._state_gen += 1
+        gen = self._state_gen
+        payload = {
+            "version": 3,
+            "state_gen": gen,
+            "w": self.store.w,
+            "walk_config_magic": WALK_CONFIG_MAGIC,
+            "cfg_digest_hex": self.store.cfg_digest.hex(),
+            "started_at": self.started_at,
+            "next_seed": self.next_seed,
+            "reclaimed_ranges": self.reclaimed_ranges,
+            "leases": self.leases,
+            "workers": self.workers,
+            "teams": self.teams,
+            "recent_dp_buckets": persisted_buckets,
+            "untrusted_rec_spans": persisted_spans,
+            "dp_rec_spans": persisted_dp_spans,
+            "total_steps_reported": self.total_steps_reported,
+            "total_batches_accepted": self.total_batches_accepted,
+            "total_audits_passed": self.total_audits_passed,
+            "total_audits_failed": self.total_audits_failed,
+        }
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        wal_epoch = self._wal_epoch
+        wal_cut_pos = self._wal_fh.tell() if self._wal_fh is not None else 0
+        self._state_dirty = False
+        return raw, gen, wal_epoch, wal_cut_pos
+
+    def _truncate_wal_up_to_unlocked(self, gen: int, wal_epoch: int, wal_cut_pos: int) -> None:
+        if self._wal_fh is None or wal_cut_pos <= 0 or wal_epoch != self._wal_epoch:
+            return
+        cur_pos = self._wal_fh.tell()
+        if cur_pos <= wal_cut_pos and self._state_gen <= gen:
+            self._wal_fh.seek(0)
+            self._wal_fh.truncate(0)
+            if self.store is not None and self.store.fsync_archive:
+                os.fsync(self._wal_fh.fileno())
+            self._wal_epoch += 1
+            return
+        if cur_pos > wal_cut_pos:
+            self._wal_fh.seek(wal_cut_pos)
+            tail = self._wal_fh.read(cur_pos - wal_cut_pos)
+            self._wal_fh.close()
+            self._wal_fh = None
+            _atomic_write_bytes(self.state_wal_path, tail, mode=0o600)
+            self._open_wal_unlocked()
+            self._wal_epoch += 1
+
+    def _write_state_snapshot_bytes(self, raw: bytes, gen: int) -> bool:
+        with self._state_write_lock:
+            if gen <= self._last_written_gen:
+                return False
+            _atomic_write_bytes(self.state_path, raw, mode=0o600)
+            self._last_written_gen = gen
+            return True
+
+    def _flush_dirty_state_snapshot(self) -> bool:
+        with self._lock:
+            if self._closed or not self._state_loaded or not self._state_dirty:
+                return False
+            raw, gen, wal_epoch, wal_cut_pos = self._encode_state_snapshot_unlocked()
+        try:
+            wrote = self._write_state_snapshot_bytes(raw, gen)
+        except Exception:
+            with self._lock:
+                self._state_dirty = True
+            raise
+        if wrote and wal_cut_pos > 0:
+            with self._lock:
+                if not self._closed:
+                    self._truncate_wal_up_to_unlocked(gen, wal_epoch, wal_cut_pos)
+        return wrote
+
+    def _persist_state_unlocked(self, immediate: bool = False) -> None:
+        if immediate:
+            raw, gen, wal_epoch, wal_cut_pos = self._encode_state_snapshot_unlocked()
+            wrote = self._write_state_snapshot_bytes(raw, gen)
+            if wrote and wal_cut_pos > 0:
+                self._truncate_wal_up_to_unlocked(gen, wal_epoch, wal_cut_pos)
+            return
+        self._state_dirty = True
+        self._state_gen += 1
+        self._state_persist_event.set()
 
     def check_bearer_auth(self, bearer_token: str | None) -> tuple[bool, bool]:
         """Return ``(is_trusted_worker, is_admin)`` using constant-time digest comparison."""
@@ -2634,7 +3383,12 @@ class CoordinatorState:
             self._add_reclaimed_ranges_batch_unlocked(segs)
         return reclaimed
 
-    def _reap_expired_leases_unlocked(self, now: float) -> int:
+    def _reap_expired_leases_unlocked(self, now: float, force: bool = True) -> int:
+        mono_now = time.monotonic()
+        reap_interval = min(5.0, max(0.05, self.lease_ttl_sec * 0.25))
+        if not force and self._last_reap_monotonic > 0.0 and (mono_now - self._last_reap_monotonic) < reap_interval:
+            return 0
+        self._last_reap_monotonic = mono_now
         reaped = 0
         for lid, info in self.leases.items():
             if info.get("status") == "active" and now > float(info["expires_at"]):
@@ -2721,6 +3475,9 @@ class CoordinatorState:
         got_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
         if not hmac.compare_digest(got_hash, info["lease_token_sha256"]):
             raise PermissionError("Invalid lease capability token")
+        # Lazy exact expiry enforcement even between throttled full-table sweeps
+        if info.get("status") == "active" and time.time() > float(info["expires_at"]):
+            self._reap_expired_leases_unlocked(time.time(), force=True)
         return info
 
     def _penalize_untrusted_cheater_unlocked(
@@ -2845,7 +3602,7 @@ class CoordinatorState:
         if bad_rids:
             self.store.mark_records_for_pruning(bad_rids)
         self._invalidate_leaderboard_cache()
-        self._persist_state_unlocked()
+        self._persist_state_unlocked(immediate=True)
 
     def _find_dp_rec_span_unlocked(self, rid: int) -> tuple[int, int, str, str, str | None, int | None] | None:
         """Binary search over monotonic _dp_rec_spans (Python 3.9+ compatible)."""
@@ -2879,65 +3636,57 @@ class CoordinatorState:
                         return
                     self._penalize_untrusted_cheater_unlocked(span_wk, span_lid, [rec_id])
                     return
-
-    def _handle_duplicate_records_from_store(self, dup_rids: list[int]) -> None:
-        if not dup_rids:
-            return
-        with self._lock:
-            if self._closed or not self._state_loaded:
-                return
-            changed = False
-            for rid in dup_rids:
-                matched = self._find_dp_rec_span_unlocked(rid)
-                if matched is None:
-                    continue
-                _, _, span_wk, span_lid, span_team, span_bid = matched
+            # Trusted hardware-fault record already tombstoned by collision replay: deduct once without banning
+            matched = self._find_dp_rec_span_unlocked(rec_id)
+            if matched is not None and str(matched[2]).startswith("trusted:"):
+                span_lid = matched[3]
+                self.total_audits_failed += 1
                 l_info = self.leases.get(span_lid)
-                if l_info is not None and l_info.get("status") == "revoked":
-                    continue
-                dup_steps = self.store.read_dp_steps(rid)
-                wrec = self.workers.get(span_wk)
-                if wrec is not None:
-                    prev_dps = int(wrec.get("dps_accepted", 0))
-                    if prev_dps > 0:
-                        wrec["dps_accepted"] = prev_dps - 1
-                        if "dp_steps_accepted" in wrec:
-                            if prev_dps <= 1:
-                                wrec["dp_steps_accepted"] = 0
-                            else:
-                                cur_w_st = self._safe_nonneg_int(wrec.get("dp_steps_accepted"), 0)
-                                wrec["dp_steps_accepted"] = max(0, cur_w_st - dup_steps)
-                        changed = True
-                    if span_team:
-                        tdps = wrec.get("team_dps")
-                        if isinstance(tdps, dict) and int(tdps.get(span_team, 0)) > 0:
-                            new_wt = int(tdps[span_team]) - 1
-                            tsteps = wrec.get("team_dp_steps")
-                            if new_wt <= 0:
-                                tdps.pop(span_team, None)
-                                if isinstance(tsteps, dict):
-                                    tsteps.pop(span_team, None)
-                                tls = wrec.get("team_last_seen")
-                                if isinstance(tls, dict):
-                                    tls.pop(span_team, None)
-                            else:
-                                tdps[span_team] = new_wt
-                                if isinstance(tsteps, dict) and span_team in tsteps:
-                                    cur_wt_st = self._safe_nonneg_int(tsteps.get(span_team), 0)
-                                    tsteps[span_team] = max(0, cur_wt_st - dup_steps)
-                            t_rec = self.teams.get(span_team)
-                            if t_rec is not None:
-                                rem_t = int(t_rec.get("dps_accepted", 0)) - 1
-                                if rem_t <= 0:
-                                    self.teams.pop(span_team, None)
-                                else:
-                                    t_rec["dps_accepted"] = rem_t
-                                    if "dp_steps_accepted" in t_rec:
-                                        cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
-                                        t_rec["dp_steps_accepted"] = max(0, cur_t_st - dup_steps)
-                            changed = True
-                elif span_team:
-                    # Worker was evicted from self.workers: still keep self.teams consistent
+                if isinstance(l_info, dict) and int(l_info.get("dps_accepted", 0)) > 0:
+                    l_info["dps_accepted"] = int(l_info["dps_accepted"]) - 1
+                bad_steps = self.store.read_dp_steps(rec_id)
+                self._deduct_single_dp_record_unlocked(rec_id, bad_steps)
+                self._invalidate_leaderboard_cache()
+                self._persist_state_unlocked(immediate=True)
+
+    def _deduct_single_dp_record_unlocked(self, rid: int, rec_steps: int) -> bool:
+        matched = self._find_dp_rec_span_unlocked(rid)
+        if matched is None:
+            return False
+        _, _, span_wk, span_lid, span_team, span_bid = matched
+        l_info = self.leases.get(span_lid)
+        if l_info is not None and l_info.get("status") == "revoked":
+            return False
+        changed = False
+        wrec = self.workers.get(span_wk)
+        if wrec is not None:
+            prev_dps = int(wrec.get("dps_accepted", 0))
+            if prev_dps > 0:
+                wrec["dps_accepted"] = prev_dps - 1
+                if "dp_steps_accepted" in wrec:
+                    if prev_dps <= 1:
+                        wrec["dp_steps_accepted"] = 0
+                    else:
+                        cur_w_st = self._safe_nonneg_int(wrec.get("dp_steps_accepted"), 0)
+                        wrec["dp_steps_accepted"] = max(0, cur_w_st - rec_steps)
+                changed = True
+            if span_team:
+                tdps = wrec.get("team_dps")
+                if isinstance(tdps, dict) and int(tdps.get(span_team, 0)) > 0:
+                    new_wt = int(tdps[span_team]) - 1
+                    tsteps = wrec.get("team_dp_steps")
+                    if new_wt <= 0:
+                        tdps.pop(span_team, None)
+                        if isinstance(tsteps, dict):
+                            tsteps.pop(span_team, None)
+                        tls = wrec.get("team_last_seen")
+                        if isinstance(tls, dict):
+                            tls.pop(span_team, None)
+                    else:
+                        tdps[span_team] = new_wt
+                        if isinstance(tsteps, dict) and span_team in tsteps:
+                            cur_wt_st = self._safe_nonneg_int(tsteps.get(span_team), 0)
+                            tsteps[span_team] = max(0, cur_wt_st - rec_steps)
                     t_rec = self.teams.get(span_team)
                     if t_rec is not None:
                         rem_t = int(t_rec.get("dps_accepted", 0)) - 1
@@ -2947,10 +3696,53 @@ class CoordinatorState:
                             t_rec["dps_accepted"] = rem_t
                             if "dp_steps_accepted" in t_rec:
                                 cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
-                                t_rec["dp_steps_accepted"] = max(0, cur_t_st - dup_steps)
-                        changed = True
-                self._deduct_rolling_dp_unlocked(span_wk, 1, span_bid)
+                                t_rec["dp_steps_accepted"] = max(0, cur_t_st - rec_steps)
+                    changed = True
+        elif span_team:
+            # Worker was evicted from self.workers: still keep self.teams consistent
+            t_rec = self.teams.get(span_team)
+            if t_rec is not None:
+                rem_t = int(t_rec.get("dps_accepted", 0)) - 1
+                if rem_t <= 0:
+                    self.teams.pop(span_team, None)
+                else:
+                    t_rec["dps_accepted"] = rem_t
+                    if "dp_steps_accepted" in t_rec:
+                        cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
+                        t_rec["dp_steps_accepted"] = max(0, cur_t_st - rec_steps)
                 changed = True
+        self._deduct_rolling_dp_unlocked(span_wk, 1, span_bid)
+        return True or changed
+
+    def _penalize_trusted_bad_record_unlocked(
+        self, wkey: str, lease_id: str, rec_id: int, bad_steps: int
+    ) -> None:
+        """Handle a failed async spot-audit on a trusted private-fleet GPU (e.g. hardware
+        bit-flip): tombstone the corrupt record, increment total_audits_failed, and deduct
+        its credit at most once without banning the trusted worker."""
+        added = self.store.mark_records_for_pruning([rec_id])
+        if not added:
+            # Already tombstoned & deducted by duplicate pruning or collision forgery replay
+            return
+        self.total_audits_failed += 1
+        l_info = self.leases.get(lease_id)
+        if isinstance(l_info, dict) and int(l_info.get("dps_accepted", 0)) > 0:
+            l_info["dps_accepted"] = int(l_info["dps_accepted"]) - 1
+        self._deduct_single_dp_record_unlocked(rec_id, max(0, int(bad_steps)))
+        self._invalidate_leaderboard_cache()
+        self._persist_state_unlocked(immediate=True)
+
+    def _handle_duplicate_records_from_store(self, dup_rids: list[int]) -> None:
+        if not dup_rids:
+            return
+        with self._lock:
+            if self._closed or not self._state_loaded:
+                return
+            changed = False
+            for rid in dup_rids:
+                dup_steps = self.store.read_dp_steps(rid)
+                if self._deduct_single_dp_record_unlocked(rid, dup_steps):
+                    changed = True
             if changed:
                 self._invalidate_leaderboard_cache()
                 self._persist_state_unlocked()
@@ -2981,7 +3773,10 @@ class CoordinatorState:
             if self._closed or not self._state_loaded:
                 return
             if rc != 0 or rep is None or (rep[0], rep[1]) != (dp_u["x"], dp_u["y"]):
-                self._penalize_untrusted_cheater_unlocked(wkey, lease_id, [rec_id])
+                if wkey.startswith("public:"):
+                    self._penalize_untrusted_cheater_unlocked(wkey, lease_id, [rec_id])
+                else:
+                    self._penalize_trusted_bad_record_unlocked(wkey, lease_id, rec_id, int(dp_u["steps"]))
             else:
                 self.total_audits_passed += 1
                 self._invalidate_leaderboard_cache()
@@ -3130,7 +3925,7 @@ class CoordinatorState:
             if not trusted:
                 self._untrusted_lease_seeds[lease_id] = _UntrustedLeaseSeedTracker(seed_lo, seed_hi)
             self._invalidate_leaderboard_cache()
-            self._persist_state_unlocked()
+            self._persist_state_unlocked(immediate=True)
 
         return {
             "solved": False,
@@ -3177,7 +3972,7 @@ class CoordinatorState:
         now = time.time()
         with self._lock:
             self._check_open_unlocked()
-            self._reap_expired_leases_unlocked(now)
+            self._reap_expired_leases_unlocked(now, force=False)
             info = self._verify_lease_capability_unlocked(lease_id, lease_token)
             trusted = bool(info.get("trusted", False))
             wkey = info.get("worker_key", self._worker_principal_key(info["worker_id"], trusted))
@@ -3220,6 +4015,7 @@ class CoordinatorState:
                 if wrec is not None:
                     wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
                     wrec["last_seen"] = now
+                self._invalidate_status_cache()
             info["expires_at"] = now + self.lease_ttl_sec
             info["updated_at"] = now
             self._persist_state_unlocked()
@@ -3244,7 +4040,7 @@ class CoordinatorState:
         now = time.time()
         with self._lock:
             self._check_open_unlocked()
-            self._reap_expired_leases_unlocked(now)
+            self._reap_expired_leases_unlocked(now, force=False)
             info = self._verify_lease_capability_unlocked(lease_id, lease_token)
             if info["status"] != "active":
                 return {"ok": True, "status": info["status"], "reclaimed_seeds": 0}
@@ -3275,7 +4071,7 @@ class CoordinatorState:
         now = time.time()
         with self._lock:
             self._check_open_unlocked()
-            self._reap_expired_leases_unlocked(now)
+            self._reap_expired_leases_unlocked(now, force=False)
             info = self._verify_lease_capability_unlocked(lease_id, lease_token)
             trusted = bool(info.get("trusted", False))
             wkey = info.get("worker_key", self._worker_principal_key(info["worker_id"], trusted))
@@ -3314,7 +4110,7 @@ class CoordinatorState:
         # Phase 1: verify lease capability, trust domain, expiry, & idempotent retry state
         with self._lock:
             self._check_open_unlocked()
-            self._reap_expired_leases_unlocked(now)
+            self._reap_expired_leases_unlocked(now, force=False)
             info = self._verify_lease_capability_unlocked(lease_id, lease_token)
             trusted = bool(info.get("trusted", False))
             wkey = info.get("worker_key", self._worker_principal_key(info["worker_id"], trusted))
@@ -3366,6 +4162,7 @@ class CoordinatorState:
             )
             seen_t: set[int] = set()
             fp_counts: dict[tuple[int, int], int] = {}
+            intra_batch_fp_collisions = 0
             for i in range(count):
                 ti = int(t_c[i])
                 if ti in seen_t:
@@ -3385,6 +4182,17 @@ class CoordinatorState:
                         bad_index=i,
                         cheated=True,
                     )
+                if c_fp == 2:
+                    intra_batch_fp_collisions += 1
+                    # Prevent single-POST 2,048-pair (361-day) Head-of-Line DoS on _collision_q:
+                    # allow at most 1 genuine intra-batch colliding pair per untrusted batch.
+                    if not trusted and intra_batch_fp_collisions > 1:
+                        raise BatchValidationError(
+                            f"Excess untrusted intra-batch fingerprint collisions at index {i}",
+                            code=-8,
+                            bad_index=i,
+                            cheated=True,
+                        )
                 fp_counts[fp] = c_fp
 
             if trusted:
@@ -3422,9 +4230,9 @@ class CoordinatorState:
                     ok_u, dp_u = unpack_dpbin_record(raw_b[s_idx * rec_sz:(s_idx + 1) * rec_sz])
                     if not ok_u or dp_u is None:
                         raise BatchValidationError(f"Record {s_idx} failed unpack during audit", code=-2, bad_index=s_idx)
-                    if not trusted and dp_u["steps"] > self.sync_audit_max_steps:
-                        # Defer long w>=28 walk replay to bounded Algorithm-R reservoir auditor
-                        # so honest public batches return in <10 ms without HTTP 503 stalls!
+                    if dp_u["steps"] > self.sync_audit_max_steps:
+                        # Defer long w>=28 walk replay (both untrusted and trusted) to bounded
+                        # Algorithm-R reservoir auditor so HTTP batches return in <10 ms!
                         deferred_async_samples.append((s_idx, dp_u))
                         continue
                     ov = overrides.get(dp_u["t"]) if overrides is not None else None
@@ -3461,7 +4269,7 @@ class CoordinatorState:
         with self._lock:
             self._check_open_unlocked()
             now2 = time.time()
-            self._reap_expired_leases_unlocked(now2)
+            self._reap_expired_leases_unlocked(now2, force=False)
             info = self._verify_lease_capability_unlocked(lease_id, lease_token)
             wrec = self.workers.get(wkey)
             if not trusted and wrec is not None and wrec.get("banned", False):
@@ -3524,6 +4332,26 @@ class CoordinatorState:
                         wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
                         wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
                         wrec["last_seen"] = now2
+                    self._state_gen += 1
+                    self._append_submit_wal_unlocked({
+                        "g": self._state_gen,
+                        "op": "submit",
+                        "lid": lease_id,
+                        "wk": wkey,
+                        "tm": info.get("team"),
+                        "tr": trusted,
+                        "seq": batch_seq,
+                        "sha": payload_sha,
+                        "cnt": 0,
+                        "raw_cnt": count,
+                        "st": 0,
+                        "rid": self.store.total_records,
+                        "cur": int(info["confirmed_cursor"]),
+                        "sd": steps_delta,
+                        "sa": sync_audits_done,
+                        "t": now2,
+                        "exp": float(info["expires_at"]),
+                    })
                     self._persist_state_unlocked()
                     return {
                         "ok": True,
@@ -3561,8 +4389,8 @@ class CoordinatorState:
                     for i in range(accepted_n):
                         tracker.mark_seen(int(t_ing[i]))
                 self._untrusted_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id))
-                for s_idx, dp_u in eff_deferred:
-                    self._async_audit_q.enqueue((wkey, lease_id, base_rec_id + s_idx, dp_u))
+            for s_idx, dp_u in eff_deferred:
+                self._async_audit_q.enqueue((wkey, lease_id, base_rec_id + s_idx, dp_u))
 
             new_dps_accepted = int(info["dps_accepted"]) + accepted_n
             max_t_plus_1 = max(int(t_ing[i]) + 1 for i in range(accepted_n))
@@ -3646,6 +4474,26 @@ class CoordinatorState:
                         t_rec["last_seen"] = now2
             if accepted_n > 0 or res["solved"]:
                 self._invalidate_leaderboard_cache()
+            self._state_gen += 1
+            self._append_submit_wal_unlocked({
+                "g": self._state_gen,
+                "op": "submit",
+                "lid": lease_id,
+                "wk": wkey,
+                "tm": lease_team,
+                "tr": trusted,
+                "seq": batch_seq,
+                "sha": payload_sha,
+                "cnt": accepted_n,
+                "raw_cnt": count,
+                "st": accepted_steps,
+                "rid": base_rec_id,
+                "cur": int(info["confirmed_cursor"]),
+                "sd": steps_delta,
+                "sa": sync_audits_done,
+                "t": now2,
+                "exp": float(info["expires_at"]),
+            })
             self._persist_state_unlocked()
 
             return {
@@ -3789,11 +4637,55 @@ class CoordinatorState:
         combined = verified_or_trusted[:max_profiles] + untrusted_zero_dp[:untrusted_budget]
         return active_leases_total, combined
 
+    def _status_cache_fingerprint(self) -> tuple:
+        return (
+            len(self.workers),
+            len(self.leases),
+            self.store.total_records,
+            self.total_batches_accepted,
+            self.total_steps_reported,
+            self.total_audits_passed,
+            self.total_audits_failed,
+            self._status_version,
+            self.store.solution is not None,
+        )
+
     def get_status(self, bearer_token: str | None = None) -> dict:
         _, is_admin = self.check_bearer_auth(bearer_token)
+        mono_now = time.monotonic()
+        if not is_admin:
+            cur_key = self._status_cache_fingerprint()
+            with self._lb_cache_lock:
+                snap = self._status_cache_snapshot
+                if (
+                    snap is not None
+                    and self._status_cache_key == cur_key
+                    and (mono_now - self._status_cache_monotonic) < self._lb_cache_ttl_sec
+                ):
+                    return {
+                        **snap,
+                        "campaign": dict(snap["campaign"]),
+                        "hardware_summary": [dict(r) for r in snap["hardware_summary"]],
+                    }
         now = time.time()
         with self._lock:
-            self._reap_expired_leases_unlocked(now)
+            if not is_admin:
+                # Double-checked locking: reuse fresh snapshot populated by a concurrent caller
+                mono_chk = time.monotonic()
+                cur_key2 = self._status_cache_fingerprint()
+                with self._lb_cache_lock:
+                    snap2 = self._status_cache_snapshot
+                    if (
+                        snap2 is not None
+                        and self._status_cache_key == cur_key2
+                        and (mono_chk - self._status_cache_monotonic) < self._lb_cache_ttl_sec
+                    ):
+                        return {
+                            **snap2,
+                            "campaign": dict(snap2["campaign"]),
+                            "hardware_summary": [dict(r) for r in snap2["hardware_summary"]],
+                        }
+            self._reap_expired_leases_unlocked(now, force=False)
             active_leases, hw_summary = self._build_hardware_summary_unlocked()
             banned_workers = sum(1 for w in self.workers.values() if isinstance(w, dict) and w.get("banned", False))
             reclaimed_seeds = sum(hi - lo for lo, hi in self.reclaimed_ranges)
@@ -3822,10 +4714,28 @@ class CoordinatorState:
                 "public_workers_enabled": self.allow_public_workers,
                 "hardware_summary": hw_summary,
             }
+            if not is_admin:
+                snap_key = self._status_cache_fingerprint()
+                with self._lb_cache_lock:
+                    self._status_cache_snapshot = {
+                        **status,
+                        "campaign": dict(status["campaign"]),
+                        "hardware_summary": [dict(r) for r in status["hardware_summary"]],
+                    }
+                    self._status_cache_key = snap_key
+                    self._status_cache_monotonic = time.monotonic()
             if is_admin and self.store.solution is not None:
                 status["solution_hex"] = hex(self.store.solution)
                 status["solution_record"] = self.store.solution_record
             return status
+
+    @staticmethod
+    def _leaderboard_handle(worker_id: str) -> str:
+        """Consolidate multi-GPU supervisor suffixes (`<handle>-gpu0`, `<handle>-gpu7`)
+        into the contributor's base handle for public Top Contributors rankings while
+        keeping per-GPU principals isolated internally for leases and spot-auditing."""
+        m = re.match(r"^(.+)-gpu[0-9]+$", worker_id)
+        return m.group(1) if m else worker_id
 
     @staticmethod
     def _slice_leaderboard_snapshot(snap: dict, lim: int) -> dict:
@@ -3865,7 +4775,7 @@ class CoordinatorState:
                     return self._slice_leaderboard_snapshot(snap2, lim)
 
             now = time.time()
-            self._reap_expired_leases_unlocked(now)
+            self._reap_expired_leases_unlocked(now, force=False)
             self._prune_rolling_buckets_unlocked(now)
 
             w = self.store.w
@@ -3899,9 +4809,9 @@ class CoordinatorState:
                             active_lease_teams.setdefault(wk, set()).add(lt)
 
             denom_steps = max(1, est_steps)
-            eligible_workers: list[tuple[int, int, str, str, dict, bool]] = []
-            team_members: dict[str, set[str]] = {}
-            team_active_members: dict[str, set[str]] = {}
+            grouped_workers: dict[tuple[bool, str], dict] = {}
+            team_members: dict[str, set[tuple[bool, str]]] = {}
+            team_active_members: dict[str, set[tuple[bool, str]]] = {}
             active_workers_cnt = 0
             for wk, wv in self.workers.items():
                 if wv.get("banned", False):
@@ -3912,33 +4822,66 @@ class CoordinatorState:
                 is_act = (wk in active_wkeys) or ((now - last_seen) <= ROLLING_RATE_WINDOW_SEC and dps_n > 0)
                 if is_act:
                     active_workers_cnt += 1
+                is_trusted = bool(wv.get("trusted", False))
+                raw_wid = str(wv.get("worker_id", ""))
+                base_handle = self._leaderboard_handle(raw_wid)
+                member_id = (is_trusted, base_handle)
                 cur_team = wv.get("team")
                 tdps = wv.get("team_dps") if isinstance(wv.get("team_dps"), dict) else {}
                 w_lease_teams = active_lease_teams.get(wk, ())
                 for t_name, t_cnt in tdps.items():
                     if int(t_cnt) > 0:
-                        team_members.setdefault(t_name, set()).add(wk)
+                        team_members.setdefault(t_name, set()).add(member_id)
                         if (t_name in w_lease_teams) or (is_act and cur_team == t_name):
-                            team_active_members.setdefault(t_name, set()).add(wk)
+                            team_active_members.setdefault(t_name, set()).add(member_id)
                 if dps_n > 0:
-                    eligible_workers.append((row_steps, dps_n, str(wv.get("worker_id", "")), wk, wv, is_act))
+                    team_rank = (cur_team is not None, is_act, last_seen, row_steps, wk)
+                    grp = grouped_workers.get(member_id)
+                    if grp is None:
+                        grouped_workers[member_id] = {
+                            "handle": base_handle,
+                            "trusted": is_trusted,
+                            "team": cur_team,
+                            "team_rank": team_rank,
+                            "dps_accepted": dps_n,
+                            "estimated_steps": row_steps,
+                            "active": is_act,
+                            "last_seen": last_seen,
+                            "gpus": 1,
+                            "active_gpus": 1 if is_act else 0,
+                        }
+                    else:
+                        grp["dps_accepted"] += dps_n
+                        grp["estimated_steps"] += row_steps
+                        grp["active"] = grp["active"] or is_act
+                        grp["gpus"] += 1
+                        if is_act:
+                            grp["active_gpus"] += 1
+                        if last_seen > grp["last_seen"]:
+                            grp["last_seen"] = last_seen
+                        if team_rank > grp["team_rank"]:
+                            grp["team_rank"] = team_rank
+                            grp["team"] = cur_team
 
-            eligible_workers.sort(
-                key=lambda item: (-item[0], -item[1], item[2], not bool(item[4].get("trusted", False)), item[3])
+            eligible_workers = sorted(
+                grouped_workers.values(),
+                key=lambda g: (-g["estimated_steps"], -g["dps_accepted"], g["handle"], not g["trusted"]),
             )
             workers_top = []
-            for rank, (row_steps, dps_n, wid, _wk, wv, is_act) in enumerate(eligible_workers[:200], start=1):
-                share = min(100.0, max(0.0, 100.0 * float(row_steps) / float(denom_steps)))
+            for rank, grp in enumerate(eligible_workers[:200], start=1):
+                share = min(100.0, max(0.0, 100.0 * float(grp["estimated_steps"]) / float(denom_steps)))
                 workers_top.append({
                     "rank": rank,
-                    "handle": wid,
-                    "team": wv.get("team"),
-                    "trusted": bool(wv.get("trusted", False)),
-                    "dps_accepted": dps_n,
-                    "estimated_steps": row_steps,
+                    "handle": grp["handle"],
+                    "team": grp["team"],
+                    "trusted": grp["trusted"],
+                    "dps_accepted": grp["dps_accepted"],
+                    "estimated_steps": grp["estimated_steps"],
                     "share_pct": round(share, 3),
-                    "active": is_act,
-                    "last_seen_unix": float(wv.get("last_seen", 0.0)),
+                    "active": grp["active"],
+                    "gpus": grp["gpus"],
+                    "active_gpus": grp["active_gpus"],
+                    "last_seen_unix": grp["last_seen"],
                 })
 
             eligible_teams: list[tuple[int, int, str, dict]] = [
@@ -4007,12 +4950,13 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
     # Non-daemon tracked threads ensure server_close() joins all in-flight handlers before store.close()
     daemon_threads = False
     allow_reuse_address = True
+    request_queue_size = 1024
 
     def __init__(
         self,
         server_address: tuple[str, int],
         coord: CoordinatorState,
-        max_concurrent_requests: int = 64,
+        max_concurrent_requests: int = 256,
         socket_timeout_sec: float = 15.0,
         trust_proxy_headers: bool = False,
         cors_origin: str | None = None,
@@ -4127,7 +5071,7 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
         # Acquire concurrency permit BEFORE spawning an OS thread to block Slowloris thread/FD exhaustion
         if not self.req_sem.acquire(blocking=False):
             try:
-                request.settimeout(1.0)
+                request.settimeout(0.1)
                 body = b'{"error":"Server busy"}'
                 resp = (
                     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -4482,6 +5426,18 @@ class CoordinatorHTTPError(RuntimeError):
         self.body = body
 
 
+def _is_coordinator_json_error(body: str) -> bool:
+    """Return True only when an HTTP error response body is a structured JSON error
+    emitted by CoordinatorHTTPServer (protecting against proxy/WAF/CDN HTML 403/404 pages)."""
+    if not isinstance(body, str) or not body.strip():
+        return False
+    try:
+        obj = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(obj, dict) and isinstance(obj.get("error"), str)
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Reject all 3xx HTTP redirects on coordinator RPC endpoints so Authorization
     Bearer tokens and X-Lease-Token capabilities are never forwarded or downgraded."""
@@ -4668,6 +5624,7 @@ class StoreAndForwardSpooler:
         self._seq_by_lease: dict[str, int] = {}
         self._file_id_by_lease: dict[str, int] = {}
         self._pending_dps_by_file: dict[str, int] = {}
+        self.last_upload_monotonic_by_lease: dict[str, float] = {}
         self.uploaded_dps = 0
         self.campaign_solved = False
         self._discover_existing_sequences()
@@ -4676,6 +5633,12 @@ class StoreAndForwardSpooler:
     def pending_dps(self) -> int:
         with self._lock:
             return sum(self._pending_dps_by_file.values())
+
+    def has_pending_for_lease(self, lease_id: str) -> bool:
+        """Return True if any un-uploaded spool segment still exists on disk for lease_id."""
+        lid = validate_lease_id(lease_id)
+        with self._lock:
+            return bool(self._lease_spool_metas_unlocked(lid))
 
     def _discover_existing_sequences(self) -> None:
         paired_bins: set[Path] = set()
@@ -4883,7 +5846,7 @@ class StoreAndForwardSpooler:
             hb = self.client.heartbeat(lid, lease_token, steps_delta=0)
             base_seq = int(hb.get("last_batch_seq", 0))
         except CoordinatorHTTPError as exc:
-            if exc.status_code in (403, 404, 409):
+            if exc.status_code in (403, 404, 409) and _is_coordinator_json_error(exc.body):
                 return self._quarantine_all_for_dead_lease_unlocked(lid, str(exc))
             return False
         except Exception:
@@ -4892,13 +5855,25 @@ class StoreAndForwardSpooler:
             return False
         return self._renumber_lease_segments_in_place_unlocked(lid, base_seq)
 
-    def flush_pending(self, max_retries: int = 3, base_backoff_sec: float = 0.25) -> int:
+    def flush_pending(
+        self,
+        max_retries: int = 3,
+        base_backoff_sec: float = 0.25,
+        max_wall_sec: float | None = None,
+    ) -> int:
         """Upload all spooled batches in strict FIFO order per lease, deleting local spool
         files only after durable coordinator `200 OK` acknowledgement, renumbering sequence
         gaps losslessly without quarantining valid segments, and quarantining dead/corrupt segments."""
         sent_batches = 0
+        deadline = (
+            time.monotonic() + float(max_wall_sec)
+            if (max_wall_sec is not None and float(max_wall_sec) > 0.0)
+            else None
+        )
         with self._lock:
             while True:
+                if deadline is not None and sent_batches > 0 and time.monotonic() >= deadline:
+                    break
                 metas = sorted(self.spool_dir.glob("spool_*.json"))
                 if not metas:
                     self._pending_dps_by_file.clear()
@@ -4907,7 +5882,11 @@ class StoreAndForwardSpooler:
                 for stale_name in [k for k in self._pending_dps_by_file if k not in live_meta_names]:
                     self._pending_dps_by_file.pop(stale_name, None)
                 progressed = False
+                budget_exhausted = False
                 for meta_path in metas:
+                    if deadline is not None and sent_batches > 0 and time.monotonic() >= deadline:
+                        budget_exhausted = True
+                        break
                     if not meta_path.exists():
                         self._pending_dps_by_file.pop(meta_path.name, None)
                         continue
@@ -4965,6 +5944,7 @@ class StoreAndForwardSpooler:
                             if res.get("solved"):
                                 self.campaign_solved = True
                             self.uploaded_dps += count_val
+                            self.last_upload_monotonic_by_lease[lid] = time.monotonic()
                             self._pending_dps_by_file.pop(meta_path.name, None)
                             bin_path.unlink(missing_ok=True)
                             meta_path.unlink(missing_ok=True)
@@ -4972,20 +5952,21 @@ class StoreAndForwardSpooler:
                             progressed = True
                             break
                         except CoordinatorHTTPError as exc:
-                            if exc.status_code in (403, 404, 413, 422):
+                            is_coord_err = _is_coordinator_json_error(exc.body)
+                            if exc.status_code in (403, 404, 413, 422) and is_coord_err:
                                 q_ok = self._quarantine_rejected_segment_unlocked(meta_path, bin_path, str(exc))
                                 r_ok = self._resync_lease_spool_sequences_unlocked(lid, lease_token_val)
                                 if q_ok or r_ok:
                                     progressed = True
                                 resynced = q_ok or r_ok
                                 break
-                            if exc.status_code == 409:
+                            if exc.status_code == 409 and is_coord_err:
                                 # Distinguish dead lease vs sequence gap (keep valid data!) vs stale segment!
                                 try:
                                     hb = self.client.heartbeat(lid, lease_token_val, steps_delta=0)
                                     base_seq = int(hb.get("last_batch_seq", 0))
                                 except CoordinatorHTTPError as hb_exc:
-                                    if hb_exc.status_code in (403, 404, 409):
+                                    if hb_exc.status_code in (403, 404, 409) and _is_coordinator_json_error(hb_exc.body):
                                         q_dead = self._quarantine_all_for_dead_lease_unlocked(lid, str(hb_exc))
                                         if q_dead:
                                             progressed = True
@@ -5026,7 +6007,7 @@ class StoreAndForwardSpooler:
                             time.sleep(base_backoff_sec * (2 ** (attempt - 1)))
                     if resynced:
                         break
-                if not progressed:
+                if budget_exhausted or not progressed:
                     break
         return sent_batches
 
@@ -5046,6 +6027,7 @@ class LeaseSeedAllocator:
             if lease.get("exhausted_steps_anchor") is not None
             else None
         )
+        self.last_ok_monotonic: float = time.monotonic()
         if not (self.seed_lo <= self.cursor <= self.seed_hi):
             raise ValueError("Invalid lease cursor bounds")
 
@@ -5085,6 +6067,7 @@ class MultiLeaseSeedAllocator:
             raise ValueError("initial_leases must be non-empty")
         self.leases: list[LeaseSeedAllocator] = list(initial_leases)
         self._acquire_next_fn = acquire_next_fn
+        self._prefetched_lease: LeaseSeedAllocator | None = None
         self.per_slot_steps_executed = 0
 
     @property
@@ -5098,7 +6081,10 @@ class MultiLeaseSeedAllocator:
                 return cur()
             if cur.exhausted_steps_anchor is None:
                 cur.exhausted_steps_anchor = self.per_slot_steps_executed
-            nxt = self._acquire_next_fn()
+            nxt = self._prefetched_lease
+            self._prefetched_lease = None
+            if nxt is None:
+                nxt = self._acquire_next_fn()
             if nxt is None:
                 raise StopIteration("Campaign solved or no further lease available")
             self.leases.append(nxt)
@@ -5226,7 +6212,7 @@ class CpuSimulatedWalkEngine:
         self._pending_dps.clear()
         return out
 
-    def save_slot_checkpoint(self, path: str | Path) -> None:
+    def save_slot_checkpoint(self, path: str | Path) -> str:
         serial_slots = [
             {
                 "t": s["t"],
@@ -5239,8 +6225,7 @@ class CpuSimulatedWalkEngine:
             }
             for s in self._slots
         ]
-        _atomic_write_json(
-            Path(path),
+        raw = json.dumps(
             {
                 "magic": "ECCP131_CPU_SIM_SLOTS_V2",
                 "w": self.w,
@@ -5250,9 +6235,10 @@ class CpuSimulatedWalkEngine:
                 "abandoned": self.abandoned,
                 "slots": serial_slots,
             },
-            mode=0o600,
-            compact=True,
-        )
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _atomic_write_bytes(Path(path), raw, mode=0o600)
+        return hashlib.sha256(raw).hexdigest()
 
     def load_slot_checkpoint(self, path: str | Path) -> None:
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -5545,8 +6531,8 @@ def _validate_worker_config(
     lease_seeds: int | None,
     checkpoint_interval_sec: float,
     heartbeat_interval_sec: float,
-    spool_flush_dps: int = 64,
-    spool_flush_interval_sec: float = 2.0,
+    spool_flush_dps: int = 256,
+    spool_flush_interval_sec: float = 30.0,
     min_power_limit_watts: float | None = None,
     min_raw_bps: float | None = None,
     throughput_probe_sec: float = 5.0,
@@ -5900,8 +6886,8 @@ class DistributedLeaseWorker:
         lease_seeds: int | None = None,
         checkpoint_interval_sec: float = 300.0,
         heartbeat_interval_sec: float = 60.0,
-        spool_flush_dps: int = 64,
-        spool_flush_interval_sec: float = 2.0,
+        spool_flush_dps: int = 256,
+        spool_flush_interval_sec: float = 30.0,
         min_power_limit_watts: float | None = None,
         min_raw_bps: float | None = None,
         throughput_probe_sec: float = 5.0,
@@ -5986,6 +6972,7 @@ class DistributedLeaseWorker:
         self._next_net_retry_t = 0.0
         self._net_fail_count = 0
         self._net_down_logged = False
+        self._resume_expired_ranges: list[tuple[int, int]] = []
 
     def _worker_tag(self) -> str:
         wid = _sanitize_log_text(self.worker_id, max_len=128)
@@ -6030,12 +7017,12 @@ class DistributedLeaseWorker:
         if time.monotonic() < self._next_net_retry_t:
             return False
         try:
-            sent = self.spooler.flush_pending(max_retries=0)
+            sent = self.spooler.flush_pending(max_retries=0, max_wall_sec=5.0)
             if sent > 0:
                 self._record_net_success()
             return True
         except CoordinatorHTTPError as exc:
-            if exc.status_code == 403:
+            if exc.status_code == 403 and _is_coordinator_json_error(exc.body):
                 raise
             self._record_net_failure()
             return False
@@ -6066,7 +7053,7 @@ class DistributedLeaseWorker:
                 else (4 if self.engine_factory is not None else default_b)
             )
             est_walks = est_thr * est_b
-            req_seeds = max(est_walks * 8, 4096)
+            req_seeds = max(est_walks * 16, 4096)
             if campaign is not None:
                 if type(campaign.get("max_lease_seeds")) is int and campaign["max_lease_seeds"] >= 1:
                     req_seeds = min(req_seeds, int(campaign["max_lease_seeds"]))
@@ -6091,7 +7078,7 @@ class DistributedLeaseWorker:
         if self._resolved_num_threads is not None and self._resolved_batch_per_thread is not None:
             gpu_info["total_walks"] = self._resolved_num_threads * self._resolved_batch_per_thread
 
-        max_attempts = 6 if retry_transient else 1
+        max_attempts = 30 if retry_transient else 1
         acq = None
         for attempt in range(max_attempts):
             if retry_transient and self._stop_event.is_set():
@@ -6105,16 +7092,20 @@ class DistributedLeaseWorker:
                 )
                 break
             except CoordinatorHTTPError as exc:
-                is_transient = exc.status_code in (408, 429) or exc.status_code >= 500
+                is_transient = (
+                    exc.status_code in (408, 429)
+                    or exc.status_code >= 500
+                    or (exc.status_code in (403, 404, 409) and not _is_coordinator_json_error(exc.body))
+                )
                 if not retry_transient or not is_transient or attempt + 1 >= max_attempts:
                     raise
-                delay = min(8.0, 0.25 * (2 ** attempt))
+                delay = min(30.0, 0.25 * (2 ** min(attempt, 7)))
                 if self._stop_event.wait(delay):
                     raise StopIteration("Worker stop requested during lease rotation") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if not retry_transient or attempt + 1 >= max_attempts:
                     raise
-                delay = min(8.0, 0.25 * (2 ** attempt))
+                delay = min(30.0, 0.25 * (2 ** min(attempt, 7)))
                 if self._stop_event.wait(delay):
                     raise StopIteration("Worker stop requested during lease rotation") from exc
 
@@ -6142,6 +7133,7 @@ class DistributedLeaseWorker:
                 pass
 
     def _try_resume_saved_leases(self, campaign: dict) -> tuple[MultiLeaseSeedAllocator | None, bool]:
+        self._resume_expired_ranges = []
         if not (self.lease_meta_path.exists() and self.slot_ckpt_path.exists()):
             return None, False
         try:
@@ -6168,8 +7160,10 @@ class DistributedLeaseWorker:
             return None, False
 
         restored: list[LeaseSeedAllocator] = []
+        expired_ranges: list[tuple[int, int]] = []
         for entry in raw_leases:
             hb = None
+            lease_expired = False
             for attempt in range(3):
                 try:
                     hb = self.client.heartbeat(
@@ -6181,11 +7175,16 @@ class DistributedLeaseWorker:
                     )
                     break
                 except CoordinatorHTTPError as exc:
-                    if exc.status_code in (403, 404, 409):
-                        # Terminal lease expiry/revocation: discard stale slot checkpoint cleanly
+                    if exc.status_code == 403 and _is_coordinator_json_error(exc.body):
+                        # Terminal worker ban / auth revocation: discard stale checkpoint cleanly
                         self._release_saved_leases_best_effort(raw_leases)
                         self._clear_worker_checkpoint()
                         return None, False
+                    if exc.status_code in (404, 409) and _is_coordinator_json_error(exc.body):
+                        # Single saved lease expired: preserve any other live leases & evict only its slots
+                        expired_ranges.append((int(entry["seed_lo"]), int(entry["seed_hi"])))
+                        lease_expired = True
+                        break
                     if attempt == 2:
                         raise
                     time.sleep(0.25 * (2 ** attempt))
@@ -6194,6 +7193,8 @@ class DistributedLeaseWorker:
                         raise
                     time.sleep(0.25 * (2 ** attempt))
 
+            if lease_expired:
+                continue
             if hb is None or hb.get("solved"):
                 if hb is not None and hb.get("solved"):
                     self.spooler.campaign_solved = True
@@ -6213,6 +7214,11 @@ class DistributedLeaseWorker:
             self.spooler.set_lease_initial_seq(alloc.lease_id, seq_init)
             restored.append(alloc)
 
+        if not restored:
+            self._clear_worker_checkpoint()
+            return None, False
+
+        self._resume_expired_ranges = expired_ranges
         multi = MultiLeaseSeedAllocator(
             restored,
             lambda: self._acquire_one_lease(campaign=campaign, retry_transient=True)[0],
@@ -6221,8 +7227,8 @@ class DistributedLeaseWorker:
         return multi, True
 
     def _save_worker_checkpoint(self, solver, multi: MultiLeaseSeedAllocator, cfg_digest_hex: str) -> None:
-        solver.save_slot_checkpoint(self.slot_ckpt_path)
-        ckpt_sha = _sha256_file(self.slot_ckpt_path)
+        ret_sha = solver.save_slot_checkpoint(self.slot_ckpt_path)
+        ckpt_sha = ret_sha if isinstance(ret_sha, str) and len(ret_sha) == 64 else _sha256_file(self.slot_ckpt_path)
         leases_payload = [
             l_obj.to_dict(last_batch_seq=self.spooler._seq_by_lease.get(l_obj.lease_id, 0))
             for l_obj in multi.leases
@@ -6255,7 +7261,7 @@ class DistributedLeaseWorker:
         kept: list[LeaseSeedAllocator] = []
         for idx, l_obj in enumerate(multi.leases):
             is_last = idx == len(multi.leases) - 1
-            if is_last or l_obj.remaining > 0:
+            if is_last or l_obj.remaining > 0 or self.spooler.has_pending_for_lease(l_obj.lease_id):
                 kept.append(l_obj)
                 continue
             drained = False
@@ -6489,6 +7495,7 @@ class DistributedLeaseWorker:
                 engine_ctx.load_slot_checkpoint(self.slot_ckpt_path)
             except (ValueError, OSError):
                 # Incompatible slot grid (e.g. changed --batch-per-thread): release & start clean
+                self._resume_expired_ranges.clear()
                 self._log(
                     f"{tag_id} | Saved slot checkpoint incompatible with current geometry; starting fresh lease"
                 )
@@ -6500,6 +7507,13 @@ class DistributedLeaseWorker:
                 for l_obj in multi.leases:
                     try:
                         self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
+                    except Exception:
+                        pass
+                if multi._prefetched_lease is not None:
+                    pf = multi._prefetched_lease
+                    multi._prefetched_lease = None
+                    try:
+                        self.client.release(pf.lease_id, pf.lease_token, seed_cursor=pf.cursor)
                     except Exception:
                         pass
                 self._clear_worker_checkpoint()
@@ -6520,10 +7534,37 @@ class DistributedLeaseWorker:
         start_steps = 0
         final_steps_done = 0
         with engine_ctx as engine:
+            if resumed and self._resume_expired_ranges:
+                exp_ranges = list(self._resume_expired_ranges)
+                self._resume_expired_ranges.clear()
+                self._log(
+                    f"{tag_id} | Resumed {len(multi.leases)} live lease(s); "
+                    f"refreshing walk slots from {len(exp_ranges)} expired lease(s)"
+                )
+                try:
+                    if hasattr(engine, "replace_active_seeds_in_ranges"):
+                        engine.replace_active_seeds_in_ranges(exp_ranges)
+                    elif hasattr(engine, "replace_active_seeds_in_range"):
+                        for exp_lo, exp_hi in exp_ranges:
+                            engine.replace_active_seeds_in_range(exp_lo, exp_hi)
+                except StopIteration:
+                    if self.spooler.campaign_solved:
+                        self._log(f"{tag_id} | Campaign already solved!")
+                        return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+                    if self._stop_event.is_set():
+                        self._log(f"{tag_id} | Stopped during expired-lease slot refresh")
+                        return {
+                            "solved": False,
+                            "stopped": True,
+                            "batches_ran": 0,
+                            "uploaded_dps": self.spooler.uploaded_dps,
+                        }
+                    raise
             run_start_t = time.monotonic()
             last_ckpt_t = run_start_t
             last_hb_t = run_start_t
             last_spool_t = run_start_t
+            last_retire_t = run_start_t
             last_status_t = run_start_t
             start_steps = int(getattr(engine, "steps_done", 0))
             last_status_steps = start_steps
@@ -6588,24 +7629,41 @@ class DistributedLeaseWorker:
                         stopped_by_exhaustion
                         or len(staged_dps) >= self.spool_flush_dps
                         or (now_m - last_spool_t) >= self.spool_flush_interval_sec
-                        or len(multi.leases) > 1
                     ):
                         _flush_staged_dps(try_upload=True)
                     if stopped_by_exhaustion:
                         break
 
-                    self._retire_drained_leases(engine, multi, max_steps)
+                    if len(multi.leases) > 1 and (now_m - last_retire_t) >= 30.0:
+                        _flush_staged_dps(try_upload=False)
+                        self._retire_drained_leases(engine, multi, max_steps)
+                        last_retire_t = time.monotonic()
 
                     now_m = time.monotonic()
                     if (now_m - last_hb_t) >= self.heartbeat_interval_sec and now_m >= self._next_net_retry_t:
                         _flush_staged_dps(try_upload=False)
-                        self._try_upload_spool_nonblocking()
+                        if not self._try_upload_spool_nonblocking():
+                            last_hb_t = time.monotonic()
+                            continue
+                        now_hb = time.monotonic()
                         alive_leases: list[LeaseSeedAllocator] = []
                         expired_leases: list[LeaseSeedAllocator] = []
                         hb_aborted = False
                         cur_list = list(multi.leases)
                         for idx_l, l_obj in enumerate(cur_list):
-                            s_rep = min(unreported_steps, MAX_STEPS_DELTA) if idx_l == len(cur_list) - 1 else 0
+                            is_last_l = idx_l == len(cur_list) - 1
+                            s_rep = min(unreported_steps, MAX_STEPS_DELTA) if is_last_l else 0
+                            last_ok = max(
+                                l_obj.last_ok_monotonic,
+                                self.spooler.last_upload_monotonic_by_lease.get(l_obj.lease_id, 0.0),
+                            )
+                            if (
+                                self.heartbeat_interval_sec >= 1.0
+                                and s_rep == 0
+                                and (now_hb - last_ok) < (self.heartbeat_interval_sec * 0.5)
+                            ):
+                                alive_leases.append(l_obj)
+                                continue
                             try:
                                 hb = self.client.heartbeat(
                                     l_obj.lease_id,
@@ -6615,14 +7673,15 @@ class DistributedLeaseWorker:
                                 )
                                 if s_rep:
                                     unreported_steps -= s_rep
+                                l_obj.last_ok_monotonic = time.monotonic()
                                 self._record_net_success()
                                 alive_leases.append(l_obj)
                                 if hb.get("solved"):
                                     self.spooler.campaign_solved = True
                             except CoordinatorHTTPError as exc:
-                                if exc.status_code == 403:
+                                if exc.status_code == 403 and _is_coordinator_json_error(exc.body):
                                     raise
-                                if exc.status_code in (404, 409):
+                                if exc.status_code in (404, 409) and _is_coordinator_json_error(exc.body):
                                     # Coordinator responded; lease expired/revoked -> drop it & evict in-flight slots!
                                     self._record_net_success()
                                     expired_leases.append(l_obj)
@@ -6636,9 +7695,36 @@ class DistributedLeaseWorker:
                                 alive_leases.extend(cur_list[idx_l:])
                                 hb_aborted = True
                                 break
+                        # Keep any prefetched standby lease alive as well
+                        if not hb_aborted and multi._prefetched_lease is not None and not self.spooler.campaign_solved:
+                            pf_l = multi._prefetched_lease
+                            if (
+                                self.heartbeat_interval_sec < 1.0
+                                or (now_hb - pf_l.last_ok_monotonic) >= (self.heartbeat_interval_sec * 0.5)
+                            ):
+                                try:
+                                    hb_pf = self.client.heartbeat(
+                                        pf_l.lease_id,
+                                        pf_l.lease_token,
+                                        seed_cursor=pf_l.cursor,
+                                        steps_delta=0,
+                                    )
+                                    pf_l.last_ok_monotonic = time.monotonic()
+                                    if hb_pf.get("solved"):
+                                        self.spooler.campaign_solved = True
+                                except CoordinatorHTTPError as exc:
+                                    if exc.status_code == 403 and _is_coordinator_json_error(exc.body):
+                                        raise
+                                    if exc.status_code in (404, 409) and _is_coordinator_json_error(exc.body):
+                                        multi._prefetched_lease = None
+                                except Exception:
+                                    pass
                         if not hb_aborted:
                             if not alive_leases and not self.spooler.campaign_solved and not self._stop_event.is_set():
-                                repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
+                                repl_l = multi._prefetched_lease
+                                multi._prefetched_lease = None
+                                if repl_l is None:
+                                    repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
                                 if repl_l is None:
                                     self.spooler.campaign_solved = True
                                 else:
@@ -6660,6 +7746,26 @@ class DistributedLeaseWorker:
                                             engine.replace_active_seeds_in_range(exp_lo, exp_hi)
                                         except StopIteration:
                                             break
+                            # Pre-fetch a standby lease ahead of exhaustion so engine.step() never blocks on network
+                            if (
+                                multi.leases
+                                and multi._prefetched_lease is None
+                                and len(multi.leases) < 4
+                                and not self.spooler.campaign_solved
+                                and not self._stop_event.is_set()
+                            ):
+                                cur_top = multi.current
+                                lease_span = cur_top.seed_hi - cur_top.seed_lo
+                                tot_walks_now = max(int(getattr(engine, "total_walks", 1) or 1), 1)
+                                prefetch_thresh = min(tot_walks_now, lease_span // 4)
+                                if lease_span >= max(tot_walks_now * 2, 1024) and 0 < cur_top.remaining <= prefetch_thresh:
+                                    try:
+                                        pf_new, _ = self._acquire_one_lease(campaign=campaign, retry_transient=False)
+                                        if pf_new is not None:
+                                            multi._prefetched_lease = pf_new
+                                    except Exception:
+                                        # Opportunistic prefetch: never crash a healthy worker on quota 403 or transient errors
+                                        pass
                         last_hb_t = time.monotonic()
 
                     now_m = time.monotonic()
@@ -6716,10 +7822,19 @@ class DistributedLeaseWorker:
                 try:
                     self.spooler.flush_pending(max_retries=1)
                 except CoordinatorHTTPError as exc:
-                    if exc.status_code == 403 and sys.exc_info()[0] is None:
+                    if exc.status_code == 403 and _is_coordinator_json_error(exc.body) and sys.exc_info()[0] is None:
                         raise
                 except Exception:
                     pass
+
+                # Release any unused standby prefetched lease cleanly on stop
+                if multi._prefetched_lease is not None:
+                    pf_unused = multi._prefetched_lease
+                    multi._prefetched_lease = None
+                    try:
+                        self.client.release(pf_unused.lease_id, pf_unused.lease_token, seed_cursor=pf_unused.cursor)
+                    except Exception:
+                        pass
 
                 if not self.spooler.campaign_solved:
                     if release_on_stop:
@@ -6829,6 +7944,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
     # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
     raw_status_interval = getattr(args, "status_interval_sec", DEFAULT_STATUS_INTERVAL_SEC)
+    spool_flush_dps_arg = getattr(args, "spool_flush_dps", 256)
+    spool_flush_interval_arg = getattr(args, "spool_flush_interval_sec", 30.0)
     _, _, _, _, _, _, status_sec_val, norm_team = _validate_worker_config(
         batch_per_thread=args.batch_per_thread,
         num_threads=args.num_threads,
@@ -6836,6 +7953,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         lease_seeds=args.lease_seeds,
         checkpoint_interval_sec=args.checkpoint_interval_sec,
         heartbeat_interval_sec=args.heartbeat_interval_sec,
+        spool_flush_dps=spool_flush_dps_arg,
+        spool_flush_interval_sec=spool_flush_interval_arg,
         min_power_limit_watts=args.min_power_limit_watts,
         min_raw_bps=getattr(args, "min_raw_bps", None),
         throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
@@ -6908,6 +8027,8 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             lease_seeds=args.lease_seeds,
             checkpoint_interval_sec=args.checkpoint_interval_sec,
             heartbeat_interval_sec=args.heartbeat_interval_sec,
+            spool_flush_dps=spool_flush_dps_arg,
+            spool_flush_interval_sec=spool_flush_interval_arg,
             min_power_limit_watts=args.min_power_limit_watts,
             min_raw_bps=getattr(args, "min_raw_bps", None),
             throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
@@ -6971,6 +8092,10 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             str(args.checkpoint_interval_sec),
             "--heartbeat-interval-sec",
             str(args.heartbeat_interval_sec),
+            "--spool-flush-dps",
+            str(spool_flush_dps_arg),
+            "--spool-flush-interval-sec",
+            str(spool_flush_interval_arg),
             "--status-interval-sec",
             str(eff_status_interval_sec),
         ]
@@ -7047,13 +8172,17 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
                 break
             procs[gid] = _spawn_for_gpu(gid)
 
+        last_status_poll_t = 0.0
         while not stopping:
             time.sleep(2.0)
+            now_sup = time.monotonic()
             solved_now = False
-            try:
-                solved_now = bool(client.status().get("solved"))
-            except Exception:
-                pass
+            if (now_sup - last_status_poll_t) >= 30.0:
+                last_status_poll_t = now_sup
+                try:
+                    solved_now = bool(client.status().get("solved"))
+                except Exception:
+                    pass
             if solved_now:
                 _forward_stop(signal.SIGTERM, None)
                 break
@@ -7142,6 +8271,7 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
         srv = CoordinatorHTTPServer(
             (args.host, args.port),
             coord,
+            max_concurrent_requests=args.max_concurrent_requests,
             trust_proxy_headers=bool(args.trust_proxy_headers),
             cors_origin=getattr(args, "cors_origin", None),
             dashboard_html_path=None if getattr(args, "no_dashboard", False) else DEFAULT_DASHBOARD_HTML,
@@ -7152,6 +8282,9 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
             if not stop_once.is_set():
                 stop_once.set()
                 coord._cancel_flag.value = 1
+                if coord.store is not None:
+                    coord.store._cancel_flag.value = 1
+                    coord.store._compaction_event.set()
 
                 def _do_shutdown() -> None:
                     coord._async_audit_q.close()
@@ -7178,7 +8311,7 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
             srv.server_close()
             if not stop_once.is_set():
                 coord.flush_background_tasks()
-            coord.store.scan_dirty_shards(force=True, wait_collisions=True)
+                coord.store.scan_dirty_shards(force=True, wait_collisions=True)
     return 0
 
 
@@ -7200,8 +8333,9 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--base-seed", type=int, default=1, help="Initial 64-bit walk seed offset (default: 1)")
     ap_c.add_argument("--lease-seeds", type=int, default=1 << 22, help="Default seeds allocated per lease (default: 4,194,304)")
     ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")
-    ap_c.add_argument("--lease-ttl-sec", type=float, default=1800.0, help="Lease expiration TTL in seconds without heartbeat (default: 1800)")
+    ap_c.add_argument("--lease-ttl-sec", type=float, default=14400.0, help="Lease expiration TTL in seconds without heartbeat (default: 14400 = 4 hours)")
     ap_c.add_argument("--max-batch-dps", type=int, default=4096, help="Maximum DPs per HTTP submission batch (default: 4096)")
+    ap_c.add_argument("--max-concurrent-requests", type=int, default=256, help="Maximum concurrent HTTP worker threads (default: 256)")
     default_audit_workers = max(1, min(4, (os.cpu_count() or 1) // 2))
     ap_c.add_argument("--audit-samples-untrusted", type=int, default=0, help="Minimum C11 walk-replay spot audits per untrusted batch (default: 0; relies on batch-size-invariant --audit-rate-untrusted + guaranteed first-batch audit)")
     ap_c.add_argument("--audit-rate-untrusted", type=float, default=0.01, help="Batch-size-invariant Bernoulli C11 spot-audit rate on untrusted DPs (default: 0.01)")
@@ -7229,6 +8363,8 @@ def main(argv: list[str] | None = None) -> int:
     ap_w.add_argument("--lease-seeds", type=int, default=None, help="Requested seeds per lease")
     ap_w.add_argument("--checkpoint-interval-sec", type=float, default=300.0, help="Rolling GPU slot checkpoint interval in seconds (default: 300)")
     ap_w.add_argument("--heartbeat-interval-sec", type=float, default=60.0, help="Coordinator lease heartbeat interval in seconds (default: 60)")
+    ap_w.add_argument("--spool-flush-dps", type=int, default=256, help="Flush local DP spool once this many DPs accumulate (default: 256)")
+    ap_w.add_argument("--spool-flush-interval-sec", type=float, default=30.0, help="Maximum seconds before flushing staged DPs to coordinator (default: 30)")
     ap_w.add_argument("--status-interval-sec", type=float, default=DEFAULT_STATUS_INTERVAL_SEC, help=f"Periodic worker progress log interval on stderr in seconds (0 to disable, default: {int(DEFAULT_STATUS_INTERVAL_SEC)})")
     ap_w.add_argument("--min-power-limit-watts", type=float, default=None, help="Require GPU power limit >= watts at boot (e.g. 580 for 600W RTX 5090)")
     ap_w.add_argument("--min-raw-bps", type=float, default=None, help="Require full-GPU sustained raw throughput >= billions of steps/sec at boot (e.g. 32.0 for RTX 5090, 13.0 for RTX 5070 Ti; exits 78 on failure)")

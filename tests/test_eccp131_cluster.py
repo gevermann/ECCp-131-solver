@@ -2370,9 +2370,9 @@ class EccP131ClusterTests(unittest.TestCase):
                     self.assertNotIn("solution_hex", lb)
                     handles = [r["handle"] for r in lb["workers"]]
                     self.assertNotIn("evil-bot", handles)
-                    self.assertEqual(set(handles), {"sponsor-gpu0", "alice"})
+                    self.assertEqual(set(handles), {"sponsor", "alice"})
                     workers_map = {r["handle"]: r for r in lb["workers"]}
-                    self.assertEqual(workers_map["sponsor-gpu0"]["estimated_steps"], dp_s1["steps"] + dp_s2["steps"])
+                    self.assertEqual(workers_map["sponsor"]["estimated_steps"], dp_s1["steps"] + dp_s2["steps"])
                     self.assertEqual(workers_map["alice"]["estimated_steps"], dp_a1["steps"] + dp_a2["steps"])
                     for wr in lb["workers"]:
                         self.assertNotIn("client_ip", wr)
@@ -3927,6 +3927,548 @@ class EccP131ClusterTests(unittest.TestCase):
                 # Batch #1 guaranteed audit + Bernoulli(0.05) over 119 batches (~7 expected, < 50 with overwhelming prob)
                 self.assertGreaterEqual(coord.total_audits_passed, 1)
                 self.assertLess(coord.total_audits_passed, 50)
+
+    def test_w30_scale_hardening_regressions(self):
+        """Regression suite for w=30 scale hardening:
+        - _shard_id_for_x bit-exact C11 parity + targeted single-shard tombstone compaction
+        - Lock-free background shard compaction with concurrent tail appends & collision solve
+        - Safe trailing un-indexed shard truncation recovery without full 256-shard rebuild
+        - Untrusted excess intra-batch collision rejection (HoL DoS) + per-component live tombstone skip
+        - Debounced coordinator_state.json persistence + monotonic _state_gen + cached get_status
+        - Spooler proxy HTML 403/404 non-quarantine guard + max_wall_sec budget
+        - Partial-expiry lease resume + standby prefetched lease + save_slot_checkpoint SHA-256 parity
+        """
+        w = 6
+        l_test, q_test, tbl_q, base_seed_q, override_t2, dp1, dp2 = _make_planted_131bit_collision(w=w)
+        overrides = {base_seed_q + 1: override_t2}
+        tbl_std = s131.build_eccp131_table()
+
+        with tempfile.TemporaryDirectory(prefix="eccp131_w30scale_") as td:
+            td_p = Path(td)
+
+            # 1. Bit-exact _shard_id_for_x parity vs C11 + targeted single-shard tombstone compaction
+            sample_dps = [_find_first_real_dp(100 + k, tbl_std, w=w) for k in range(40)]
+            raw_sample = b"".join(c131.pack_dpbin_record(d) for d in sample_dps)
+            with c131.RadixDpStore(td_p / "st_shard", w=w, hot_cache_slots=16) as st:
+                shards_c, _, _, _, _ = st.verify_dpbin_bytes(raw_sample)
+                for idx, dp in enumerate(sample_dps):
+                    self.assertEqual(st._shard_id_for_x(dp["x"]), int(shards_c[idx]))
+                st.ingest_dpbin_batch(raw_sample, wait_collisions=True)
+                st.scan_dirty_shards(force=True)
+                target_sid = int(shards_c[0])
+                mtimes_before = {
+                    s: st._shard_path(s).stat().st_mtime_ns
+                    for s in range(c131.RADIX_SHARDS)
+                    if st._shard_path(s).exists()
+                }
+                time.sleep(0.01)
+                st.mark_records_for_pruning([0])
+                with st._lock:
+                    affected = st._shards_for_pruned_rids_unlocked()
+                    self.assertEqual(affected, [target_sid])
+                st.scan_dirty_shards(force=True)
+                self.assertEqual(sum(st.shard_counts), len(sample_dps) - 1)
+                for s, mt in mtimes_before.items():
+                    if s != target_sid:
+                        self.assertEqual(st._shard_path(s).stat().st_mtime_ns, mt)
+
+            # 2. Lock-free background compaction with concurrent tail appends + collision solve
+            with c131.RadixDpStore(
+                td_p / "st_lf",
+                w=w,
+                q_point=q_test,
+                hot_cache_slots=4,
+                shard_scan_delta_threshold=1000,
+                immediate_small_shard_max_entries=0,
+                start_overrides=overrides,
+            ) as st_lf:
+                # Find extra DPs in the same shard as dp1 so we can append during compaction
+                s_col = st_lf._shard_id_for_x(dp1["x"])
+                st_lf.ingest_dpbin_batch(c131.pack_dpbin_record(dp1), wait_collisions=False)
+                fillers_q = [_find_first_real_dp(500 + k, tbl_q, w=w) for k in range(25)]
+                st_lf.ingest_dpbin_batch(
+                    b"".join(c131.pack_dpbin_record(d) for d in fillers_q),
+                    wait_collisions=False,
+                )
+                # Inject a concurrent append of dp2 WHILE Step 2 of _compact_one_shard_lockfree runs!
+                orig_sort = st_lf.lib.eccp131_sort_and_scan_shard
+                injected = {"done": False}
+
+                def _sort_with_concurrent_append(*args):
+                    res_rc = orig_sort(*args)
+                    if not injected["done"]:
+                        injected["done"] = True
+                        # Append dp2 from another thread while lock is NOT held by compaction!
+                        t_app = threading.Thread(
+                            target=lambda: st_lf.ingest_dpbin_batch(
+                                c131.pack_dpbin_record(dp2), wait_collisions=False
+                            )
+                        )
+                        t_app.start()
+                        t_app.join(timeout=5.0)
+                    return res_rc
+
+                with mock.patch.object(st_lf.lib, "eccp131_sort_and_scan_shard", side_effect=_sort_with_concurrent_append):
+                    # Ensure shard s_col has >=2 entries before triggering lock-free compaction
+                    extra_same = None
+                    for cand_t in range(2000, 4000):
+                        cand_dp = _find_first_real_dp(cand_t, tbl_q, w=w)
+                        if st_lf._shard_id_for_x(cand_dp["x"]) == s_col:
+                            extra_same = cand_dp
+                            break
+                    self.assertIsNotNone(extra_same)
+                    st_lf.ingest_dpbin_batch(c131.pack_dpbin_record(extra_same), wait_collisions=False)
+                    self.assertTrue(st_lf._compact_one_shard_lockfree(s_col, wait_if_busy=True))
+                self.assertTrue(injected["done"])
+                # Concurrent tail append (dp2) must be preserved and solve on next scan!
+                sol_lf = st_lf.scan_dirty_shards(force=True, wait_collisions=True)
+                self.assertEqual(sol_lf, l_test)
+
+            # 3. Safe trailing un-indexed shard entry truncation at boot with ODD ir (no full rebuild!)
+            #    + orphan .shard_*.cmp.* temp file cleanup on boot (P1-1 & P2-2)
+            with c131.RadixDpStore(td_p / "st_trunc", w=w, hot_cache_slots=16) as st_t0:
+                # 9 records -> ODD ir_before=9! Exercises bit-0 REC_ID48_MASK (catches MAX_REC_ID48 bug)
+                st_t0.ingest_dpbin_batch(raw_sample[:9 * c131._DPBIN_REC_STRUCT.size], wait_collisions=True)
+                st_t0.scan_dirty_shards(force=True)
+                ir_before = st_t0.total_records
+                self.assertEqual(ir_before % 2, 1)
+                untouched_sid = next(s for s in range(c131.RADIX_SHARDS) if st_t0.shard_counts[s] > 0)
+                mod_sid = next(s for s in range(c131.RADIX_SHARDS) if s != untouched_sid and st_t0.shard_counts[s] > 0)
+                untouched_mtime = st_t0._shard_path(untouched_sid).stat().st_mtime_ns
+                mod_path = st_t0._shard_path(mod_sid)
+                mod_orig_sz = mod_path.stat().st_size
+                stale_cmp = st_t0.shards_dir / ".shard_00.idx.cmp.orphaned"
+                stale_cmp.write_bytes(b"stale-temp")
+            # Append 2 synthetic trailing entries with rec_id >= ir_before (odd 9 and even 10) to mod_path
+            with open(mod_path, "ab") as mfh:
+                mfh.write(c131.RADIX_ENTRY_STRUCT.pack(0x1234, ir_before))
+                mfh.write(c131.RADIX_ENTRY_STRUCT.pack(0x5678, ir_before + 1))
+            with c131.RadixDpStore(td_p / "st_trunc", w=w, hot_cache_slots=16) as st_t1:
+                self.assertEqual(st_t1.total_records, ir_before)
+                self.assertEqual(mod_path.stat().st_size, mod_orig_sz)
+                self.assertFalse(stale_cmp.exists())
+                # Proves no full rebuild occurred: untouched shard file mtime is identical!
+                self.assertEqual(st_t1._shard_path(untouched_sid).stat().st_mtime_ns, untouched_mtime)
+
+            # 3b. Cross-platform os.fchmod OSError resilience in _compact_one_shard_lockfree (P0-2)
+            with c131.RadixDpStore(td_p / "st_fchmod", w=w, hot_cache_slots=16, immediate_small_shard_max_entries=0) as st_fc:
+                rec0 = raw_sample[:c131._DPBIN_REC_STRUCT.size]
+                st_fc.ingest_dpbin_batch(rec0 + rec0, reject_in_batch_duplicates=False, wait_collisions=False)
+                fc_sid = next(s for s in range(c131.RADIX_SHARDS) if st_fc.shard_counts[s] >= 2)
+                if hasattr(os, "fchmod"):
+                    with mock.patch("os.fchmod", side_effect=OSError(c131.errno.EOPNOTSUPP, "not supported")):
+                        self.assertTrue(st_fc._compact_one_shard_lockfree(fc_sid, wait_if_busy=True))
+                else:
+                    self.assertTrue(st_fc._compact_one_shard_lockfree(fc_sid, wait_if_busy=True))
+                self.assertEqual(list(st_fc.shards_dir.glob(".shard_*.cmp.*")), [])
+
+            # 4. Untrusted excess intra-batch collisions rejected (HTTP 422 + ban) & live tombstone skip
+            with c131.CoordinatorState(
+                td_p / "coord_dos",
+                w=w,
+                auth_token="tok-dos",
+                allow_public_workers=True,
+                default_lease_seeds=500,
+                max_lease_seeds=1000,
+                audit_samples_untrusted=0,
+                audit_rate_untrusted=0.0,
+                sync_audit_max_steps=100,
+            ) as coord_d:
+                # 4a. Debounced persistence: acquire_lease persists immediately; heartbeat marks dirty
+                l_dos = coord_d.acquire_lease("attacker-2pair", requested_seeds=200)["lease"]
+                self.assertFalse(coord_d._state_dirty)
+                self.assertTrue(coord_d.state_path.exists())
+                # Cached get_status invalidation check: zero-step heartbeat MUST NOT bust 2s status cache (P2-1)
+                st_a = coord_d.get_status()
+                self.assertEqual(st_a["total_dps"], 0)
+                coord_d.heartbeat_lease(l_dos["lease_id"], l_dos["lease_token"], steps_delta=0)
+                self.assertTrue(coord_d._state_dirty)
+                with mock.patch.object(coord_d, "_build_hardware_summary_unlocked", side_effect=AssertionError("cache should hit")):
+                    st_cached = coord_d.get_status()
+                self.assertEqual(st_cached["total_dps"], 0)
+                # Monotonic _state_gen guard: stale write with older gen is ignored
+                cur_gen = coord_d._last_written_gen
+                self.assertFalse(coord_d._write_state_snapshot_bytes(b'{"stale":true}', cur_gen))
+                self.assertNotIn(b"stale", coord_d.state_path.read_bytes())
+                # Failed flush restores _state_dirty=True for retry (P2-3)
+                with mock.patch.object(c131, "_atomic_write_bytes", side_effect=OSError(c131.errno.ENOSPC, "disk full")):
+                    with coord_d._lock:
+                        coord_d._state_dirty = True
+                    with self.assertRaises(OSError):
+                        coord_d._flush_dirty_state_snapshot()
+                self.assertTrue(coord_d._state_dirty)
+
+                # 4b. Single POST with 2 distinct intra-batch colliding pairs -> immediate BatchValidationError + ban
+                dp_a = _find_first_real_dp(l_dos["seed_lo"], tbl_std, w=w)
+                dp_b = _find_first_real_dp(l_dos["seed_lo"] + 1, tbl_std, w=w)
+                bad_2pair = b"".join(c131.pack_dpbin_record(r) for r in [
+                    dp_a,
+                    {"t": l_dos["seed_lo"] + 2, "steps": dp_a["steps"] + 1, "x": dp_a["x"], "y": dp_a["y"]},
+                    dp_b,
+                    {"t": l_dos["seed_lo"] + 3, "steps": dp_b["steps"] + 1, "x": dp_b["x"], "y": dp_b["y"]},
+                ])
+                with self.assertRaises(c131.BatchValidationError) as ctx_2p:
+                    coord_d.submit_dpbin(l_dos["lease_id"], l_dos["lease_token"], 1, bad_2pair)
+                self.assertEqual(ctx_2p.exception.code, -8)
+                self.assertTrue(coord_d.workers["public:attacker-2pair"]["banned"])
+                self.assertEqual(coord_d.store.total_records, 0)
+
+                # 4c. Cross-batch multi-component forged collisions: component #1 bans attacker &
+                #     tombstones all attacker records so remaining components skip without replaying!
+                l_hon = coord_d.acquire_lease("honest-anchor", requested_seeds=200, bearer_token="tok-dos")["lease"]
+                anchors = [_find_first_real_dp(l_hon["seed_lo"] + k, tbl_std, w=w) for k in range(3)]
+                coord_d.submit_dpbin(
+                    l_hon["lease_id"], l_hon["lease_token"], 1,
+                    b"".join(c131.pack_dpbin_record(a) for a in anchors),
+                )
+                l_att2 = coord_d.acquire_lease("attacker-multi", requested_seeds=200)["lease"]
+                forged_batch = b"".join(c131.pack_dpbin_record({
+                    "t": l_att2["seed_lo"] + k,
+                    "steps": anchors[k]["steps"] + 1,
+                    "x": anchors[k]["x"],
+                    "y": anchors[k]["y"],
+                }) for k in range(3))
+                replay_calls = {"n": 0}
+                orig_rep = c131.replay_walk_fast
+
+                def _counting_replay(*args, **kwargs):
+                    replay_calls["n"] += 1
+                    return orig_rep(*args, **kwargs)
+
+                with mock.patch.object(c131, "replay_walk_fast", side_effect=_counting_replay):
+                    coord_d.submit_dpbin(l_att2["lease_id"], l_att2["lease_token"], 1, forged_batch)
+                    coord_d.flush_background_tasks()
+                self.assertTrue(coord_d.workers["public:attacker-multi"]["banned"])
+                # Only component #1 (<= 2 walks) was replayed; components #2 and #3 skipped via live tombstone check!
+                self.assertLessEqual(replay_calls["n"], 2)
+                st_b = coord_d.get_status()
+                self.assertEqual(st_b["active_dps"], 3)
+
+            # 5. Proxy HTML 403/404 non-quarantine guard + max_wall_sec budget + save_slot_checkpoint SHA-256
+            self.assertTrue(c131._is_coordinator_json_error('{"error":"Lease expired"}'))
+            self.assertFalse(c131._is_coordinator_json_error("<html><body>403 Forbidden - Cloudflare WAF</body></html>"))
+            self.assertFalse(c131._is_coordinator_json_error(""))
+
+            proxy_codes = [403, 404, 409, 413, 422]
+            for p_code in proxy_codes:
+                def _proxy_html_tx(method, path, body, hdrs, timeout, _c=p_code):
+                    return _c, b"<html><title>Proxy Error</title></html>"
+
+                cli_p = c131.CoordinatorClient("http://127.0.0.1:13100", transport=_proxy_html_tx)
+                sp_p = c131.StoreAndForwardSpooler(td_p / f"sp_proxy_{p_code}", cli_p)
+                m_p = sp_p.enqueue_dps("a1b2c3d4", "tok-p", [sample_dps[0]], seed_cursor=10)
+                with self.assertRaises(c131.CoordinatorHTTPError) as ctx_p:
+                    sp_p.flush_pending(max_retries=0)
+                self.assertEqual(ctx_p.exception.status_code, p_code)
+                # Segment MUST remain intact in spool_dir (NOT quarantined!)
+                self.assertTrue(m_p.exists())
+                self.assertTrue(m_p.with_suffix(".dpbin").exists())
+                self.assertFalse((sp_p.spool_dir / "quarantine").exists())
+
+            # max_wall_sec budget stops flush_pending early when backlog takes too long
+            upload_n = {"n": 0}
+
+            def _slow_ok_tx(method, path, body, hdrs, timeout):
+                upload_n["n"] += 1
+                time.sleep(0.03)
+                return 200, b'{"ok":true,"solved":false}'
+
+            cli_slow = c131.CoordinatorClient("http://127.0.0.1:13100", transport=_slow_ok_tx)
+            sp_bud = c131.StoreAndForwardSpooler(td_p / "sp_budget", cli_slow)
+            for k in range(6):
+                sp_bud.enqueue_dps("b1b2c3d4", "tok-b", [sample_dps[k]], seed_cursor=10 + k)
+            sent_b = sp_bud.flush_pending(max_retries=0, max_wall_sec=0.05)
+            self.assertGreaterEqual(sent_b, 1)
+            self.assertLess(sent_b, 6)
+            self.assertGreater(sp_bud.pending_dps, 0)
+
+            # 6. MultiLeaseSeedAllocator standby prefetched lease + partial-expiry resume
+            l_one = c131.LeaseSeedAllocator({
+                "lease_id": "1111111111111111",
+                "lease_token": "tok1",
+                "seed_lo": 10,
+                "seed_hi": 12,
+                "confirmed_cursor": 10,
+            })
+            l_two = c131.LeaseSeedAllocator({
+                "lease_id": "2222222222222222",
+                "lease_token": "tok2",
+                "seed_lo": 20,
+                "seed_hi": 23,
+                "confirmed_cursor": 20,
+            })
+            acq_called = {"n": 0}
+            multi_pf = c131.MultiLeaseSeedAllocator([l_one], lambda: (acq_called.__setitem__("n", acq_called["n"] + 1) or None))
+            multi_pf._prefetched_lease = l_two
+            got_seeds = [multi_pf(), multi_pf(), multi_pf(), multi_pf()]
+            self.assertEqual(got_seeds, [10, 11, 20, 21])  # Zero seeds wasted from l_one!
+            self.assertEqual(acq_called["n"], 0)  # Zero network calls on rotation!
+            self.assertIsNone(multi_pf._prefetched_lease)
+
+            # Partial-expiry resume preserves live lease #2 and evicts expired lease #1's walk slots
+            with c131.CoordinatorState(
+                td_p / "coord_part",
+                w=w,
+                auth_token="tok-part",
+                default_lease_seeds=100,
+                max_lease_seeds=500,
+                lease_ttl_sec=60.0,
+            ) as coord_p:
+                srv_p = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord_p)
+                port_p = srv_p.server_address[1]
+                thr_p = threading.Thread(target=srv_p.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr_p.start()
+                try:
+                    url_p = f"http://127.0.0.1:{port_p}"
+                    tx_p = _build_wire_transport_if_tcp_sandboxed(srv_p)
+                    cli_pt = c131.CoordinatorClient(url_p, auth_token="tok-part", transport=tx_p)
+                    la = cli_pt.acquire_lease("part-w", requested_seeds=10)["lease"]
+                    lb = cli_pt.acquire_lease("part-w", requested_seeds=10)["lease"]
+                    w_part = c131.DistributedLeaseWorker(
+                        coordinator_url=url_p,
+                        work_dir=td_p / "w_part",
+                        worker_id="part-w",
+                        auth_token="tok-part",
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=2,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=tbl_std),
+                        transport=tx_p,
+                    )
+                    # Build a 2-lease checkpoint where slots 0..1 hold seeds from la and slots 2..3 from lb
+                    la_alloc = c131.LeaseSeedAllocator(la)
+                    lb_alloc = c131.LeaseSeedAllocator(lb)
+                    seed_seq = iter([la_alloc(), la_alloc(), lb_alloc(), lb_alloc()])
+                    eng_save = c131.CpuSimulatedWalkEngine(
+                        w=w, num_threads=2, batch_per_thread=2, rng_t=seed_seq.__next__, table=tbl_std
+                    )
+                    # Verify save_slot_checkpoint returns exact whole-file SHA-256 hex digest (no disk re-read)
+                    sha_probe_p = td_p / "sha_probe.ckpt"
+                    ret_sha = eng_save.save_slot_checkpoint(sha_probe_p)
+                    self.assertEqual(ret_sha, c131._sha256_file(sha_probe_p))
+                    if s131.eccp131_metal_device_count() > 0:
+                        with s131.EccP131MetalSolver(
+                            w=w, num_threads=32, batch_per_thread=4, init_walks=True, track_collisions=False
+                        ) as ms_sha:
+                            ms_ckpt_p = td_p / "metal_sha_probe.ckpt"
+                            ms_ret_sha = ms_sha.save_slot_checkpoint(ms_ckpt_p)
+                            self.assertEqual(ms_ret_sha, c131._sha256_file(ms_ckpt_p))
+                    multi_save = c131.MultiLeaseSeedAllocator([la_alloc, lb_alloc], lambda: None)
+                    camp_p = cli_pt.status()["campaign"]
+                    w_part._save_worker_checkpoint(eng_save, multi_save, camp_p["cfg_digest_hex"])
+
+                    # Expire ONLY la while keeping lb alive!
+                    with coord_p._lock:
+                        coord_p.leases[la["lease_id"]]["expires_at"] = 0.0
+                        coord_p._reap_expired_leases_unlocked(time.time(), force=True)
+
+                    resumed_engs: list[c131.CpuSimulatedWalkEngine] = []
+
+                    def _track_part_eng(**kw):
+                        e = c131.CpuSimulatedWalkEngine(**kw, table=tbl_std)
+                        resumed_engs.append(e)
+                        return e
+
+                    w_part2 = c131.DistributedLeaseWorker(
+                        coordinator_url=url_p,
+                        work_dir=td_p / "w_part",
+                        worker_id="part-w",
+                        auth_token="tok-part",
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=1,
+                        engine_factory=_track_part_eng,
+                        transport=tx_p,
+                    )
+                    res_p2 = w_part2.run(max_batches=1, release_on_stop=False)
+                    self.assertEqual(res_p2["batches_ran"], 1)
+                    self.assertEqual(len(resumed_engs), 1)
+                    # Expired la slots evicted; live lb slots preserved!
+                    self.assertFalse(resumed_engs[0].has_active_seed_in_range(la["seed_lo"], la["seed_hi"]))
+                    self.assertTrue(resumed_engs[0].has_active_seed_in_range(lb["seed_lo"], lb["seed_hi"]))
+
+                    # Worker P1-2: Transient URLError during partial-expiry slot replacement MUST preserve
+                    # the valid on-disk slot checkpoint (not misclassify as incompatible geometry!)
+                    lc = cli_pt.acquire_lease("part-w-net", requested_seeds=10)["lease"]
+                    ld = cli_pt.acquire_lease("part-w-net", requested_seeds=10)["lease"]
+                    w_pnet = c131.DistributedLeaseWorker(
+                        coordinator_url=url_p,
+                        work_dir=td_p / "w_pnet",
+                        worker_id="part-w-net",
+                        auth_token="tok-part",
+                        num_threads=2,
+                        batch_per_thread=2,
+                        steps_per_call=2,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=tbl_std),
+                        transport=tx_p,
+                    )
+                    lc_alloc = c131.LeaseSeedAllocator(lc)
+                    ld_alloc = c131.LeaseSeedAllocator(ld)
+                    # Exhaust ld_alloc so replacing lc's slots must acquire a fresh lease!
+                    seed_seq2 = iter([lc_alloc(), lc_alloc(), ld_alloc(), ld_alloc()])
+                    eng_pn = c131.CpuSimulatedWalkEngine(
+                        w=w, num_threads=2, batch_per_thread=2, rng_t=seed_seq2.__next__, table=tbl_std
+                    )
+                    ld_alloc.cursor = ld_alloc.seed_hi
+                    w_pnet._save_worker_checkpoint(
+                        eng_pn, c131.MultiLeaseSeedAllocator([lc_alloc, ld_alloc], lambda: None), camp_p["cfg_digest_hex"]
+                    )
+                    with coord_p._lock:
+                        coord_p.leases[lc["lease_id"]]["expires_at"] = 0.0
+                        coord_p._reap_expired_leases_unlocked(time.time(), force=True)
+                    with mock.patch.object(
+                        w_pnet.client, "acquire_lease", side_effect=urllib.error.URLError("transient outage")
+                    ), mock.patch.object(w_pnet._stop_event, "wait", return_value=False):
+                        with self.assertRaises(urllib.error.URLError):
+                            w_pnet.run(max_batches=1, release_on_stop=False)
+                    # Valid checkpoint MUST still exist on disk!
+                    self.assertTrue(w_pnet.slot_ckpt_path.exists())
+                    self.assertTrue(w_pnet.lease_meta_path.exists())
+
+                    # Worker P1-1: _retire_drained_leases MUST NOT release an exhausted lease while
+                    # spool segments remain pending on disk for that lease!
+                    le1 = cli_pt.acquire_lease("retire-w", requested_seeds=10)["lease"]
+                    le2 = cli_pt.acquire_lease("retire-w", requested_seeds=10)["lease"]
+                    w_ret = c131.DistributedLeaseWorker(
+                        coordinator_url=url_p,
+                        work_dir=td_p / "w_ret",
+                        worker_id="retire-w",
+                        auth_token="tok-part",
+                        num_threads=1,
+                        batch_per_thread=2,
+                        steps_per_call=2,
+                        engine_factory=lambda **kw: c131.CpuSimulatedWalkEngine(**kw, table=tbl_std),
+                        transport=tx_p,
+                    )
+                    le1_a = c131.LeaseSeedAllocator(le1)
+                    le1_a.cursor = le1_a.seed_hi
+                    le2_a = c131.LeaseSeedAllocator(le2)
+                    multi_ret = c131.MultiLeaseSeedAllocator([le1_a, le2_a], lambda: None)
+                    eng_ret = c131.CpuSimulatedWalkEngine(
+                        w=w, num_threads=1, batch_per_thread=2, rng_t=iter([le2_a(), le2_a()]).__next__, table=tbl_std
+                    )
+                    # Enqueue a pending segment for le1 and simulate a partial budget-capped upload
+                    dp_le1 = _find_first_real_dp(le1["seed_lo"], tbl_std, w=w)
+                    w_ret.spooler.enqueue_dps(le1["lease_id"], le1["lease_token"], [dp_le1], seed_cursor=le1["seed_hi"])
+                    with mock.patch.object(w_ret, "_try_upload_spool_nonblocking", return_value=True):
+                        w_ret._retire_drained_leases(eng_ret, multi_ret, max_steps=100)
+                    # le1 MUST still be retained & active on coordinator because spool segment wasn't uploaded yet!
+                    self.assertEqual(len(multi_ret.leases), 2)
+                    self.assertEqual(coord_p.leases[le1["lease_id"]]["status"], "active")
+                    # Once spool actually uploads, retirement releases le1 cleanly
+                    self.assertEqual(w_ret.spooler.flush_pending(), 1)
+                    w_ret._retire_drained_leases(eng_ret, multi_ret, max_steps=100)
+                    self.assertEqual(len(multi_ret.leases), 1)
+                    self.assertEqual(coord_p.leases[le1["lease_id"]]["status"], "released")
+                finally:
+                    srv_p.shutdown()
+                    srv_p.server_close()
+                    thr_p.join(timeout=5)
+
+            # 7. Trusted async audit failure handling (P0-1) + SIGKILL WAL replay recovery (P1-4)
+            #    + multi-GPU -gpu<N> leaderboard consolidation!
+            wal_dir = td_p / "coord_wal"
+            with c131.CoordinatorState(
+                wal_dir,
+                w=w,
+                auth_token="tok-wal",
+                allow_public_workers=True,
+                default_lease_seeds=100,
+                max_lease_seeds=500,
+                audit_samples_trusted=1,
+                audit_samples_untrusted=0,
+                audit_rate_untrusted=0.0,
+                sync_audit_max_steps=1,  # forces async audit for both trusted & untrusted!
+            ) as coord_w:
+                # 7a. Trusted worker with bad long walk -> caught asynchronously, pruned, NOT banned!
+                lt_bad = coord_w.acquire_lease("fleet-node-gpu0", requested_seeds=50, bearer_token="tok-wal", team="TeamW")["lease"]
+                dp_tr_ok = _find_first_real_dp(lt_bad["seed_lo"], tbl_std, w=w)
+                dp_tr_bad = dict(dp_tr_ok)
+                dp_tr_bad["t"] = lt_bad["seed_lo"] + 1
+                dp_tr_bad["steps"] = max(10, dp_tr_ok["steps"] + 5)
+                coord_w.submit_dpbin(
+                    lt_bad["lease_id"], lt_bad["lease_token"], 1, c131.pack_dpbin_record(dp_tr_bad), steps_delta=20
+                )
+                coord_w.flush_background_tasks()
+                self.assertEqual(coord_w.total_audits_failed, 1)
+                self.assertFalse(coord_w.workers["trusted:fleet-node-gpu0"]["banned"])
+                self.assertEqual(coord_w.workers["trusted:fleet-node-gpu0"]["dps_accepted"], 0)
+                self.assertEqual(coord_w.store.active_records, 0)
+                # Calling _penalize_trusted_bad_record_unlocked again on an already-tombstoned rec_id
+                # MUST be an idempotent no-op (zero double-deduction! Pass 3 P2)
+                coord_w.submit_dpbin(
+                    lt_bad["lease_id"], lt_bad["lease_token"], 2, c131.pack_dpbin_record(dp_tr_ok), steps_delta=10
+                )
+                coord_w.flush_background_tasks()
+                with coord_w._lock:
+                    coord_w._penalize_trusted_bad_record_unlocked("trusted:fleet-node-gpu0", lt_bad["lease_id"], 0, dp_tr_bad["steps"])
+                self.assertEqual(coord_w.workers["trusted:fleet-node-gpu0"]["dps_accepted"], 1)
+                self.assertEqual(coord_w.total_audits_failed, 1)
+
+                # 7b. Multi-GPU -gpu<N> leaderboard consolidation (gunnar-8x5090-gpu0 + gpu1 -> gunnar-8x5090)
+                lg0 = coord_w.acquire_lease("gunnar-8x5090-gpu0", requested_seeds=50, team="TeamECCp131")["lease"]
+                lg1 = coord_w.acquire_lease("gunnar-8x5090-gpu1", requested_seeds=50, team="TeamECCp131")["lease"]
+                dp_g0 = _find_first_real_dp(lg0["seed_lo"], tbl_std, w=w)
+                dp_g1 = _find_first_real_dp(lg1["seed_lo"], tbl_std, w=w)
+                coord_w.submit_dpbin(lg0["lease_id"], lg0["lease_token"], 1, c131.pack_dpbin_record(dp_g0), steps_delta=10)
+                coord_w.submit_dpbin(lg1["lease_id"], lg1["lease_token"], 1, c131.pack_dpbin_record(dp_g1), steps_delta=10)
+                lb_cons = coord_w.get_leaderboard(limit=10)
+                by_h = {r["handle"]: r for r in lb_cons["workers"]}
+                self.assertIn("gunnar-8x5090", by_h)
+                self.assertNotIn("gunnar-8x5090-gpu0", by_h)
+                self.assertNotIn("gunnar-8x5090-gpu1", by_h)
+                self.assertEqual(by_h["gunnar-8x5090"]["dps_accepted"], 2)
+                self.assertEqual(by_h["gunnar-8x5090"]["estimated_steps"], dp_g0["steps"] + dp_g1["steps"])
+                self.assertEqual(by_h["gunnar-8x5090"]["gpus"], 2)
+                self.assertEqual(lb_cons["teams"][0]["member_count"], 1)
+
+                # 7c. SIGKILL WAL durability: capture stale coordinator_state.json BEFORE submitting
+                #     an untrusted batch, then restore stale state + keep state_wal.jsonl after close!
+                coord_w._flush_dirty_state_snapshot()
+                stale_state_bytes = coord_w.state_path.read_bytes()
+                dp_wal = _find_first_real_dp(lg0["seed_lo"] + 1, tbl_std, w=w)
+                coord_w.submit_dpbin(
+                    lg0["lease_id"], lg0["lease_token"], 2, c131.pack_dpbin_record(dp_wal), steps_delta=50
+                )
+                wal_bytes_saved = coord_w.state_wal_path.read_bytes()
+                self.assertGreater(len(wal_bytes_saved), 0)
+
+            # Overwrite coordinator_state.json with pre-submit snapshot + restore state_wal.jsonl (simulates SIGKILL!)
+            (wal_dir / "coordinator_state.json").write_bytes(stale_state_bytes)
+            (wal_dir / "state_wal.jsonl").write_bytes(wal_bytes_saved + b'{"truncated_crash_line":')
+            with c131.CoordinatorState(
+                wal_dir, w=w, auth_token="tok-wal", allow_public_workers=True
+            ) as coord_w2:
+                self.assertEqual(coord_w2.leases[lg0["lease_id"]]["last_batch_seq"], 2)
+                self.assertEqual(coord_w2.workers["public:gunnar-8x5090-gpu0"]["dps_accepted"], 2)
+                self.assertTrue(
+                    coord_w2._untrusted_lease_seeds[lg0["lease_id"]].is_seen(dp_wal["t"])
+                )
+                self.assertEqual(coord_w2.get_leaderboard()["workers"][0]["dps_accepted"], 3)
+                # WAL was truncated cleanly after catch-up snapshot
+                self.assertEqual((wal_dir / "state_wal.jsonl").stat().st_size, 0)
+
+            # 7d. Pass 3 P1: Torn crash-tail on state_wal.jsonl when wal_replayed == 0 MUST be
+            #     truncated on boot so the next committed WAL entry is never fused/corrupted!
+            (wal_dir / "state_wal.jsonl").write_bytes(b'{"g":999999,"op":"sub')
+            with c131.CoordinatorState(
+                wal_dir, w=w, auth_token="tok-wal", allow_public_workers=True
+            ) as coord_w3:
+                # Truncated immediately on boot despite wal_replayed == 0
+                self.assertEqual((wal_dir / "state_wal.jsonl").stat().st_size, 0)
+                stale_s3 = coord_w3.state_path.read_bytes()
+                dp_wal3 = _find_first_real_dp(lg0["seed_lo"] + 2, tbl_std, w=w)
+                coord_w3.submit_dpbin(
+                    lg0["lease_id"], lg0["lease_token"], 3, c131.pack_dpbin_record(dp_wal3), steps_delta=10
+                )
+                wal3_bytes = coord_w3.state_wal_path.read_bytes()
+                self.assertTrue(wal3_bytes.startswith(b'{"g":'))
+            (wal_dir / "coordinator_state.json").write_bytes(stale_s3)
+            (wal_dir / "state_wal.jsonl").write_bytes(wal3_bytes)
+            with c131.CoordinatorState(
+                wal_dir, w=w, auth_token="tok-wal", allow_public_workers=True
+            ) as coord_w4:
+                self.assertEqual(coord_w4.leases[lg0["lease_id"]]["last_batch_seq"], 3)
 
 
 if __name__ == "__main__":
