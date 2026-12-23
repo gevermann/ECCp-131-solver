@@ -2782,7 +2782,7 @@ class _EccP131GpuSolverBase:
                     efh.close()
         return None
 
-    def save_slot_checkpoint(self, path: str | Path) -> None:
+    def save_slot_checkpoint(self, path: str | Path) -> str:
         """Atomically persist all live GPU walk slots (x, y, branch_j, active, t, steps, snap_x),
         counters, and pending refill queue to a SHA-256-checksummed binary file (flushing and
         fsyncing any attached dp_sink, fsyncing the temporary slot file, atomically replacing
@@ -2853,6 +2853,8 @@ class _EccP131GpuSolverBase:
                 h.update(slot_buf)
                 h.update(refills_bytes)
                 digest = h.digest()
+                h.update(digest)
+                file_sha_hex = h.hexdigest()
 
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
@@ -2895,6 +2897,7 @@ class _EccP131GpuSolverBase:
             finally:
                 with AsyncDpSink._ACTIVE_CHECKPOINTS_LOCK:
                     AsyncDpSink._ACTIVE_SLOT_SAVES.discard(dst_res)
+            return file_sha_hex
 
     def load_slot_checkpoint(self, path: str | Path) -> None:
         """Validate and atomically restore all GPU walk slots, counters, and pending refills
