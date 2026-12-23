@@ -530,22 +530,29 @@
           </p>
         </div>
         <div class="arch-item">
-          <h3>Split Fast/Snap &amp; 100% L2 Residency</h3>
+          <h3>Split Fast/Snap, Zero-Straggler &amp; 100% L2</h3>
           <p>
             Strips snapshot and <code>max_len</code> checks out of the 1,016-step pure-fast ping-pong loop
-            (<code>active = 99.9993%</code>), catches up escaped short-cycle walks on-GPU with zero host sync, keeps
+            (<code>active = 99.9992%</code>), catches up escaped short-cycle walks on-GPU with zero host sync, keeps
             all 5 prefix slots/bank inside <code>97.5 KiB</code> SMEM (<code>0</code> global prefix traffic at
             <code>B=12</code>), uses coherent <code>L1::no_allocate</code> streaming loads &amp; stores
-            (<code>STG.E.NA</code>), and fits all 979,200 walks in <code>39.2 MB</code> of L2.
+            (<code>STG.E.NA</code>), and fits all 979,200 walks in <code>39.2 MB</code> of L2. In <code>v0.2.3</code>,
+            a predicated non-divergent <code>warpspec_fast_partial_bank</code> path eliminates the <code>w=28</code>
+            CTA straggler tail; combined with parallel DP refills, <code>v0.2.3</code> adds <strong>+1.29%</strong>
+            wall-clock / <strong>+1.53%</strong> perf/W head-to-head at 600 W (<code>nvcc 12.8</code>) and
+            <strong>+3.11%</strong> iso-clock (<code>nvcc 13.3</code>).
           </p>
         </div>
         <div class="arch-item">
-          <h3>On-GPU Shamir Init &amp; 80 ms Checkpoints</h3>
+          <h3>Parallel Shamir Init &amp; 80 ms Checkpoints</h3>
           <p>
             <code>eccp131_cuda_init_slots_batch</code> computes <code>a<sub>0</sub>P + b<sub>0</sub>Q</code> in
-            Jacobian coordinates on-GPU, booting all 979,200 distinct walks in <strong>1.48 seconds</strong> (instead
-            of ~35 min on CPU). On <code>SIGTERM</code>, <code>save_slot_checkpoint()</code> snapshots all live GPU
-            walk states (<code>59.77 MiB</code>) to disk in <strong>79 ms</strong> so spot preemptions lose near-zero work.
+            Jacobian coordinates on-GPU, booting all 979,200 distinct walks in <strong>1.48&ndash;2.50 s</strong>.
+            For live DP refills (<code>count &lt; 4,096</code>), <code>v0.2.3</code> switches to a
+            <strong>16-thread-per-walk byte-sliced Shamir</strong> kernel with cached <code>2<sup>8k</sup></code>
+            bases and warp-shuffle tree reduction, cutting 15-walk refill latency <strong>9.3&times;</strong>
+            (<code>0.884 &rarr; 0.095 ms</code>). On <code>SIGTERM</code>, <code>save_slot_checkpoint()</code>
+            snapshots all live GPU walk states (<code>59.77 MiB</code>) to disk in <strong>79&ndash;131 ms</strong>.
           </p>
         </div>
         <div class="arch-item">
