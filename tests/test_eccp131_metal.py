@@ -100,7 +100,7 @@ class EccP131MetalTests(unittest.TestCase):
                 max_len=2048, rng_t=itertools.count(2000 + w_val * 100).__next__,
             ) as solver:
                 self.assertTrue(solver.is_phase_aligned)
-                # Step 1035 crosses snap window (0..8), fast window (8..1024), snap save at 1024, and second snap window!
+                # Step 1035 crosses snap window (0..16), fast window (16..1024), snap save at 1024, and second snap window!
                 solver.step(1035, auto_replace=False)
                 self.assertTrue(solver.is_phase_aligned)
                 for idx in (0, 1, 31, 32, 63, 64 * 8 + 5, 64 * 15 + 63):

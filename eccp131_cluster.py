@@ -59,6 +59,7 @@ import weakref
 import eccp131_solver as solver_mod
 from eccp131_solver import (
     DEFAULT_DP_WIDTH,
+    DEFAULT_MAX_LEN_MULT,
     DEFAULT_STEPS_PER_CALL,
     ECCP131_CURVE,
     ECCP131_N,
@@ -557,7 +558,7 @@ class RadixDpStore:
         self.w = w
         self.q_point = q_point
         self.tag = bytes(tag)
-        self.max_steps = min(UINT64_MAX, 20 * (1 << w)) if max_steps is None else int(max_steps)
+        self.max_steps = min(UINT64_MAX, DEFAULT_MAX_LEN_MULT * (1 << w)) if max_steps is None else int(max_steps)
         if type(self.max_steps) is not int or not (1 <= self.max_steps <= UINT64_MAX):
             raise ValueError(f"max_steps must be an int in [1, {UINT64_MAX}]")
         self.table = tuple(build_eccp131_table(q_point=self.q_point, tag=self.tag))
@@ -613,9 +614,11 @@ class RadixDpStore:
             self.immediate_small_shard_max_entries = immediate_small_shard_max_entries
 
             self.total_records = 0
+            self.total_steps = 0
             self.shard_counts = [0] * RADIX_SHARDS
             self.shard_sorted_prefixes = [0] * RADIX_SHARDS
             self._tombstoned_rids: set[int] = set()
+            self._tombstoned_steps = 0
             self._pruned_rids: set[int] = set()
             self._compacted_tombstones = 0
             self._next_collision_batch_id = 1
@@ -656,6 +659,36 @@ class RadixDpStore:
         """Thread-safe count of non-tombstoned verified DPs currently retained in the archive."""
         with self._lock:
             return max(0, self.total_records - len(self._tombstoned_rids))
+
+    @property
+    def active_steps(self) -> int:
+        """Thread-safe sum of verified dp.steps across all non-tombstoned DPs in the archive."""
+        with self._lock:
+            return max(0, self.total_steps - self._tombstoned_steps)
+
+    def stats_snapshot(self) -> tuple[int, int, int]:
+        """Atomically read ``(total_records, active_records, active_steps)`` under a single lock."""
+        with self._lock:
+            tot = self.total_records
+            act_r = max(0, tot - len(self._tombstoned_rids))
+            act_s = max(0, self.total_steps - self._tombstoned_steps)
+            return tot, act_r, act_s
+
+    @staticmethod
+    def _read_dp_steps_from_fd(fd: int, rec_id: int) -> int:
+        # _DPBIN_REC_STRUCT = "<QQQQQQI": field 0 = t (bytes 0..8), field 1 = steps (bytes 8..16)
+        off = _DPBIN_HDR_STRUCT.size + rec_id * _DPBIN_REC_STRUCT.size + 8
+        raw8 = _pread_exact(fd, 8, off)
+        if len(raw8) != 8:
+            raise RuntimeError(f"Short read for steps at rec_id={rec_id}")
+        return int(struct.unpack("<Q", raw8)[0])
+
+    def read_dp_steps(self, rec_id: int) -> int:
+        """Thread-safe lookup of verified dp.steps for a single archive record ID."""
+        with self._lock:
+            if self._closed or self._archive_fh is None or not (0 <= rec_id < self.total_records):
+                return 0
+            return self._read_dp_steps_from_fd(self._archive_fh.fileno(), rec_id)
 
     def __enter__(self):
         return self
@@ -717,6 +750,13 @@ class RadixDpStore:
         })
         if not added:
             return []
+        # Read steps BEFORE writing tombstones.bin / mutating sets so an I/O error cannot
+        # leave _tombstoned_rids and _tombstoned_steps out of sync.
+        added_steps = 0
+        if self._archive_fh is not None:
+            fd = self._archive_fh.fileno()
+            for rid in added:
+                added_steps += self._read_dp_steps_from_fd(fd, rid)
         tfh = self._tombstones_fh
         if tfh is not None:
             tfh.seek(0, os.SEEK_END)
@@ -736,6 +776,7 @@ class RadixDpStore:
                 raise
         self._tombstoned_rids.update(added)
         self._pruned_rids.update(added)
+        self._tombstoned_steps += added_steps
         return added
 
     def _register_collision_batch_unlocked(
@@ -772,6 +813,9 @@ class RadixDpStore:
                 "walk_config_magic": WALK_CONFIG_MAGIC,
                 "cfg_digest_hex": self.cfg_digest.hex(),
                 "indexed_records": self.total_records,
+                "total_steps": self.total_steps,
+                "tombstoned_steps": self._tombstoned_steps,
+                "tombstoned_count": len(self._tombstoned_rids),
                 "compacted_tombstones": self._compacted_tombstones,
                 "shard_counts": self.shard_counts,
                 "shard_sorted_prefixes": self.shard_sorted_prefixes,
@@ -883,6 +927,9 @@ class RadixDpStore:
         # Inspect index_meta.json and shard files; rebuild cleanly from archive.dpbin on any mismatch
         need_full_rebuild = True
         indexed_recs = 0
+        steps_exact_up_to = 0
+        meta_tomb_steps: int | None = None
+        meta_tomb_count: int | None = None
         recovered_pairs: list[tuple[int, int]] = []
         if self.meta_path.exists():
             try:
@@ -926,6 +973,16 @@ class RadixDpStore:
                                             if 0 <= pa < valid_recs and 0 <= pb < valid_recs and pa != pb:
                                                 recovered_pairs.append((pa, pb))
                                 indexed_recs = ir
+                                raw_ts = meta.get("total_steps")
+                                if type(raw_ts) is int and raw_ts >= ir:
+                                    self.total_steps = raw_ts
+                                    steps_exact_up_to = ir
+                                raw_tms = meta.get("tombstoned_steps")
+                                raw_tmc = meta.get("tombstoned_count")
+                                if (type(raw_tmc) is int and raw_tmc >= 0 and
+                                        type(raw_tms) is int and raw_tms >= raw_tmc):
+                                    meta_tomb_steps = raw_tms
+                                    meta_tomb_count = raw_tmc
                                 need_full_rebuild = False
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 need_full_rebuild = True
@@ -963,22 +1020,31 @@ class RadixDpStore:
             self._pruned_rids = set()
             recovered_pairs = []
             indexed_recs = 0
+            self.total_steps = 0
+            steps_exact_up_to = 0
+            meta_tomb_steps = None
+            meta_tomb_count = None
 
-        # Stream any un-indexed archive records (or warm hot cache on recent tail)
+        # Stream any un-indexed archive records, missing step sums, and/or warm hot cache tail
+        steps_recomputed = steps_exact_up_to < valid_recs
         warm_start = max(0, valid_recs - self.hot_cache_slots)
-        stream_start = min(indexed_recs, warm_start)
+        stream_start = min(indexed_recs, warm_start, steps_exact_up_to)
         chunk_recs = 4096
         cur_rec = stream_start
         while cur_rec < valid_recs:
             take = min(chunk_recs, valid_recs - cur_rec)
             raw_chunk = _pread_exact(fh.fileno(), take * rec_sz, hdr_sz + cur_rec * rec_sz)
-            shards_c, klo_c, khi_c, _, _ = self.verify_dpbin_bytes(
+            shards_c, klo_c, khi_c, _, steps_c = self.verify_dpbin_bytes(
                 raw_chunk,
                 enforce_seed_range=False,
                 seed_lo=0,
                 seed_hi=0,
                 max_steps_override=UINT64_MAX,
             )
+            if cur_rec + take > steps_exact_up_to:
+                st_off = max(0, steps_exact_up_to - cur_rec)
+                self.total_steps += sum(int(steps_c[i]) for i in range(st_off, take))
+                steps_exact_up_to = cur_rec + take
             if cur_rec + take > warm_start:
                 off_w = max(0, warm_start - cur_rec)
                 hot_p = self._warm_hot_cache_range_unlocked(klo_c, khi_c, cur_rec, off_w, take)
@@ -994,6 +1060,18 @@ class RadixDpStore:
                 )
             cur_rec += take
 
+        if (meta_tomb_steps is not None and
+                meta_tomb_count == len(self._tombstoned_rids) and
+                meta_tomb_steps <= self.total_steps):
+            self._tombstoned_steps = meta_tomb_steps
+            tomb_steps_recomputed = False
+        else:
+            fd_now = fh.fileno()
+            self._tombstoned_steps = sum(
+                self._read_dp_steps_from_fd(fd_now, rid) for rid in self._tombstoned_rids
+            )
+            tomb_steps_recomputed = True
+
         if (need_full_rebuild or indexed_recs < valid_recs) and self.solution is None:
             for s_id in range(RADIX_SHARDS):
                 if self.shard_counts[s_id] > self.shard_sorted_prefixes[s_id] and self.shard_counts[s_id] > 1:
@@ -1004,6 +1082,7 @@ class RadixDpStore:
             reg_batch = self._register_collision_batch_unlocked(recovered_pairs)
 
         if (need_full_rebuild or indexed_recs != valid_recs or compacted_at_boot or
+                steps_recomputed or tomb_steps_recomputed or
                 not self.meta_path.exists() or reg_batch is not None):
             self._save_index_meta_unlocked()
 
@@ -1630,7 +1709,9 @@ class RadixDpStore:
                     pass
                 raise
 
+            batch_steps = sum(int(steps_c[i]) for i in range(count))
             self.total_records += count
+            self.total_steps += batch_steps
             hot_pairs = self._probe_insert_hot_cache_unlocked(klo_c, khi_c, base_rec_id, count)
             if hot_pairs:
                 queued_pairs.extend(hot_pairs)
@@ -1658,6 +1739,7 @@ class RadixDpStore:
 
         return {
             "accepted": count,
+            "accepted_steps": batch_steps,
             "base_rec_id": base_rec_id,
             "total_dps": total_now,
             "solved": self.solution is not None,
@@ -2284,6 +2366,10 @@ class CoordinatorState:
                     if isinstance(tdps, dict):
                         for t_name in evicted_teams:
                             tdps.pop(t_name, None)
+                    tsteps = wv.get("team_dp_steps")
+                    if isinstance(tsteps, dict):
+                        for t_name in evicted_teams:
+                            tsteps.pop(t_name, None)
                     tls = wv.get("team_last_seen")
                     if isinstance(tls, dict):
                         for t_name in evicted_teams:
@@ -2512,6 +2598,10 @@ class CoordinatorState:
             raise ValueError(f"steps_delta must be an int in [0, {MAX_STEPS_DELTA}]")
         return steps_delta
 
+    @staticmethod
+    def _safe_nonneg_int(val: object, fallback: int) -> int:
+        return val if type(val) is int and val >= 0 else fallback
+
     def _verify_lease_capability_unlocked(self, lease_id: str, lease_token: str) -> dict:
         if not isinstance(lease_id, str) or not isinstance(lease_token, str) or not lease_token:
             raise PermissionError("Missing lease_id or lease_token")
@@ -2558,8 +2648,9 @@ class CoordinatorState:
         w_cur = self.workers.get(wkey)
         affected_teams: set[str] = set()
         if w_cur is not None:
-            # Scrub revoked/forged DPs from individual and team leaderboards immediately
+            # Scrub revoked/forged DPs & verified DP steps from individual and team leaderboards immediately
             raw_tdps = w_cur.get("team_dps")
+            raw_tsteps = w_cur.get("team_dp_steps")
             if isinstance(raw_tdps, dict):
                 for t_name, t_cnt in raw_tdps.items():
                     affected_teams.add(t_name)
@@ -2570,8 +2661,17 @@ class CoordinatorState:
                             self.teams.pop(t_name, None)
                         else:
                             t_rec["dps_accepted"] = rem
+                            if "dp_steps_accepted" in t_rec:
+                                t_st_rm = self._safe_nonneg_int(
+                                    raw_tsteps.get(t_name) if isinstance(raw_tsteps, dict) else None,
+                                    int(t_cnt) * (1 << self.store.w),
+                                )
+                                cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
+                                t_rec["dp_steps_accepted"] = max(0, cur_t_st - t_st_rm)
             w_cur["dps_accepted"] = 0
+            w_cur["dp_steps_accepted"] = 0
             w_cur["team_dps"] = {}
+            w_cur["team_dp_steps"] = {}
             w_cur["team_last_seen"] = {}
             w_cur["strikes"] = int(w_cur.get("strikes", 0)) + 1
             if w_cur["strikes"] >= self.max_strikes:
@@ -2596,6 +2696,10 @@ class CoordinatorState:
                             self.teams.pop(span_team, None)
                         else:
                             t_rec["dps_accepted"] = rem
+                            if "dp_steps_accepted" in t_rec:
+                                span_st = sum(self.store.read_dp_steps(r) for r in range(r_lo, r_hi))
+                                cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
+                                t_rec["dp_steps_accepted"] = max(0, cur_t_st - span_st)
             else:
                 kept_dp_spans.append(sp)
         self._dp_rec_spans = kept_dp_spans
@@ -2685,23 +2789,36 @@ class CoordinatorState:
                 l_info = self.leases.get(span_lid)
                 if l_info is not None and l_info.get("status") == "revoked":
                     continue
+                dup_steps = self.store.read_dp_steps(rid)
                 wrec = self.workers.get(span_wk)
                 if wrec is not None:
                     prev_dps = int(wrec.get("dps_accepted", 0))
                     if prev_dps > 0:
                         wrec["dps_accepted"] = prev_dps - 1
+                        if "dp_steps_accepted" in wrec:
+                            if prev_dps <= 1:
+                                wrec["dp_steps_accepted"] = 0
+                            else:
+                                cur_w_st = self._safe_nonneg_int(wrec.get("dp_steps_accepted"), 0)
+                                wrec["dp_steps_accepted"] = max(0, cur_w_st - dup_steps)
                         changed = True
                     if span_team:
                         tdps = wrec.get("team_dps")
                         if isinstance(tdps, dict) and int(tdps.get(span_team, 0)) > 0:
                             new_wt = int(tdps[span_team]) - 1
+                            tsteps = wrec.get("team_dp_steps")
                             if new_wt <= 0:
                                 tdps.pop(span_team, None)
+                                if isinstance(tsteps, dict):
+                                    tsteps.pop(span_team, None)
                                 tls = wrec.get("team_last_seen")
                                 if isinstance(tls, dict):
                                     tls.pop(span_team, None)
                             else:
                                 tdps[span_team] = new_wt
+                                if isinstance(tsteps, dict) and span_team in tsteps:
+                                    cur_wt_st = self._safe_nonneg_int(tsteps.get(span_team), 0)
+                                    tsteps[span_team] = max(0, cur_wt_st - dup_steps)
                             t_rec = self.teams.get(span_team)
                             if t_rec is not None:
                                 rem_t = int(t_rec.get("dps_accepted", 0)) - 1
@@ -2709,6 +2826,9 @@ class CoordinatorState:
                                     self.teams.pop(span_team, None)
                                 else:
                                     t_rec["dps_accepted"] = rem_t
+                                    if "dp_steps_accepted" in t_rec:
+                                        cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
+                                        t_rec["dp_steps_accepted"] = max(0, cur_t_st - dup_steps)
                             changed = True
                 elif span_team:
                     # Worker was evicted from self.workers: still keep self.teams consistent
@@ -2719,6 +2839,9 @@ class CoordinatorState:
                             self.teams.pop(span_team, None)
                         else:
                             t_rec["dps_accepted"] = rem_t
+                            if "dp_steps_accepted" in t_rec:
+                                cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
+                                t_rec["dp_steps_accepted"] = max(0, cur_t_st - dup_steps)
                         changed = True
                 self._deduct_rolling_dp_unlocked(span_wk, 1, span_bid)
                 changed = True
@@ -2758,9 +2881,15 @@ class CoordinatorState:
         gpu_info: dict | None = None,
         client_ip: str = "127.0.0.1",
         team: str | None = None,
+        walk_config_magic: int = WALK_CONFIG_MAGIC,
     ) -> dict:
         wid = self._validate_worker_id(worker_id)
         norm_team = self._validate_team(team)
+        if type(walk_config_magic) is not int or walk_config_magic != WALK_CONFIG_MAGIC:
+            raise ValueError(
+                f"Worker walk_config_magic mismatch (got {walk_config_magic!r}, "
+                f"expected {WALK_CONFIG_MAGIC:#x}); please upgrade to the latest eccp131-worker release"
+            )
         trusted, _ = self.check_bearer_auth(bearer_token)
         if not trusted and not self.allow_public_workers:
             raise PermissionError("Valid Authorization Bearer token required")
@@ -2838,10 +2967,12 @@ class CoordinatorState:
                     "worker_id": wid,
                     "team": norm_team,
                     "team_dps": {},
+                    "team_dp_steps": {},
                     "trusted": trusted,
                     "strikes": 0,
                     "banned": False,
                     "dps_accepted": 0,
+                    "dp_steps_accepted": 0,
                     "steps_reported": 0,
                     "batches_accepted": 0,
                     "last_seen": now,
@@ -2851,6 +2982,8 @@ class CoordinatorState:
                 wrec["team"] = norm_team
                 if not isinstance(wrec.get("team_dps"), dict):
                     wrec["team_dps"] = {}
+                if not isinstance(wrec.get("team_dp_steps"), dict):
+                    wrec["team_dp_steps"] = {}
                 wrec["last_seen"] = now
 
             safe_gpu = _sanitize_gpu_info(gpu_info)
@@ -3351,8 +3484,15 @@ class CoordinatorState:
             if accepted_n > 0:
                 bid_now = self._record_rolling_dp_unlocked(now2, wkey, accepted_n)
                 self._dp_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id, lease_team, bid_now))
+            accepted_steps = int(res.get("accepted_steps", 0))
+            dp_weight_now = 1 << self.store.w
             if wrec is not None:
-                wrec["dps_accepted"] = int(wrec.get("dps_accepted", 0)) + accepted_n
+                prev_w_dps = int(wrec.get("dps_accepted", 0))
+                prev_w_steps = self._safe_nonneg_int(
+                    wrec.get("dp_steps_accepted"), prev_w_dps * dp_weight_now
+                )
+                wrec["dps_accepted"] = prev_w_dps + accepted_n
+                wrec["dp_steps_accepted"] = prev_w_steps + accepted_steps
                 wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
                 wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
                 wrec["last_seen"] = now2
@@ -3362,7 +3502,16 @@ class CoordinatorState:
                     if not isinstance(tdps, dict):
                         tdps = {}
                         wrec["team_dps"] = tdps
-                    tdps[lease_team] = int(tdps.get(lease_team, 0)) + accepted_n
+                    prev_wt_dps = int(tdps.get(lease_team, 0))
+                    tdps[lease_team] = prev_wt_dps + accepted_n
+                    tsteps = wrec.get("team_dp_steps")
+                    if not isinstance(tsteps, dict):
+                        tsteps = {}
+                        wrec["team_dp_steps"] = tsteps
+                    prev_wt_steps = self._safe_nonneg_int(
+                        tsteps.get(lease_team), prev_wt_dps * dp_weight_now
+                    )
+                    tsteps[lease_team] = prev_wt_steps + accepted_steps
                     tls = wrec.get("team_last_seen")
                     if not isinstance(tls, dict):
                         tls = {}
@@ -3373,11 +3522,17 @@ class CoordinatorState:
                         self.teams[lease_team] = {
                             "team": lease_team,
                             "dps_accepted": accepted_n,
+                            "dp_steps_accepted": accepted_steps,
                             "batches_accepted": 1,
                             "last_seen": now2,
                         }
                     else:
-                        t_rec["dps_accepted"] = int(t_rec.get("dps_accepted", 0)) + accepted_n
+                        prev_t_dps = int(t_rec.get("dps_accepted", 0))
+                        prev_t_steps = self._safe_nonneg_int(
+                            t_rec.get("dp_steps_accepted"), prev_t_dps * dp_weight_now
+                        )
+                        t_rec["dps_accepted"] = prev_t_dps + accepted_n
+                        t_rec["dp_steps_accepted"] = prev_t_steps + accepted_steps
                         t_rec["batches_accepted"] = int(t_rec.get("batches_accepted", 0)) + 1
                         t_rec["last_seen"] = now2
             if accepted_n > 0 or res["solved"]:
@@ -3533,10 +3688,13 @@ class CoordinatorState:
             active_leases, hw_summary = self._build_hardware_summary_unlocked()
             banned_workers = sum(1 for w in self.workers.values() if isinstance(w, dict) and w.get("banned", False))
             reclaimed_seeds = sum(hi - lo for lo, hi in self.reclaimed_ranges)
+            tot_dps, act_dps, act_steps = self.store.stats_snapshot()
             status = {
                 "campaign": self._campaign_descriptor(),
                 "solved": self.store.solution is not None,
-                "total_dps": self.store.total_records,
+                "total_dps": tot_dps,
+                "active_dps": act_dps,
+                "verified_dp_steps": act_steps,
                 "total_batches_accepted": self.total_batches_accepted,
                 "total_steps_reported": self.total_steps_reported,
                 "active_leases": active_leases,
@@ -3598,11 +3756,10 @@ class CoordinatorState:
 
             w = self.store.w
             dp_weight = 1 << w
-            total_verified_dps = self.store.active_records
-            est_steps = total_verified_dps * dp_weight
+            _, total_verified_dps, est_steps = self.store.stats_snapshot()
             expected_pct = (100.0 * float(est_steps)) / EXPECTED_NEG_MAP_STEPS
             median_pct = (100.0 * float(est_steps)) / MEDIAN_NEG_MAP_STEPS
-            # Exact negation-map birthday CDF: P(collision <= S) = 1 - exp(-S^2 / n)
+            # Exact negation-map birthday CDF over verified archived dp.steps: P(collision <= S) = 1 - exp(-S^2 / n)
             ratio_sq = (float(est_steps) ** 2) / float(ECCP131_N)
             coll_prob = 1.0 if ratio_sq >= 700.0 else max(0.0, min(1.0, -math.expm1(-ratio_sq)))
 
@@ -3627,8 +3784,8 @@ class CoordinatorState:
                         if isinstance(lt, str) and lt:
                             active_lease_teams.setdefault(wk, set()).add(lt)
 
-            denom_dps = max(1, total_verified_dps)
-            eligible_workers: list[tuple[int, str, str, dict, bool]] = []
+            denom_steps = max(1, est_steps)
+            eligible_workers: list[tuple[int, int, str, str, dict, bool]] = []
             team_members: dict[str, set[str]] = {}
             team_active_members: dict[str, set[str]] = {}
             active_workers_cnt = 0
@@ -3636,6 +3793,7 @@ class CoordinatorState:
                 if wv.get("banned", False):
                     continue
                 dps_n = int(wv.get("dps_accepted", 0))
+                row_steps = self._safe_nonneg_int(wv.get("dp_steps_accepted"), dps_n * dp_weight)
                 last_seen = float(wv.get("last_seen", 0.0))
                 is_act = (wk in active_wkeys) or ((now - last_seen) <= ROLLING_RATE_WINDOW_SEC and dps_n > 0)
                 if is_act:
@@ -3649,41 +3807,48 @@ class CoordinatorState:
                         if (t_name in w_lease_teams) or (is_act and cur_team == t_name):
                             team_active_members.setdefault(t_name, set()).add(wk)
                 if dps_n > 0:
-                    eligible_workers.append((dps_n, str(wv.get("worker_id", "")), wk, wv, is_act))
+                    eligible_workers.append((row_steps, dps_n, str(wv.get("worker_id", "")), wk, wv, is_act))
 
-            eligible_workers.sort(key=lambda item: (-item[0], item[1], not bool(item[3].get("trusted", False)), item[2]))
+            eligible_workers.sort(
+                key=lambda item: (-item[0], -item[1], item[2], not bool(item[4].get("trusted", False)), item[3])
+            )
             workers_top = []
-            for rank, (dps_n, wid, _wk, wv, is_act) in enumerate(eligible_workers[:200], start=1):
-                share = min(100.0, max(0.0, 100.0 * float(dps_n) / float(denom_dps)))
+            for rank, (row_steps, dps_n, wid, _wk, wv, is_act) in enumerate(eligible_workers[:200], start=1):
+                share = min(100.0, max(0.0, 100.0 * float(row_steps) / float(denom_steps)))
                 workers_top.append({
                     "rank": rank,
                     "handle": wid,
                     "team": wv.get("team"),
                     "trusted": bool(wv.get("trusted", False)),
                     "dps_accepted": dps_n,
-                    "estimated_steps": dps_n * dp_weight,
+                    "estimated_steps": row_steps,
                     "share_pct": round(share, 3),
                     "active": is_act,
                     "last_seen_unix": float(wv.get("last_seen", 0.0)),
                 })
 
-            eligible_teams: list[tuple[int, str, dict]] = [
-                (int(tv.get("dps_accepted", 0)), t_name, tv)
+            eligible_teams: list[tuple[int, int, str, dict]] = [
+                (
+                    self._safe_nonneg_int(tv.get("dp_steps_accepted"), int(tv.get("dps_accepted", 0)) * dp_weight),
+                    int(tv.get("dps_accepted", 0)),
+                    t_name,
+                    tv,
+                )
                 for t_name, tv in self.teams.items()
                 if int(tv.get("dps_accepted", 0)) > 0
             ]
-            eligible_teams.sort(key=lambda item: (-item[0], item[1]))
+            eligible_teams.sort(key=lambda item: (-item[0], -item[1], item[2]))
             active_teams_cnt = sum(
-                1 for _, t_name, _ in eligible_teams if bool(team_active_members.get(t_name))
+                1 for _, _, t_name, _ in eligible_teams if bool(team_active_members.get(t_name))
             )
             teams_top = []
-            for rank, (dps_n, t_name, tv) in enumerate(eligible_teams[:200], start=1):
-                share = min(100.0, max(0.0, 100.0 * float(dps_n) / float(denom_dps)))
+            for rank, (row_steps, dps_n, t_name, tv) in enumerate(eligible_teams[:200], start=1):
+                share = min(100.0, max(0.0, 100.0 * float(row_steps) / float(denom_steps)))
                 teams_top.append({
                     "rank": rank,
                     "team": t_name,
                     "dps_accepted": dps_n,
-                    "estimated_steps": dps_n * dp_weight,
+                    "estimated_steps": row_steps,
                     "share_pct": round(share, 3),
                     "member_count": len(team_members.get(t_name, ())),
                     "active_members": len(team_active_members.get(t_name, ())),
@@ -3697,6 +3862,7 @@ class CoordinatorState:
                 "w": w,
                 "total_verified_dps": total_verified_dps,
                 "estimated_unique_steps": est_steps,
+                "verified_dp_steps": est_steps,
                 "expected_steps": EXPECTED_NEG_MAP_STEPS,
                 "median_steps": MEDIAN_NEG_MAP_STEPS,
                 "expected_progress_pct": expected_pct,
@@ -4118,6 +4284,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                     gpu_info=doc.get("gpu_info"),
                     client_ip=client_ip,
                     team=doc.get("team"),
+                    walk_config_magic=doc.get("walk_config_magic"),
                 )
                 self._send_json(HTTPStatus.OK, res)
             elif parsed.path == "/api/v1/heartbeat":
@@ -4310,7 +4477,8 @@ class CoordinatorClient:
         return self._request_json("GET", f"/api/v1/leaderboard?limit={min(200, limit)}")
 
     def acquire_lease(self, worker_id: str, requested_seeds: int | None = None,
-                      gpu_info: dict | None = None, team: str | None = None) -> dict:
+                      gpu_info: dict | None = None, team: str | None = None,
+                      walk_config_magic: int | None = WALK_CONFIG_MAGIC) -> dict:
         payload: dict = {"worker_id": worker_id}
         if requested_seeds is not None:
             payload["requested_seeds"] = requested_seeds
@@ -4318,6 +4486,8 @@ class CoordinatorClient:
             payload["gpu_info"] = gpu_info
         if team is not None:
             payload["team"] = team
+        if walk_config_magic is not None:
+            payload["walk_config_magic"] = walk_config_magic
         return self._request_json(
             "POST",
             "/api/v1/lease",
@@ -4852,7 +5022,7 @@ class CpuSimulatedWalkEngine:
             raise ValueError("batch_per_thread must be None or an int >= 1")
         self.batch_per_thread = resolved_b
         self.total_walks = self.num_threads * self.batch_per_thread
-        self.max_len = min(UINT64_MAX, 20 * (1 << w)) if max_len is None else max_len
+        self.max_len = min(UINT64_MAX, DEFAULT_MAX_LEN_MULT * (1 << w)) if max_len is None else max_len
         self.q_point = q_point
         self.tag = bytes(tag)
         self.track_collisions = track_collisions
@@ -6090,6 +6260,13 @@ class DistributedLeaseWorker:
             self._log(f"{tag_id} | Campaign already solved on {safe_url}")
             return {"solved": True, "batches_ran": 0, "uploaded_dps": 0}
         campaign = st0["campaign"]
+        camp_wcfg = campaign.get("walk_config_magic")
+        if type(camp_wcfg) is not int or camp_wcfg != WALK_CONFIG_MAGIC:
+            raise RuntimeError(
+                f"Worker walk_config mismatch with coordinator "
+                f"(coordinator={camp_wcfg!r}, worker={WALK_CONFIG_MAGIC:#x}); "
+                f"please upgrade to the latest eccp131-worker release."
+            )
         q_point = (int(campaign["q_point_x_hex"], 16), int(campaign["q_point_y_hex"], 16))
         tag = bytes.fromhex(campaign["tag_hex"])
 

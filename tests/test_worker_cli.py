@@ -638,12 +638,22 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
                 parsed = json.loads(blk)
                 self.assertEqual(parsed.get("@context"), "https://schema.org")
 
-        # Verify Probability chart appears above the 3-card plain-English overview on index.html
+        # Verify Probability chart appears above the 3-card plain-English overview & EFF pledge is present
         idx_html = (web_dir / "index.html").read_text(encoding="utf-8")
         self.assertLess(
             idx_html.index("Probability of Finding the Solution"),
             idx_html.index("How big is the target?"),
         )
+        self.assertIn("Electronic Frontier Foundation (EFF)", idx_html)
+        self.assertIn("dp.steps", idx_html)
+
+        math_html = (web_dir / "math.html").read_text(encoding="utf-8")
+        self.assertIn("108.8-bit", math_html)
+        self.assertIn("130.2-bit", math_html)
+        self.assertIn("secp256k1", math_html)
+        self.assertIn("GLV", math_html)
+        self.assertIn("Replay &amp; solve", math_html)
+        self.assertNotIn("Solve &ell; in &lt;1 ms", math_html)
 
         # Verify custom 404 page exists with noindex and no canonical tag
         not_found_html = (web_dir / "404.html").read_text(encoding="utf-8")
@@ -802,6 +812,7 @@ class TestHardwareTelemetryAndSummary(unittest.TestCase):
                 import json
                 camp_doc = {
                     "w": 4,
+                    "walk_config_magic": s131.WALK_CONFIG_MAGIC,
                     "q_point_x_hex": "0x3aa6f004fc62e2da1ed0bfb62c3ffb568",
                     "q_point_y_hex": "0x9c21c284ba8a445bb2701bf55e3a67ed",
                     "tag_hex": "656363703133312d7631",

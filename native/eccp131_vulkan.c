@@ -60,7 +60,7 @@
 
 static const uint32_t MASK28          = 0x0fffffffu;
 static const uint64_t SNAP_MASK       = 1023ULL;
-static const uint32_t SNAP_WINDOW     = 8u;
+static const uint32_t SNAP_WINDOW     = 16u;
 static const size_t   INIT_CHUNK_DISCRETE   = 16384u;
 static const size_t   INIT_CHUNK_INTEGRATED = 4096u;
 static const size_t   INIT_CHUNK_CPU        = 1024u;

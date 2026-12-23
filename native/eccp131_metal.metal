@@ -13,7 +13,7 @@
  *      60-bit exact tail + xa==0 early exit in walk kernels (scalar per-lane in divergent kernels).
  *   3. Ping-Pong Fused Single-Pass walk kernels (1 read + 1 write of 40 B/walk per step):
  *        - eccp131_walk_fast_metal_kernel: phase-locked pure-fast kernel (zero snap/cycle logic
- *          during steps 8..1023 mod 1024; snap + max_len check once on exit when landing on m==0).
+ *          during steps 16..1023 mod 1024; snap + max_len check once on exit when landing on m==0).
  *        - eccp131_walk_metal_kernel: full snap/cycle/max_len kernel for arbitrary phases & sizes.
  *        - Threadgroup-memory 256-entry pre-added walk table (10 KB) + threadgroup prefix slots
  *          (remaining <= 22 KB), spilling overflow prefix slots to unified device memory.
@@ -40,7 +40,7 @@ constant uint MASK30            = 0x3fffffffu;
 constant uint TABLE_LEN         = 256u;
 constant uint TABLE_MASK        = 255u;
 constant ulong SNAP_MASK        = 1023UL;
-constant uint SNAP_WINDOW       = 8u;
+constant uint SNAP_WINDOW       = 16u;
 constant ulong DEGEN_FLAG       = 1UL << 63;
 
 /* Certicom ECCp-131 prime p in 5x28-bit little-endian limbs (R = 2^140) */
