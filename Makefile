@@ -100,7 +100,13 @@ test: all
 bench: all
 	python3 -u eccp131_solver.py --bench
 
+web:
+	ASTRO_TELEMETRY_DISABLED=1 npm --prefix site run build
+
+web-dev:
+	ASTRO_TELEMETRY_DISABLED=1 npm --prefix site run dev
+
 clean:
 	rm -f native/libeccp131_cpu_replay.dylib native/libeccp131_cpu_replay.so native/libeccp131_radix_store.dylib native/libeccp131_radix_store.so native/libeccp131_cuda.so native/eccp131_cuda_fatbin.o native/libeccp131_metal.dylib native/libeccp131_vulkan.dylib native/libeccp131_vulkan.so
 
-.PHONY: all cuda metal vulkan vulkan-shaders cuda-fatbin test bench clean
+.PHONY: all cuda metal vulkan vulkan-shaders cuda-fatbin test bench web web-dev clean

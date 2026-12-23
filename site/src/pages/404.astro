@@ -1,0 +1,27 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { SITE_NAME } from '../data/site';
+---
+
+<BaseLayout
+  title={`404 — Page Not Found | ${SITE_NAME}`}
+  description="The requested page on eccp131.org could not be found."
+  noindex={true}
+  maxWidth="820px"
+>
+  <section class="card" style="text-align: center; padding: 44px 24px;">
+    <div class="eyebrow">404 &middot; Not Found</div>
+    <h1>Walk Missed the Curve</h1>
+    <p class="lead" style="margin: 0 auto 18px;">
+      That URL doesn&rsquo;t exist on <code>eccp131.org</code>. Head back to the live distributed search,
+      read the blog, or explore the math and GPU architecture.
+    </p>
+    <div class="cta-row" style="justify-content: center;">
+      <a class="btn" href="/">Live Search &rarr;</a>
+      <a class="btn sec" href="/blog">Blog</a>
+      <a class="btn sec" href="/math">The Math</a>
+      <a class="btn sec" href="/gpu">GPU Solver</a>
+      <a class="btn sec" href="/about">About</a>
+    </div>
+  </section>
+</BaseLayout>

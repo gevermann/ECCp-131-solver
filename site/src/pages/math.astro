@@ -1,0 +1,403 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { AUTHOR, OG_IMAGE, PERSON_LD, SITE_URL } from '../data/site';
+
+const techArticleLd = {
+  '@context': 'https://schema.org',
+  '@type': 'TechArticle',
+  headline: "The Math Behind ECCp-131 — Elliptic Curve Cryptography & Pollard's Rho",
+  description:
+    "Plain-English and mathematical guide to the 1997 Certicom ECCp-131 elliptic curve discrete logarithm problem and Pollard's rho distinguished points.",
+  url: `${SITE_URL}/math`,
+  image: OG_IMAGE,
+  author: PERSON_LD,
+};
+---
+
+<BaseLayout
+  title="The Math Behind ECCp-131 — Elliptic Curve Cryptography & Pollard’s Rho"
+  description="How the 1997 Certicom ECCp-131 elliptic curve discrete logarithm challenge works, Pollard's rho distinguished points, and why 256-bit ECC stays safe."
+  canonicalPath="/math"
+  activeNav="math"
+  ogType="article"
+  ogTitle="The Math Behind ECCp-131 — Elliptic Curve Cryptography & Pollard's Rho"
+  ogDescription="How elliptic curve point addition works, what makes the 1997 Certicom ECCp-131 puzzle special, and how Pollard's rho turns brute force into a solvable distributed GPU search."
+  twitterTitle="The Math Behind ECCp-131 — Elliptic Curve Cryptography & Pollard's Rho"
+  twitterDescription="How elliptic curve cryptography works, why Certicom ECCp-131 has stood unbroken since 1997, and how Pollard's rho with distinguished points solves it."
+  jsonLd={techArticleLd}
+  maxWidth="1040px"
+>
+  <header class="hero">
+    <div class="eyebrow">Cryptographic Foundations</div>
+    <h1>The Math Behind ECCp-131</h1>
+    <p class="lead">
+      Elliptic Curve Cryptography secures everything from HTTPS websites to Bitcoin using a remarkably simple
+      one-way mathematical trapdoor. Here is how elliptic curves work, what makes the 1997 Certicom ECCp-131
+      puzzle special, and how Pollard&rsquo;s rho turns an impossible brute-force search into a solvable
+      community GPU effort.
+    </p>
+  </header>
+
+  <section class="card">
+    <h2>1. The One-Way Trapdoor: Adding Points on an Elliptic Curve</h2>
+    <div class="grid-2">
+      <div>
+        <p>
+          An <strong>elliptic curve</strong> is the set of points <code>(x, y)</code> satisfying a short cubic
+          equation:
+        </p>
+        <div class="formula">y&sup2; &equiv; x&sup3; + a&middot;x + b &nbsp;(mod p)</div>
+        <p>
+          Over ordinary real numbers, you can &ldquo;add&rdquo; any two points <code>P</code> and <code>R</code>{" "}
+          on the curve geometrically: draw a straight line through <code>P</code> and <code>R</code>, find the
+          third point where the line intersects the curve, and flip it vertically across the <code>x</code>-axis.
+          That reflected point is defined as <code>P + R</code>.
+        </p>
+        <p>
+          In cryptography, we replace smooth real numbers with <strong>clock arithmetic modulo a huge prime <code>p</code></strong>.
+          The curve turns into a scrambled cloud of discrete coordinates, yet the exact same algebraic slope
+          formulas still form a mathematically well-behaved group:
+        </p>
+        <div class="formula">
+          &lambda; = (y<sub>2</sub> &minus; y<sub>1</sub>) &middot; (x<sub>2</sub> &minus; x<sub>1</sub>)<sup>&minus;1</sup> mod p<br />
+          x<sub>3</sub> = &lambda;&sup2; &minus; x<sub>1</sub> &minus; x<sub>2</sub> mod p, &nbsp; y<sub>3</sub> = &lambda;(x<sub>1</sub> &minus; x<sub>3</sub>) &minus; y<sub>1</sub> mod p
+        </div>
+        <p>
+          Repeating this addition <code>&ell;</code> times starting from a public base point <code>P</code>{" "}
+          produces a public key <code>Q = &ell;&middot;P</code>. Using double-and-add, computing <code>Q</code>{" "}
+          from a 131-bit secret <code>&ell;</code> takes fewer than <strong>200 steps</strong> (microseconds).
+          Going backwards &mdash; recovering <code>&ell;</code> given only <code>P</code> and <code>Q</code> &mdash;
+          is the <strong>Elliptic Curve Discrete Logarithm Problem (ECDLP)</strong>.
+        </p>
+      </div>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 360 230" role="img" aria-label="Geometric elliptic curve point addition P + R">
+          <line x1="22" y1="115" x2="342" y2="115" stroke="#26354d" stroke-width="1.2" />
+          <line x1="175.9" y1="16" x2="175.9" y2="212" stroke="#26354d" stroke-width="1.2" />
+          <text x="338" y="109" fill="#6f82a0" font-family="ui-monospace, monospace" font-size="10" text-anchor="end">x</text>
+          <text x="182" y="25" fill="#6f82a0" font-family="ui-monospace, monospace" font-size="10">y</text>
+          <path d="M 310.9 190.5 L 301.7 181.5 L 286.4 167.7 L 268.0 153.9 L 249.2 145.1 L 231.2 143.8 L 206.6 151.3 L 175.9 164.3 L 145.2 174.5 L 120.7 178.4 L 96.2 176.7 L 77.7 169.7 L 62.4 157.4 L 53.2 143.4 L 48.3 129.0 L 46.8 115.0 L 48.3 101.0 L 53.2 86.6 L 62.4 72.6 L 77.7 60.3 L 96.2 53.3 L 120.7 51.6 L 145.2 55.5 L 175.9 65.7 L 206.6 78.7 L 231.2 86.2 L 249.2 84.9 L 268.0 76.1 L 286.4 62.3 L 301.7 48.5 L 310.9 39.5"
+                fill="none" stroke="#38bdf8" stroke-width="2.4" />
+          <line x1="53.2" y1="56.7" x2="286.4" y2="90.2" stroke="#fbbf24" stroke-width="1.7" stroke-dasharray="5 3" />
+          <line x1="249.3" y1="84.9" x2="249.3" y2="145.1" stroke="#34d399" stroke-width="1.7" stroke-dasharray="4 3" />
+          <circle cx="77.7" cy="60.3" r="5" fill="#38bdf8" stroke="#080c12" stroke-width="1.8" />
+          <text x="69" y="49" fill="#e6edf7" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="end">P</text>
+          <circle cx="206.6" cy="78.7" r="5" fill="#38bdf8" stroke="#080c12" stroke-width="1.8" />
+          <text x="206.6" y="67" fill="#e6edf7" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">R</text>
+          <circle cx="249.3" cy="84.9" r="4.5" fill="#fbbf24" stroke="#080c12" stroke-width="1.8" />
+          <text x="257" y="103" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="10" text-anchor="start">&minus;(P+R)</text>
+          <circle cx="249.3" cy="145.1" r="5.5" fill="#34d399" stroke="#080c12" stroke-width="1.8" />
+          <text x="260" y="138" fill="#34d399" font-family="ui-monospace, monospace" font-size="11" font-weight="700">P + R</text>
+        </svg>
+        <div class="fig-cap">
+          <strong>Chord-and-reflect rule</strong> on <code>y&sup2; = x&sup3; &minus; 3x + 3</code>: the line through{" "}
+          <code>P</code> and <code>R</code> hits a third point <code>&minus;(P+R)</code>, which reflects across
+          the <code>x</code>-axis to yield <code>P + R</code>. Over a finite prime field <code>F<sub>p</sub></code>,
+          the identical slope formula jumps unpredictably across <code>n</code> points.
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. The 1997 Certicom ECCp-131 Challenge Curve</h2>
+    <p>
+      In November 1997, Certicom published a ladder of elliptic curve challenges (<code>ECCp-79</code> through{" "}
+      <code>ECCp-359</code>) to benchmark real-world progress against the ECDLP. Smaller prime curves fell quickly:{" "}
+      <code>ECCp-97</code> in 1999 and <code>ECCp-109</code> in 2002 (taking ~10,000 volunteers 549 days). The
+      special Koblitz binary curve <code>ECC2K-130</code> fell in 2009&ndash;2010 using a fast Frobenius
+      automorphism. <strong>ECCp-131 is the smallest general prime-field Certicom challenge still unsolved
+      nearly three decades later.</strong>
+    </p>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Parameter</th>
+            <th>Role</th>
+            <th>Exact Value (Certicom <code>challenge-2009.pdf</code>, p. 48)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Prime <code>p</code></strong></td>
+            <td>131-bit prime field modulus (<code>&approx; 1.550 &times; 10<sup>39</sup></code>)</td>
+            <td class="mono">0x048E1D43F293469E33194C43186B3ABC0B</td>
+          </tr>
+          <tr>
+            <td><strong>Coefficient <code>a</code></strong></td>
+            <td>Curve equation <code>y&sup2; = x&sup3; + ax + b</code></td>
+            <td class="mono">0x041CB121CE2B31F608A76FC8F23D73CB66</td>
+          </tr>
+          <tr>
+            <td><strong>Coefficient <code>b</code></strong></td>
+            <td>Curve constant term</td>
+            <td class="mono">0x02F74F717E8DEC90991E5EA9B2FF03DA58</td>
+          </tr>
+          <tr>
+            <td><strong>Order <code>n</code></strong></td>
+            <td>Prime number of curve points (cofactor <code>h = 1</code>)</td>
+            <td class="mono">0x048E1D43F293469E317F7ED728F6B8E6F1</td>
+          </tr>
+          <tr>
+            <td><strong>Base Point <code>P</code></strong></td>
+            <td>Generator <code>(P<sub>x</sub>, P<sub>y</sub>)</code></td>
+            <td class="mono">(0x03DF84A96B5688EF574FA91A32E197198A,<br />&nbsp;0x014721161917A44FB7B4626F36F0942E71)</td>
+          </tr>
+          <tr class="highlight">
+            <td><strong>Target <code>Q = &ell;&middot;P</code></strong></td>
+            <td>Public key whose secret <code>&ell;</code> we seek</td>
+            <td class="mono">(0x03AA6F004FC62E2DA1ED0BFB62C3FFB568,<br />&nbsp;0x009C21C284BA8A445BB2701BF55E3A67ED)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="birthday">
+    <h2>3. Why Brute Force Fails &mdash; and How Pollard&rsquo;s Rho Wins</h2>
+    <p>
+      Trying every possible secret <code>&ell; = 1, 2, 3, &hellip;</code> would take up to{" "}
+      <strong>1.55 duodecillion</strong> (<code>1.55 &times; 10<sup>39</sup></code>) guesses &mdash; billions of
+      times longer than the age of the universe even with every computer on Earth.
+    </p>
+    <p>
+      Instead, we use <strong>Pollard&rsquo;s rho algorithm</strong>, powered by the <strong>birthday paradox</strong>.
+      Just as it takes only 23 people in a room (not 183) to have a 50% chance of sharing a birthday out of 365 days,
+      random walks on a group of size <code>n</code> collide after roughly <strong><code>&radic;n</code></strong>{" "}
+      steps instead of <code>n</code>!
+    </p>
+    <div class="diagram-box" style="margin: 14px 0;">
+      <svg viewBox="0 0 760 215" role="img" aria-label="Two independent Pollard's rho walks colliding and coalescing onto a shared Distinguished Point">
+        <defs>
+          <marker id="arr-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+          </marker>
+          <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+          <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+          </marker>
+        </defs>
+        <path d="M 54 54 C 115 34, 155 76, 210 58 C 258 43, 286 84, 338 104" fill="none" stroke="#38bdf8" stroke-width="2.4" marker-end="url(#arr-c)" />
+        <circle cx="54" cy="54" r="6" fill="#38bdf8" />
+        <text x="16" y="34" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="start">Walk 1 (seed t1)</text>
+        <text x="188" y="34" fill="#8b9bb4" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">X = a1*P + b1*Q</text>
+
+        <path d="M 54 164 C 122 184, 175 138, 228 156 C 276 172, 294 134, 338 114" fill="none" stroke="#fbbf24" stroke-width="2.4" marker-end="url(#arr-a)" />
+        <circle cx="54" cy="164" r="6" fill="#fbbf24" />
+        <text x="16" y="191" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="start">Walk 2 (seed t2)</text>
+        <text x="188" y="191" fill="#8b9bb4" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">Y = a2*P + b2*Q</text>
+
+        <circle cx="350" cy="109" r="8" fill="#e6edf7" stroke="#34d399" stroke-width="3" />
+        <text x="350" y="88" fill="#e6edf7" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">Collision!</text>
+        <text x="370" y="168" fill="#8b9bb4" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">Walks merge &amp; lock step</text>
+
+        <path d="M 360 109 C 425 109, 455 86, 515 109 C 560 126, 590 109, 636 109" fill="none" stroke="#34d399" stroke-width="3" marker-end="url(#arr-g)" />
+        <text x="506" y="82" fill="#34d399" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">Identical deterministic steps</text>
+        <text x="508" y="136" fill="#8b9bb4" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">(avg. 2^30 &approx; 1.07B steps to DP)</text>
+
+        <rect x="644" y="85" width="96" height="48" rx="8" fill="rgba(52, 211, 153, 0.14)" stroke="#34d399" stroke-width="2" />
+        <text x="692" y="106" fill="#34d399" font-family="ui-monospace, monospace" font-size="11" font-weight="700" text-anchor="middle">DP Match</text>
+        <text x="692" y="122" fill="#e6edf7" font-family="ui-monospace, monospace" font-size="9.5" text-anchor="middle">30 zero bits</text>
+        <text x="692" y="156" fill="#c7f9e5" font-family="ui-monospace, monospace" font-size="10" text-anchor="middle">Solve &ell; in &lt;1 ms</text>
+      </svg>
+      <div class="fig-cap">
+        <strong>Parallel Pollard&rsquo;s rho with Distinguished Points:</strong> Thousands of GPUs launch independent
+        walks from unique seeds. Because each next step depends <em>only</em> on the current point&rsquo;s{" "}
+        <code>x</code>-coordinate, any two walks that ever touch the same curve point follow the exact same trail
+        until both submit the identical Distinguished Point to the coordinator.
+      </div>
+    </div>
+    <p>
+      Every step adds one of 256 fixed precomputed jump points <code>R<sub>j</sub> = u<sub>j</sub>&middot;P + v<sub>j</sub>&middot;Q</code>,
+      chosen deterministically from 8 bits of the current point&rsquo;s <code>x</code>-coordinate. That means every
+      point visited along a walk is a known combination <code>a&middot;P + b&middot;Q</code>. When two different
+      walks land on the same point (or its mirror image <code>&minus;X</code>):
+    </p>
+    <div class="formula">a<sub>1</sub>&middot;P + b<sub>1</sub>&middot;Q = &plusmn;(a<sub>2</sub>&middot;P + b<sub>2</sub>&middot;Q) &nbsp;&rArr;&nbsp; &ell; &equiv; (a<sub>1</sub> &#x2213; a<sub>2</sub>) &middot; (&plusmn;b<sub>2</sub> &minus; b<sub>1</sub>)<sup>&minus;1</sup> &nbsp;(mod n)</div>
+    <p>
+      With probability <code>1 &minus; 1/n</code>, the denominator is nonzero and the hidden 131-bit secret{" "}
+      <code>&ell;</code> drops out instantly. For a broader overview and visual comparison of ECDLP algorithms
+      (including Baby-step Giant-step, Pollard&rsquo;s rho, and Pollard&rsquo;s Kangaroo), see{" "}
+      <a class="inline-link" href="https://ecdlp.live/algorithms" target="_blank" rel="noopener noreferrer">ecdlp.live/algorithms &nearr;</a>.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>4. Three Mathematical Accelerators in Our Solver</h2>
+    <div class="grid-3">
+      <div class="mini-box">
+        <h3>Negation Map (&radic;2 Speedup)</h3>
+        <p>
+          Because <code>(x, y)</code> and <code>(x, &minus;y)</code> share the exact same <code>x</code>-coordinate,
+          every curve point pairs with its negation for free. After each step we canonicalize <code>&#123;X, &minus;X&#125;</code>{" "}
+          to the even-<code>y</code> representative, halving the state space to <code>n/2</code> and cutting
+          expected steps by <strong><code>&radic;2 = 1.414&times;</code></strong>: from <code>49.3Q</code> plain
+          steps down to <strong><code>34.9 quintillion</code> raw steps</strong>. Stateless 2-cycle breaking and
+          canonical-vertex cycle escapes keep merged walks coalesced even when they arrive at different ages.
+        </p>
+      </div>
+      <div class="mini-box">
+        <h3>Distinguished Points (w = 30)</h3>
+        <p>
+          Storing all 34.9 quintillion visited points would take hundreds of exabytes. Instead, GPUs only emit a
+          52-byte <strong>Distinguished Point (DP)</strong> when the bottom <code>w = 30</code> bits of Montgomery{" "}
+          <code>x</code> are zero &mdash; about <strong>1 in 1.07 billion steps</strong>. A full campaign generates
+          ~32.5 billion checkpoints (~1.7 TB raw + 520 GB radix index), fitting comfortably on a single 4 TB NVMe
+          drive while allowing thousands of volunteers to share one collision table.
+        </p>
+      </div>
+      <div class="mini-box">
+        <h3>Scalar-Free Walks &amp; Cheat-Proof Audits</h3>
+        <p>
+          Our GPUs never waste registers tracking <code>(a, b)</code> during the walk &mdash; they only store the
+          64-bit starting seed <code>t</code>! Because every walk is 100% deterministic from <code>t</code>, the
+          coordinator replays two colliding seeds on CPU in C11 to recover <code>(a<sub>1</sub>, b<sub>1</sub>)</code>{" "}
+          and <code>(a<sub>2</sub>, b<sub>2</sub>)</code>. Better yet, the same C11 replayer randomly spot-audits
+          public submissions so fake checkpoints are caught and banned automatically.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="security">
+    <h2>5. Does Solving ECCp-131 Threaten Bitcoin, HTTPS, or Modern Encryption?</h2>
+    <p>
+      <strong>No &mdash; not even remotely.</strong> Because Pollard&rsquo;s rho scales as <code>&radic;n</code>,
+      every <strong>+2 bits</strong> of curve size doubles the total compute needed. Moving from 131 bits to
+      modern 256-bit curves adds 125 bits &mdash; multiplying the difficulty by roughly{" "}
+      <strong><code>2<sup>62.9</sup> &approx; 8.6 quintillion times</code></strong>!
+    </p>
+    <div style="overflow-x: auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Curve</th>
+            <th class="num">Key Size</th>
+            <th class="num">Expected Raw Steps</th>
+            <th class="num">Relative Difficulty</th>
+            <th class="num">Est. RTX 5090-Hours</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Certicom ECCp-109</strong></td>
+            <td class="num">109-bit</td>
+            <td class="num">~2.11 &times; 10<sup>16</sup></td>
+            <td class="num">0.00060&times;</td>
+            <td class="num">~171 hrs</td>
+            <td>Solved (2002)</td>
+          </tr>
+          <tr class="highlight">
+            <td><strong>Certicom ECCp-131</strong></td>
+            <td class="num">131-bit</td>
+            <td class="num"><strong>3.49 &times; 10<sup>19</sup></strong></td>
+            <td class="num"><strong>1&times;</strong></td>
+            <td class="num"><strong>~284,000 hrs</strong></td>
+            <td><strong>Active Open Search</strong></td>
+          </tr>
+          <tr>
+            <td><strong>NIST P-256 / Bitcoin <code>secp256k1</code></strong></td>
+            <td class="num">256-bit</td>
+            <td class="num">3.02 &times; 10<sup>38</sup></td>
+            <td class="num"><strong>8.6 &times; 10<sup>18</sup>&times;</strong></td>
+            <td class="num">~2.45 &times; 10<sup>24</sup> hrs</td>
+            <td>Completely Safe (classical)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout">
+      <strong>Put in perspective:</strong> If solving ECCp-131 takes ~12 days on 1,000 RTX 5090s, breaking a
+      single 256-bit Bitcoin or HTTPS key with Pollard&rsquo;s rho would take <strong>~280 quadrillion years</strong>{" "}
+      on those same 1,000 GPUs (~280 quintillion years on a single RTX 5090). ECCp-131 sits in the rare scientific
+      sweet spot: hard enough to stand unbroken since 1997, yet finally reachable with modern GPUs and open collaboration.
+    </div>
+    <div class="cta-row">
+      <a class="btn" href="/gpu">Next: Inside the GPU Solver &amp; Speed Curve &rarr;</a>
+      <a class="btn sec" href="/">Back to Live Search &amp; Join &rarr;</a>
+    </div>
+  </section>
+
+  <footer slot="footer">
+    Open-source MIT implementation &amp; C11/CUDA/Metal/Vulkan source code on{" "}
+    <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">github.com/gevermann/ECCp-131-solver</a>{" "}
+    &middot; <a class="inline-link" href="/blog">Blog</a>{" "}
+    &middot; <a class="inline-link" href="/about">About</a>{" "}
+    &middot; Further reading on ECDLP algorithms at{" "}
+    <a class="inline-link" href="https://ecdlp.live/algorithms" target="_blank" rel="noopener noreferrer">ecdlp.live/algorithms &nearr;</a>.
+  </footer>
+</BaseLayout>
+
+<style>
+  .formula {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--cyan);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin: 12px 0;
+    font-family: var(--mono);
+    font-size: 0.9rem;
+    color: var(--text);
+    overflow-x: auto;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    gap: 20px;
+    align-items: center;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+    margin-top: 12px;
+  }
+  @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .mini-box {
+    background: rgba(8, 12, 18, 0.58);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .mini-box h3 { margin-top: 0; font-size: 0.94rem; color: var(--accent); }
+  .mini-box p { font-size: 0.86rem; }
+
+  .diagram-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+  }
+  .diagram-box svg { width: 100%; height: auto; display: block; }
+  .fig-cap {
+    margin-top: 8px;
+    font-size: 0.79rem;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; margin-top: 10px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(34, 48, 71, 0.75); }
+  th { font-size: 0.73rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  td.mono { font-family: var(--mono); font-size: 0.82rem; color: #c7f9e5; word-break: break-all; }
+  td.num, th.num { text-align: right; font-family: var(--mono); }
+  tr.highlight td { background: rgba(52, 211, 153, 0.06); }
+
+  .callout {
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.09), rgba(56, 189, 248, 0.07)), var(--bg2);
+    border: 1px solid rgba(52, 211, 153, 0.35);
+    border-radius: 10px;
+    padding: 16px 18px;
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 0.94rem;
+  }
+  .callout strong { color: var(--accent); }
+</style>

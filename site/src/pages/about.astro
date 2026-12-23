@@ -1,0 +1,168 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { AUTHOR, SITE_URL } from '../data/site';
+
+const profileLd = {
+  '@context': 'https://schema.org',
+  '@type': 'ProfilePage',
+  url: `${SITE_URL}/about`,
+  name: 'About Gunnar Evermann — ECCp-131 Open Search',
+  mainEntity: {
+    '@type': 'Person',
+    '@id': AUTHOR.personId,
+    name: AUTHOR.name,
+    description:
+      'Computer scientist specializing in machine learning and HealthAI, creator of the open-source ECCp-131 distributed GPU solver, and author of Dad Strength Daily.',
+    knowsAbout: [
+      'Machine Learning',
+      'HealthAI',
+      'Computer Science',
+      'GPU Computing',
+      'Elliptic Curve Cryptography',
+    ],
+    url: AUTHOR.aboutUrl,
+    sameAs: [
+      AUTHOR.dsdUrl,
+      AUTHOR.xUrl,
+      AUTHOR.threadsUrl,
+      AUTHOR.githubProfileUrl,
+    ],
+  },
+};
+---
+
+<BaseLayout
+  title="About — Gunnar Evermann & the ECCp-131 Open Distributed Search"
+  description="About Gunnar Evermann: computer scientist in machine learning & HealthAI, creator of the ECCp-131 GPU solver, and author of Dad Strength Daily."
+  canonicalPath="/about"
+  activeNav="about"
+  ogType="profile"
+  ogDescription="Meet the computer scientist behind the open-source ECCp-131 GPU solver: machine learning in HealthAI, high-performance GPU side projects, and Dad Strength Daily."
+  twitterTitle="About — Gunnar Evermann & the ECCp-131 Open Search"
+  twitterDescription="Computer scientist working in machine learning & HealthAI, creator of the open-source ECCp-131 GPU solver, and author of dadstrengthdaily.com."
+  jsonLd={profileLd}
+  maxWidth="1040px"
+>
+  <header class="hero">
+    <div class="eyebrow">About the Project &amp; Creator</div>
+    <h1>Who&rsquo;s Behind the ECCp-131 Search</h1>
+    <p class="lead">
+      ECCp-131 Open Search is an independent, MIT-licensed distributed computing project built to test how fast
+      modern consumer GPUs &mdash; and an open community of volunteers &mdash; can crack a 29-year-old
+      elliptic curve cryptography challenge.
+    </p>
+  </header>
+
+  <section class="card">
+    <h2>About Gunnar Evermann</h2>
+    <p>
+      Hi, I&rsquo;m <strong>Gunnar Evermann</strong> &mdash; a computer scientist (mostly a machine learning guy)
+      who works in <strong>HealthAI</strong>.
+    </p>
+    <p>
+      Outside of work and tinkering with low-level GPU kernels like this elliptic curve solver, I write{" "}
+      <a class="inline-link" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">Dad Strength Daily</a>{" "}
+      (<code>dadstrengthdaily.com</code>), an evidence-based blog covering strength training, longevity, and practical
+      health.
+    </p>
+    <div class="link-grid">
+      <a class="social-card featured" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">
+        <span class="social-label">Blog</span>
+        <span class="social-title">dadstrengthdaily.com &nearr;</span>
+        <span class="social-desc">Evidence-based strength, health, and longevity writing at Dad Strength Daily.</span>
+      </a>
+      <a class="social-card" href={AUTHOR.xUrl} target="_blank" rel="noopener me">
+        <span class="social-label">X / Twitter</span>
+        <span class="social-title">@dadstrengthday &nearr;</span>
+        <span class="social-desc">Follow updates on HealthAI, Dad Strength Daily, and ECCp-131 GPU benchmarks.</span>
+      </a>
+      <a class="social-card" href={AUTHOR.threadsUrl} target="_blank" rel="noopener me">
+        <span class="social-label">Threads</span>
+        <span class="social-title">@dailydadstrength &nearr;</span>
+        <span class="social-desc">Notes and ongoing discussions on Threads.</span>
+      </a>
+      <a class="social-card" href={AUTHOR.githubProfileUrl} target="_blank" rel="noopener me">
+        <span class="social-label">GitHub Profile</span>
+        <span class="social-title">github.com/gevermann &nearr;</span>
+        <span class="social-desc">Open-source repositories including ECCp-131-solver and ecdlp-live-toolkit.</span>
+      </a>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Why Build an Open ECCp-131 Solver?</h2>
+    <p>
+      Certicom published the <strong>ECCp-131</strong> prime-field discrete logarithm challenge in 1997 to benchmark
+      real-world elliptic curve security margins. Nearly three decades later, it remains unsolved &mdash; yet modern
+      GPUs (NVIDIA Blackwell/Ada, Apple Silicon Metal, and AMD/Intel Vulkan) bring its ~3.49 &times; 10<sup>19</sup>{" "}
+      expected negation-map steps into reach for an open, cryptographically verified community search.
+    </p>
+    <p>
+      Every line of the solver, C11 verifier, and coordinator is open source under the MIT license, and every
+      distinguished point on the leaderboard is independently audited for mathematical validity. If you have
+      questions, spot a bug, or want to collaborate on GPU compute or burn-in testing, feel free to reach out at{" "}
+      <a class="inline-link" href={`mailto:${AUTHOR.contactEmail}`}>{AUTHOR.contactEmail}</a> or open an issue on GitHub.
+    </p>
+    <div class="cta-row">
+      <a class="btn" href="/blog/dabbling-in-cryptography">Read Post #1: Dabbling in Cryptography &rarr;</a>
+      <a class="btn sec" href="/">Join the Live Search &rarr;</a>
+      <a class="btn sec" href="/math">The Math Behind ECCp-131 &rarr;</a>
+      <a class="btn sec" href="/gpu">GPU Solver &amp; Speed Curve &rarr;</a>
+    </div>
+  </section>
+
+  <footer slot="footer">
+    Built by Gunnar Evermann &middot;{" "}
+    <a class="inline-link" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">dadstrengthdaily.com</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.xUrl} target="_blank" rel="noopener me">X (@dadstrengthday)</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.threadsUrl} target="_blank" rel="noopener me">Threads (@dailydadstrength)</a> &middot;{" "}
+    <a class="inline-link" href="/blog">Blog</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+  </footer>
+</BaseLayout>
+
+<style>
+  .link-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+  }
+  @media (max-width: 680px) { .link-grid { grid-template-columns: 1fr; } }
+  .social-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    text-decoration: none;
+    background: rgba(8, 12, 18, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 15px 18px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .social-card:hover {
+    border-color: var(--accent);
+    background: rgba(15, 22, 34, 0.85);
+  }
+  .social-card.featured {
+    border-color: rgba(52, 211, 153, 0.45);
+    background: rgba(52, 211, 153, 0.06);
+  }
+  .social-label {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--cyan);
+  }
+  .social-card.featured .social-label { color: var(--accent); }
+  .social-title {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .social-desc {
+    font-size: 0.86rem;
+    color: var(--muted);
+  }
+</style>

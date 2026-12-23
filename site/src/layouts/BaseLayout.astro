@@ -1,0 +1,123 @@
+---
+import '../styles/global.css';
+import {
+  AUTHOR,
+  NAV_ITEMS,
+  OG_IMAGE,
+  OG_IMAGE_ALT,
+  SITE_NAME,
+  SITE_URL,
+  TWITTER_HANDLE,
+  type NavItem,
+} from '../data/site';
+
+export interface Props {
+  title: string;
+  description: string;
+  canonicalPath?: string;
+  activeNav?: NavItem['key'];
+  ogType?: 'website' | 'article' | 'profile';
+  ogTitle?: string;
+  ogDescription?: string;
+  twitterTitle?: string;
+  twitterDescription?: string;
+  jsonLd?: Record<string, unknown>;
+  maxWidth?: string;
+  noindex?: boolean;
+}
+
+const {
+  title,
+  description,
+  canonicalPath,
+  activeNav,
+  ogType = 'website',
+  ogTitle = title,
+  ogDescription = description,
+  twitterTitle = ogTitle,
+  twitterDescription = ogDescription,
+  jsonLd,
+  maxWidth = '1040px',
+  noindex = false,
+} = Astro.props;
+
+const canonicalUrl = canonicalPath
+  ? canonicalPath === '/'
+    ? `${SITE_URL}/`
+    : `${SITE_URL}${canonicalPath.startsWith('/') ? canonicalPath : `/${canonicalPath}`}`
+  : undefined;
+---
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title}</title>
+  <meta name="description" content={description} />
+  {noindex && <meta name="robots" content="noindex" />}
+  {canonicalUrl && <link rel="canonical" href={canonicalUrl} />}
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="alternate" type="application/rss+xml" title={`${SITE_NAME} Blog`} href="/rss.xml" />
+  <meta property="og:type" content={ogType} />
+  <meta property="og:site_name" content={SITE_NAME} />
+  <meta property="og:title" content={ogTitle} />
+  <meta property="og:description" content={ogDescription} />
+  {canonicalUrl && <meta property="og:url" content={canonicalUrl} />}
+  <meta property="og:image" content={OG_IMAGE} />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content={OG_IMAGE_ALT} />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:creator" content={TWITTER_HANDLE} />
+  <meta name="twitter:title" content={twitterTitle} />
+  <meta name="twitter:description" content={twitterDescription} />
+  <meta name="twitter:image" content={OG_IMAGE} />
+  <meta name="twitter:image:alt" content={OG_IMAGE_ALT} />
+  {jsonLd && (
+    <script
+      type="application/ld+json"
+      is:inline
+      set:html={JSON.stringify(jsonLd).replace(/</g, '\\u003c')}
+    />
+  )}
+  <slot name="head" />
+</head>
+<body>
+  <div class="wrap" style={`--wrap-max: ${maxWidth};`}>
+    <nav class="topnav" aria-label="Primary navigation">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>ECCp-131</span>
+        <span class="brand-tag">Open Search</span>
+      </a>
+      <div class="nav-links">
+        {NAV_ITEMS.map((item) => (
+          <a
+            href={item.href}
+            class={activeNav === item.key ? 'active' : undefined}
+            aria-current={activeNav === item.key ? 'page' : undefined}
+          >
+            {item.label}
+          </a>
+        ))}
+        <a href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">GitHub &nearr;</a>
+      </div>
+    </nav>
+
+    <slot />
+
+    <slot name="footer">
+      <footer>
+        Open-source MIT project by <a class="inline-link" href="/about">{AUTHOR.name}</a> &middot;{" "}
+        <a class="inline-link" href="/blog">Blog</a> &middot;{" "}
+        <a class="inline-link" href="/rss.xml">RSS</a> &middot;{" "}
+        <a class="inline-link" href={AUTHOR.dsdUrl} target="_blank" rel="noopener">dadstrengthdaily.com</a> &middot;{" "}
+        <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">GitHub</a>
+      </footer>
+    </slot>
+  </div>
+</body>
+</html>
