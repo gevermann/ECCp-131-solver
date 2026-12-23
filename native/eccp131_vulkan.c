@@ -68,9 +68,10 @@ static const uint32_t CATCHUP_WGS     = 64u;
 static const uint32_t CATCHUP_WG_SIZE = 64u;
 
 /* Watchdog-safe per-command-buffer weighted step budgets (well under Windows 2.0s WDDM TDR) */
-static const uint64_t DEFAULT_CB_BUDGET_DISCRETE   = 16777216ULL; /* 16M weighted steps */
-static const uint64_t DEFAULT_CB_BUDGET_INTEGRATED = 4194304ULL;  /* 4M weighted steps (~150-250ms on RX Vega 11) */
-static const uint64_t DEFAULT_CB_BUDGET_CPU        = 1048576ULL;  /* 1M weighted steps (Lavapipe CI) */
+static const uint64_t DEFAULT_CB_BUDGET_DISCRETE         = 67108864ULL; /* 64M weighted steps (~10-60ms on discrete GPUs) */
+static const uint64_t DEFAULT_CB_BUDGET_INTEGRATED_LARGE = 67108864ULL; /* 64M weighted steps (>=8 GB unified/APU GPUs) */
+static const uint64_t DEFAULT_CB_BUDGET_INTEGRATED       = 4194304ULL;  /* 4M weighted steps (~20-40ms on RX Vega 11) */
+static const uint64_t DEFAULT_CB_BUDGET_CPU              = 1048576ULL;  /* 1M weighted steps (Lavapipe CI) */
 
 /* Certicom ECCp-131 prime p in 5x28-bit little-endian limbs (R = 2^140) */
 static const uint32_t P0 = 0x0b3abc0bu;
@@ -1023,7 +1024,7 @@ static uint32_t vk_enumerate_supported_devices(const VkInstDispatch *d, VkDevEnt
         if (LIM_MAX_PUSH_CONSTANTS_SIZE(props.limits) < 128u) continue;
         if (LIM_MAX_PER_STAGE_SSBOS(props.limits) < VK_NUM_BINDINGS) continue;
         if (LIM_MAX_DESCRIPTOR_SET_SSBOS(props.limits) < VK_NUM_BINDINGS) continue;
-        if (LIM_MAX_COMPUTE_SHMEM(props.limits) < 2048u) continue;
+        if (LIM_MAX_COMPUTE_SHMEM(props.limits) < 4096u) continue;
         if (LIM_MAX_COMPUTE_WG_INVOCATIONS(props.limits) < 64u) continue;
         if (LIM_MAX_COMPUTE_WG_SIZE_X(props.limits) < 64u) continue;
 
@@ -1147,10 +1148,10 @@ static uint32_t vk_compute_rec_threads(const VkDevEntry *ent) {
         if (ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
             def_thr = 512u;
         } else if (ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-            def_thr = (vram_gb >= 12ULL) ? 32768u : 16384u;
+            def_thr = (vram_gb >= 8ULL) ? 32768u : 16384u;
         } else if (ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
             /* Modest default for desktop APUs (e.g. Radeon RX Vega 11); scales up for large unified memory */
-            def_thr = (vram_gb >= 8ULL) ? 16384u : ((vram_gb >= 4ULL) ? 8192u : 4096u);
+            def_thr = (vram_gb >= 8ULL) ? 32768u : ((vram_gb >= 4ULL) ? 8192u : 4096u);
         } else {
             def_thr = 8192u;
         }
@@ -1160,8 +1161,15 @@ static uint32_t vk_compute_rec_threads(const VkDevEntry *ent) {
 
 static uint32_t vk_compute_rec_batch(const VkDevEntry *ent) {
     uint32_t def_b = 16u;
-    if (ent && ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
-        def_b = 8u;
+    if (ent) {
+        uint64_t vram_gb = ent->device_local_bytes / (1024ULL * 1024ULL * 1024ULL);
+        if (ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            def_b = 8u;
+        } else if (ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            def_b = (vram_gb >= 12ULL) ? 32u : 24u;
+        } else if (ent->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+            def_b = (vram_gb >= 8ULL) ? 32u : ((vram_gb >= 4ULL) ? 24u : 16u);
+        }
     }
     return parse_env_u32("ECCP131_VULKAN_BATCH", def_b, 1u, 64u);
 }
@@ -1502,15 +1510,25 @@ static int vk_download_chunked(
     return 0;
 }
 
+typedef struct {
+    uint32_t wg_size;
+    uint32_t w;
+    uint32_t b;
+    uint32_t inv_levels;
+    uint32_t sh_pref_slots;
+    uint32_t sh_pref_elems;
+    uint32_t inv_elems;
+    uint32_t use_sh_tbl;
+    uint32_t sh_tbl_elems;
+} VkWalkSpecData;
+
 static int vk_build_pipeline(
     EccP131VulkanContext *ctx,
     const uint32_t *spv_words,
     size_t spv_bytes,
     VkPipelineLayout layout,
-    uint32_t wg_size,
-    int has_w_b_spec,
-    uint32_t spec_w,
-    uint32_t spec_b,
+    const VkWalkSpecData *walk_spec,
+    uint32_t helper_wg_size,
     VkPipeline *out_pipe
 ) {
     VkShaderModuleCreateInfo smci;
@@ -1524,17 +1542,33 @@ static int vk_build_pipeline(
         return -1;
     }
 
-    uint32_t spec_data[3] = {wg_size, spec_w, spec_b};
-    VkSpecializationMapEntry map[3] = {
-        {0u, 0u, sizeof(uint32_t)},
-        {1u, 4u, sizeof(uint32_t)},
-        {2u, 8u, sizeof(uint32_t)},
-    };
+    uint32_t spec_data[9];
+    VkSpecializationMapEntry map[9];
+    for (uint32_t i = 0; i < 9u; i++) {
+        map[i].constantID = i;
+        map[i].offset = i * (uint32_t)sizeof(uint32_t);
+        map[i].size = sizeof(uint32_t);
+    }
     VkSpecializationInfo spec;
     memset(&spec, 0, sizeof(spec));
-    spec.mapEntryCount = has_w_b_spec ? 3u : 1u;
+    if (walk_spec) {
+        spec_data[0] = walk_spec->wg_size;
+        spec_data[1] = walk_spec->w;
+        spec_data[2] = walk_spec->b;
+        spec_data[3] = walk_spec->inv_levels;
+        spec_data[4] = walk_spec->sh_pref_slots;
+        spec_data[5] = walk_spec->sh_pref_elems;
+        spec_data[6] = walk_spec->inv_elems;
+        spec_data[7] = walk_spec->use_sh_tbl;
+        spec_data[8] = walk_spec->sh_tbl_elems;
+        spec.mapEntryCount = 9u;
+        spec.dataSize = sizeof(spec_data);
+    } else {
+        spec_data[0] = helper_wg_size;
+        spec.mapEntryCount = 1u;
+        spec.dataSize = sizeof(uint32_t);
+    }
     spec.pMapEntries = map;
-    spec.dataSize = has_w_b_spec ? sizeof(spec_data) : sizeof(uint32_t);
     spec.pData = spec_data;
 
     VkComputePipelineCreateInfo cpci;
@@ -1747,7 +1781,12 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
     snprintf(ctx->device_name, sizeof(ctx->device_name), "%s",
              ent->props.deviceName[0] ? ent->props.deviceName : "Vulkan GPU");
 
-    /* Choose workgroup size aligned to subgroupSize (e.g. 64 on AMD Vega Wave64 & RDNA Wave32) */
+    /* Choose workgroup size, cooperative inversion levels (M = 1 << inv_levels), and shared LDS
+     * prefix slots aligned to subgroupSize and bounded by maxComputeSharedMemorySize:
+     *   - Wave32 (AMD RDNA, Apple MoltenVK, NVIDIA) / sub<=32 (Intel Arc, Lavapipe):
+     *       wg_size = 128, inv_levels = 2 (M=4, 2.56 KiB tree), default sh_pref = 6 (15.36 KiB)
+     *   - Wave64 (AMD GCN 5 / Radeon RX Vega 11):
+     *       wg_size = 128, inv_levels = 1 (M=2, 2.56 KiB tree), default sh_pref = 6 (15.36 KiB) */
     uint32_t sub_sz = ent->subgroup.subgroupSize;
     if (sub_sz == 0u) sub_sz = 32u;
     uint32_t max_wg = LIM_MAX_COMPUTE_WG_INVOCATIONS(ent->props.limits);
@@ -1755,7 +1794,13 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
     if (max_wg_x < max_wg) max_wg = max_wg_x;
     if (max_wg > 256u) max_wg = 256u; /* sh_steps[256] bound */
 
-    uint32_t def_wg = (sub_sz > 64u) ? sub_sz : 64u;
+    uint32_t base_inv_w = (sub_sz >= 32u) ? sub_sz : 32u;
+    if (base_inv_w > sub_sz && (base_inv_w % sub_sz) != 0u) {
+        base_inv_w = ((base_inv_w + sub_sz - 1u) / sub_sz) * sub_sz;
+    }
+    uint32_t def_wg = (128u <= max_wg && 128u >= base_inv_w && (128u % base_inv_w) == 0u)
+        ? 128u
+        : ((base_inv_w * 2u <= max_wg) ? (base_inv_w * 2u) : base_inv_w);
     uint32_t wg = parse_env_u32("ECCP131_VULKAN_WG_SIZE", def_wg, 32u, 256u);
     if (wg < sub_sz && sub_sz <= max_wg) wg = sub_sz;
     if (wg > max_wg) wg = max_wg;
@@ -1766,6 +1811,56 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
         eccp131_vulkan_destroy(ctx);
         return NULL;
     }
+
+    uint32_t def_inv_lvl = (wg >= base_inv_w * 4u) ? 2u : ((wg >= base_inv_w * 2u) ? 1u : 0u);
+    uint32_t inv_levels = parse_env_u32("ECCP131_VULKAN_INV_LEVELS", def_inv_lvl, 0u, 3u);
+    while (inv_levels > 0u) {
+        uint32_t m_fac = 1u << inv_levels;
+        if (wg >= sub_sz * m_fac && (wg % (sub_sz * m_fac)) == 0u) {
+            break;
+        }
+        inv_levels--;
+    }
+
+    uint32_t max_shmem = LIM_MAX_COMPUTE_SHMEM(ent->props.limits);
+    uint32_t use_sh_tbl = parse_env_u32("ECCP131_VULKAN_SH_TBL", 0u, 0u, 1u);
+    uint32_t def_sh_pref = (ctx->device_type == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        ? 0u
+        : ((wg <= 64u) ? 8u : ((wg <= 128u) ? 6u : 4u));
+    uint32_t cap_sh_pref = parse_env_u32("ECCP131_VULKAN_MAX_SH_PREF", def_sh_pref, 0u, 64u);
+    uint32_t need_pref_slots = (params->batch_per_thread > 1u) ? (params->batch_per_thread - 1u) : 0u;
+    uint32_t sh_pref_slots = (need_pref_slots < cap_sh_pref) ? need_pref_slots : cap_sh_pref;
+
+    /* Clamp shared-memory staging strictly within maxComputeSharedMemorySize (with 256 B slack) */
+    for (;;) {
+        uint32_t inv_e = (inv_levels > 0u) ? wg : 1u;
+        uint32_t pref_e = (sh_pref_slots > 0u) ? (sh_pref_slots * wg) : 1u;
+        uint32_t tbl_e = (use_sh_tbl != 0u) ? TABLE_LEN : 1u;
+        uint64_t est = 256ULL * 8ULL + (uint64_t)inv_e * 20ULL + 8ULL +
+                       (uint64_t)pref_e * 20ULL + (uint64_t)tbl_e * 40ULL + 256ULL;
+        if (est <= (uint64_t)max_shmem) break;
+        if (sh_pref_slots > 0u) {
+            sh_pref_slots--;
+        } else if (use_sh_tbl != 0u) {
+            use_sh_tbl = 0u;
+        } else if (inv_levels > 0u) {
+            inv_levels--;
+        } else {
+            break;
+        }
+    }
+
+    VkWalkSpecData walk_spec;
+    walk_spec.wg_size       = wg;
+    walk_spec.w             = params->w;
+    walk_spec.b             = params->batch_per_thread;
+    walk_spec.inv_levels    = inv_levels;
+    walk_spec.sh_pref_slots = sh_pref_slots;
+    walk_spec.sh_pref_elems = (sh_pref_slots > 0u) ? (sh_pref_slots * wg) : 1u;
+    walk_spec.inv_elems     = (inv_levels > 0u) ? wg : 1u;
+    walk_spec.use_sh_tbl    = use_sh_tbl;
+    walk_spec.sh_tbl_elems  = (use_sh_tbl != 0u) ? TABLE_LEN : 1u;
+
     ctx->wg_size = wg;
     ctx->helper_wg_size = (CATCHUP_WG_SIZE <= max_wg) ? CATCHUP_WG_SIZE : max_wg;
     ctx->max_wg_count_x = LIM_MAX_COMPUTE_WG_COUNT_X(ent->props.limits);
@@ -1781,8 +1876,9 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
 
     /* Check storage buffer sizes against maxStorageBufferRange */
     size_t n = ctx->total_walks;
-    uint64_t need_pref = (params->batch_per_thread > 1u)
-        ? (uint64_t)(params->batch_per_thread - 1u) * (uint64_t)params->num_threads
+    uint32_t global_pref_slots = (need_pref_slots > sh_pref_slots) ? (need_pref_slots - sh_pref_slots) : 0u;
+    uint64_t need_pref = (global_pref_slots > 0u)
+        ? (uint64_t)global_pref_slots * (uint64_t)params->num_threads
         : 1ULL;
     uint64_t max_ssbo = (uint64_t)LIM_MAX_STORAGE_BUFFER_RANGE(ent->props.limits);
     uint64_t x_lo_bytes   = (uint64_t)n * sizeof(uvec4_t);
@@ -1874,13 +1970,15 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
 
     /* Watchdog-safe per-CB step budget (weighted for Pornin XGCD inversion amortization at small B;
      * keeps every dispatch well below Windows' 2.0s WDDM TDR limit on RX Vega 11 / iGPUs). */
+    uint64_t vram_gb = ent->device_local_bytes / (1024ULL * 1024ULL * 1024ULL);
     uint64_t def_budget = (ctx->device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
         ? DEFAULT_CB_BUDGET_DISCRETE
         : ((ctx->device_type == VK_PHYSICAL_DEVICE_TYPE_CPU)
             ? DEFAULT_CB_BUDGET_CPU
-            : DEFAULT_CB_BUDGET_INTEGRATED);
+            : ((vram_gb >= 8ULL) ? DEFAULT_CB_BUDGET_INTEGRATED_LARGE : DEFAULT_CB_BUDGET_INTEGRATED));
     uint64_t cb_budget = parse_env_u64("ECCP131_VULKAN_CB_STEPS", def_budget, 65536ULL, 1000000000ULL);
-    uint64_t eff_n = (uint64_t)n + 8ULL * (uint64_t)params->num_threads;
+    uint64_t inv_w_per_thr = (inv_levels < 3u) ? (8ULL >> inv_levels) : 1ULL;
+    uint64_t eff_n = (uint64_t)n + inv_w_per_thr * (uint64_t)params->num_threads;
     uint64_t per_cb = cb_budget / eff_n;
     if (per_cb < 1ULL) per_cb = 1ULL;
     if (per_cb > 1024ULL) per_cb = 1024ULL;
@@ -2067,15 +2165,15 @@ ECCP131_API void *eccp131_vulkan_create_on_device(
 
     /* Compile all 5 specialized SPIR-V 1.3 compute pipelines */
     if (vk_build_pipeline(ctx, eccp131_vk_spv_walk_fast, sizeof(eccp131_vk_spv_walk_fast),
-                          ctx->pl_walk, ctx->wg_size, 1, params->w, params->batch_per_thread, &ctx->pso_walk_fast) != 0 ||
+                          ctx->pl_walk, &walk_spec, 0u, &ctx->pso_walk_fast) != 0 ||
         vk_build_pipeline(ctx, eccp131_vk_spv_walk_snap, sizeof(eccp131_vk_spv_walk_snap),
-                          ctx->pl_walk, ctx->wg_size, 1, params->w, params->batch_per_thread, &ctx->pso_walk_snap) != 0 ||
+                          ctx->pl_walk, &walk_spec, 0u, &ctx->pso_walk_snap) != 0 ||
         vk_build_pipeline(ctx, eccp131_vk_spv_escape, sizeof(eccp131_vk_spv_escape),
-                          ctx->pl_walk, ctx->helper_wg_size, 0, 0u, 0u, &ctx->pso_escape) != 0 ||
+                          ctx->pl_walk, NULL, ctx->helper_wg_size, &ctx->pso_escape) != 0 ||
         vk_build_pipeline(ctx, eccp131_vk_spv_catchup, sizeof(eccp131_vk_spv_catchup),
-                          ctx->pl_walk, ctx->helper_wg_size, 0, 0u, 0u, &ctx->pso_catchup) != 0 ||
+                          ctx->pl_walk, NULL, ctx->helper_wg_size, &ctx->pso_catchup) != 0 ||
         vk_build_pipeline(ctx, eccp131_vk_spv_init, sizeof(eccp131_vk_spv_init),
-                          ctx->pl_init, ctx->helper_wg_size, 0, 0u, 0u, &ctx->pso_init) != 0) {
+                          ctx->pl_init, NULL, ctx->helper_wg_size, &ctx->pso_init) != 0) {
         fprintf(stderr, "[eccp131_vulkan] compute pipeline creation failed on %s\n", ctx->device_name);
         eccp131_vulkan_destroy(ctx);
         return NULL;

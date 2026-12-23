@@ -605,6 +605,42 @@ class EccP131VulkanTests(unittest.TestCase):
                     self.assertEqual((st["x"], st["y"], st["branch_j"], st["snap_x"]),
                                      (ref[0], ref[1], ref[4], ref[5]))
 
+        # Cooperative inversion modes (L=0, L=1, L=2, L=3) + shared LDS prefixes + shared walk table
+        coop_thr = 73 if os.environ.get("ECCP131_VULKAN_ALLOW_CPU") == "1" else 137
+        coop_steps = 128 if os.environ.get("ECCP131_VULKAN_ALLOW_CPU") == "1" else 1050
+        coop_samples = (0, 1, 31, 63, coop_thr - 1, coop_thr * 6 + 17, coop_thr * 11 + coop_thr - 1)
+        for wg_sz, inv_lvl, sh_pref, sh_tbl in (
+            (64, 0, 0, 0),
+            (64, 1, 8, 0),
+            (128, 2, 6, 0),
+            (256, 3, 0, 0),
+            (64, 1, 4, 1),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ECCP131_VULKAN_WG_SIZE": str(wg_sz),
+                    "ECCP131_VULKAN_INV_LEVELS": str(inv_lvl),
+                    "ECCP131_VULKAN_MAX_SH_PREF": str(sh_pref),
+                    "ECCP131_VULKAN_SH_TBL": str(sh_tbl),
+                },
+                clear=False,
+            ):
+                seed_base = 30000 + wg_sz * 10 + inv_lvl * 3 + sh_tbl
+                with s131.EccP131VulkanSolver(w=30, num_threads=coop_thr, batch_per_thread=12,
+                                              rng_t=itertools.count(seed_base).__next__) as scop:
+                    scop.step(coop_steps, auto_replace=False)
+                    self.assertTrue(scop.is_phase_aligned)
+                    for idx in coop_samples:
+                        st = scop.get_walk_state(idx)
+                        ref = s131.replay_walk_fast(seed_base + idx, st["steps"], table, w=30)
+                        self.assertIsNotNone(ref)
+                        self.assertEqual(
+                            (st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                            (ref[0], ref[1], ref[4], ref[5]),
+                            f"Vulkan coop mismatch for wg={wg_sz} L={inv_lvl} sh_pref={sh_pref} tbl={sh_tbl} idx={idx}",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

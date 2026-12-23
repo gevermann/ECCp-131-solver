@@ -202,6 +202,14 @@ jobs:
               apt-get install -y --no-install-recommends build-essential python3 python3-pip python3-dev binutils
               make clean
               make cuda-fatbin ARCH_FLAGS=""
+              ELFS=$(cuobjdump --list-elf native/libeccp131_cuda.so)
+              printf "%s\n" "$ELFS"
+              grep -q "sm_61" <<< "$ELFS" || { echo "ERROR: missing sm_61 in Linux fatbin" >&2; exit 1; }
+              grep -q "sm_89" <<< "$ELFS" || { echo "ERROR: missing sm_89 in Linux fatbin" >&2; exit 1; }
+              grep -q "sm_120" <<< "$ELFS" || { echo "ERROR: missing sm_120 in Linux fatbin" >&2; exit 1; }
+              PTX=$(cuobjdump --list-ptx native/libeccp131_cuda.so)
+              printf "%s\n" "$PTX"
+              grep -Eq "sm_120|compute_120" <<< "$PTX" || { echo "ERROR: missing compute_120/sm_120 PTX in Linux fatbin" >&2; exit 1; }
               LDD_OUT=$(ldd native/libeccp131_cuda.so)
               printf "%s\n" "$LDD_OUT"
               if grep -q "libcudart" <<< "$LDD_OUT"; then
@@ -359,14 +367,14 @@ jobs:
             "label=sha-$short" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
-      - name: Install CUDA Toolkit 12.8.1 (nvcc + cudart only)
+      - name: Install CUDA Toolkit 12.8.1 (nvcc + cudart + cuobjdump)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $installer = "$env:TEMP\cuda_12.8.1_windows_network.exe"
           curl.exe -fsSL -o $installer "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
-          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8" -Wait -PassThru
+          $proc = Start-Process -FilePath $installer -ArgumentList "-s", "-n", "nvcc_12.8", "cudart_12.8", "cuobjdump_12.8" -Wait -PassThru
           if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
             throw "CUDA 12.8.1 network installer failed with exit code $($proc.ExitCode)"
           }
@@ -375,7 +383,11 @@ jobs:
           if (-not (Test-Path "$cudaBin\nvcc.exe")) {
             throw "nvcc.exe not found at $cudaBin"
           }
+          if (-not (Test-Path "$cudaBin\cuobjdump.exe")) {
+            throw "cuobjdump.exe not found at $cudaBin"
+          }
           & "$cudaBin\nvcc.exe" --version
+          & "$cudaBin\cuobjdump.exe" --version
 
       - name: Build Windows x64 C11 + Vulkan + CUDA fatbin DLLs (sm_61..sm_120, static cudart)
         shell: cmd
@@ -402,7 +414,24 @@ jobs:
             -gencode arch=compute_100,code=sm_100 ^
             -gencode arch=compute_120,code=sm_120 ^
             -gencode arch=compute_120,code=compute_120 ^
-            -Xcompiler /MT,/O2 --shared native\eccp131_cuda.cu -o native\eccp131_cuda.dll || exit /b 1
+            -Xcompiler /MT,/O2 -c native\eccp131_cuda.cu -o native\eccp131_cuda.obj || exit /b 1
+          nvcc --threads 1 --cudart static -Wno-deprecated-gpu-targets -Xcompiler /MT --shared native\eccp131_cuda.obj -o native\eccp131_cuda.dll || exit /b 1
+          cuobjdump --list-elf native\eccp131_cuda.dll > "%TEMP%\eccp131_elfs.txt" || (
+            del /q "%TEMP%\eccp131_elfs.txt" 2>nul
+            exit /b 1
+          )
+          type "%TEMP%\eccp131_elfs.txt"
+          findstr /i "sm_61" "%TEMP%\eccp131_elfs.txt" >nul || (echo ERROR: missing sm_61 in Windows fatbin >&2 & del /q "%TEMP%\eccp131_elfs.txt" 2>nul & exit /b 1)
+          findstr /i "sm_89" "%TEMP%\eccp131_elfs.txt" >nul || (echo ERROR: missing sm_89 in Windows fatbin >&2 & del /q "%TEMP%\eccp131_elfs.txt" 2>nul & exit /b 1)
+          findstr /i "sm_120" "%TEMP%\eccp131_elfs.txt" >nul || (echo ERROR: missing sm_120 in Windows fatbin >&2 & del /q "%TEMP%\eccp131_elfs.txt" 2>nul & exit /b 1)
+          del /q "%TEMP%\eccp131_elfs.txt" 2>nul
+          cuobjdump --list-ptx native\eccp131_cuda.dll > "%TEMP%\eccp131_ptx.txt" || (
+            del /q "%TEMP%\eccp131_ptx.txt" 2>nul
+            exit /b 1
+          )
+          type "%TEMP%\eccp131_ptx.txt"
+          findstr /i /c:"sm_120" /c:"compute_120" "%TEMP%\eccp131_ptx.txt" >nul || (echo ERROR: missing compute_120/sm_120 PTX in Windows fatbin >&2 & del /q "%TEMP%\eccp131_ptx.txt" 2>nul & exit /b 1)
+          del /q "%TEMP%\eccp131_ptx.txt" 2>nul
           del /q native\*.obj native\*.lib native\*.exp 2>nul
           dir native\*.dll
           dumpbin /nologo /dependents native\eccp131_cuda.dll native\eccp131_vulkan.dll native\eccp131_cpu_replay.dll native\eccp131_radix_store.dll > "%TEMP%\eccp131_dll_deps.txt" || (

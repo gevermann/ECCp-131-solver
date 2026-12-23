@@ -204,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"SPIR-V for {macro} lost BuiltIn WorkgroupSize or SpecId 0 "
                     f"(has_wg_builtin={has_wg_builtin}, spec_ids={sorted(spec_ids)})"
                 )
-            if hot_opt and not ({1, 2}.issubset(spec_ids)):
+            if hot_opt and not ({1, 2, 3, 4, 5, 6, 7, 8}.issubset(spec_ids)):
                 raise SystemExit(
-                    f"SPIR-V for {macro} lost SC_W/SC_B SpecId 1/2 (spec_ids={sorted(spec_ids)})"
+                    f"SPIR-V for {macro} lost walk specialization constants SpecId 1..8 (spec_ids={sorted(spec_ids)})"
                 )
 
             total_bytes += len(data)

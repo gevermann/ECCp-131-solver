@@ -3245,12 +3245,12 @@ def benchmark_eccp131(iters: int = 4, min_seconds: float = 0.0, warmup_seconds: 
             metal_lib = load_eccp131_metal_lib()
             rec_thr = int(metal_lib.eccp131_metal_recommended_threads())
             rec_b = eccp131_metal_recommended_batch_for_device(device_id=None, lib=metal_lib)
-            batch_list = [24, 32, 40]
+            batch_list = sorted({rec_b, 24, 32, 48})
         else:
             vk_lib = load_eccp131_vulkan_lib()
             rec_thr = int(vk_lib.eccp131_vulkan_recommended_threads())
             rec_b = eccp131_vulkan_recommended_batch_for_device(device_id=None, lib=vk_lib)
-            batch_list = sorted({rec_b, 12, 16, 24})
+            batch_list = sorted({rec_b, 16, 24, 32})
         print(f"Auto-recommended production config: {rec_thr} threads x B={rec_b} ({rec_thr * rec_b:,} walks)", flush=True)
         k_default = DEFAULT_STEPS_PER_CALL
         configs = [(rec_thr, b, k_default) for b in batch_list]

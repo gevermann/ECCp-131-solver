@@ -32,7 +32,7 @@ static const uint32_t SNAP_WINDOW     = 8u;
 static const size_t   INIT_CHUNK_MAX  = 65536u;
 static const uint32_t CATCHUP_TGS     = 64u;
 static const uint32_t CATCHUP_TG_SIZE = 128u;
-static const uint64_t DEFAULT_STEPS_PER_CB_BUDGET = 67108864ULL; /* ~64M walk-steps/CB (~50ms on M6, UI-safe) */
+static const uint64_t DEFAULT_STEPS_PER_CB_BUDGET = 268435456ULL; /* ~256M walk-steps/CB (~145ms on M6, UI-safe) */
 
 /* Certicom ECCp-131 prime p in 5x28-bit little-endian limbs (R = 2^140) */
 static const uint32_t P0 = 0x0b3abc0bu;
@@ -386,26 +386,26 @@ static uint64_t parse_env_u64(const char *name, uint64_t def_val, uint64_t min_v
 @end
 
 static uint32_t eccp131_metal_compute_rec_threads(id<MTLDevice> dev) {
-    uint32_t def_thr = 16384u;
+    uint32_t def_thr = 32768u;
     if (dev) {
         /* Scale default walker thread count with device memory/tier:
-         * - Base M1/M2/M3/M4/M5/M6 (8-10 GPU cores, ~8-24 GB working set): 16,384 threads
-         * - Pro (14-20 GPU cores, ~24-48 GB): 24,576 threads
-         * - Max (30-40 GPU cores, ~48-128 GB): 32,768 threads
-         * - Ultra (60-80 GPU cores, ~128-512 GB): 65,536 threads
+         * - Base M1/M2/M3/M4/M5/M6 (8-10 GPU cores): 32,768 threads (512 TGs @ tg=64, 1.78 B/s on M6)
+         * - Pro (14-20 GPU cores): 49,152 threads
+         * - Max (30-40 GPU cores): 65,536 threads
+         * - Ultra (60-80 GPU cores): 131,072 threads
          * (Tuned empirically on Apple M6; override via --num-threads or ECCP131_METAL_THREADS.) */
         uint64_t ws_gb = dev.recommendedMaxWorkingSetSize / (1024ULL * 1024ULL * 1024ULL);
         NSString *name = dev.name ? dev.name.lowercaseString : @"";
         if ([name containsString:@"ultra"]) {
-            def_thr = 65536u;
+            def_thr = 131072u;
         } else if ([name containsString:@"max"]) {
-            def_thr = 32768u;
+            def_thr = 65536u;
         } else if ([name containsString:@"pro"]) {
-            def_thr = 24576u;
+            def_thr = 49152u;
         } else if (ws_gb >= 64ULL) {
-            def_thr = 32768u;
+            def_thr = 65536u;
         } else if (ws_gb >= 32ULL) {
-            def_thr = 24576u;
+            def_thr = 49152u;
         }
     }
     return parse_env_u32("ECCP131_METAL_THREADS", def_thr, 32u, 1048576u);
@@ -550,46 +550,11 @@ void *eccp131_metal_create_on_device(
             return NULL;
         }
 
-        MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
-        uint32_t fc_w = params->w;
-        uint32_t fc_b = params->batch_per_thread;
-        bool fc_use_tg_tbl = parse_env_u32("ECCP131_METAL_TG_TBL", 0u, 0u, 1u) != 0u;
-        [fcv setConstantValue:&fc_w type:MTLDataTypeUInt atIndex:0];
-        [fcv setConstantValue:&fc_b type:MTLDataTypeUInt atIndex:1];
-        [fcv setConstantValue:&fc_use_tg_tbl type:MTLDataTypeBool atIndex:2];
-
-        id<MTLFunction> fn_fast = [lib newFunctionWithName:@"eccp131_walk_fast_metal_kernel"
-                                            constantValues:fcv error:&err];
-        if (!fn_fast) {
-            fprintf(stderr, "[eccp131_metal] walk_fast function failed: %s\n",
-                    err ? err.localizedDescription.UTF8String : "unknown");
-            return NULL;
-        }
-        id<MTLFunction> fn_snap = [lib newFunctionWithName:@"eccp131_walk_metal_kernel"
-                                            constantValues:fcv error:&err];
-        if (!fn_snap) {
-            fprintf(stderr, "[eccp131_metal] walk_snap function failed: %s\n",
-                    err ? err.localizedDescription.UTF8String : "unknown");
-            return NULL;
-        }
         id<MTLFunction> fn_escape = [lib newFunctionWithName:@"eccp131_escape_cycles_metal_kernel"];
         id<MTLFunction> fn_catchup = [lib newFunctionWithName:@"eccp131_escape_cycles_catchup_metal_kernel"];
         id<MTLFunction> fn_init = [lib newFunctionWithName:@"eccp131_init_slots_metal_kernel"];
         if (!fn_escape || !fn_catchup || !fn_init) {
             fprintf(stderr, "[eccp131_metal] missing escape/catchup/init shader functions\n");
-            return NULL;
-        }
-
-        id<MTLComputePipelineState> pso_fast = [dev newComputePipelineStateWithFunction:fn_fast error:&err];
-        if (!pso_fast) {
-            fprintf(stderr, "[eccp131_metal] pso_fast creation failed: %s\n",
-                    err ? err.localizedDescription.UTF8String : "unknown");
-            return NULL;
-        }
-        id<MTLComputePipelineState> pso_snap = [dev newComputePipelineStateWithFunction:fn_snap error:&err];
-        if (!pso_snap) {
-            fprintf(stderr, "[eccp131_metal] pso_snap creation failed: %s\n",
-                    err ? err.localizedDescription.UTF8String : "unknown");
             return NULL;
         }
         id<MTLComputePipelineState> pso_escape = [dev newComputePipelineStateWithFunction:fn_escape error:&err];
@@ -598,6 +563,152 @@ void *eccp131_metal_create_on_device(
         if (!pso_escape || !pso_catchup || !pso_init) {
             fprintf(stderr, "[eccp131_metal] helper pipeline creation failed: %s\n",
                     err ? err.localizedDescription.UTF8String : "unknown");
+            return NULL;
+        }
+
+        /* Probe hardware SIMD width from helper pipeline before specializing walk kernels. */
+        uint32_t probe_simd = (uint32_t)pso_init.threadExecutionWidth;
+        if (probe_simd == 0u) probe_simd = 32u;
+
+        uint32_t fc_w = params->w;
+        uint32_t fc_b = params->batch_per_thread;
+        bool fc_use_tg_tbl = parse_env_u32("ECCP131_METAL_TG_TBL", 0u, 0u, 1u) != 0u;
+        uint32_t req_tg = parse_env_u32("ECCP131_METAL_TG_SIZE", 64u, 32u, 256u);
+        uint32_t req_inv_levels = parse_env_u32("ECCP131_METAL_INV_LEVELS", 1u, 0u, 3u);
+        /* Empirically optimal on Apple Silicon (M6): tg=64, L=1 (2-way cooperative inversion,
+         * 1.28 KiB tree) + 8 threadgroup prefix slots (10.24 KiB, total 11.52 KiB) keeps full
+         * shader-core occupancy while offloading 26% of global prefix traffic to on-chip SRAM. */
+        uint32_t cap_sh_slots = parse_env_u32("ECCP131_METAL_MAX_SH_PREF", 8u, 0u, 64u);
+        uint32_t need_pref = (params->batch_per_thread > 1u) ? (params->batch_per_thread - 1u) : 0u;
+        size_t max_tg_mem = (size_t)dev.maxThreadgroupMemoryLength;
+
+        id<MTLComputePipelineState> pso_fast = nil;
+        id<MTLComputePipelineState> pso_snap = nil;
+        uint32_t tg = 0u;
+        uint32_t fc_inv_levels = req_inv_levels;
+        uint32_t fc_sh_pref = 0u;
+        size_t shmem_bytes = 0u;
+
+        /* Specialize walk pipelines, clamping cooperative inversion levels / shared prefix slots
+         * automatically if the compiled pipeline's maxTotalThreadsPerThreadgroup or available
+         * threadgroup memory is tighter than requested. */
+        for (int attempt = 0; attempt < 12; attempt++) {
+            uint32_t cand_tg = req_tg;
+            if (cand_tg < probe_simd) cand_tg = probe_simd;
+            cand_tg = (cand_tg / probe_simd) * probe_simd;
+            if (cand_tg == 0u) cand_tg = probe_simd;
+
+            uint32_t cand_lvl = fc_inv_levels;
+            while (cand_lvl > 0u) {
+                uint32_t m_fac = 1u << cand_lvl;
+                if (cand_tg >= probe_simd * m_fac && (cand_tg % (probe_simd * m_fac)) == 0u) {
+                    break;
+                }
+                cand_lvl--;
+            }
+
+            size_t table_smem = fc_use_tg_tbl ? sizeof(DeviceTable131) : 0u;
+            size_t inv_smem = (cand_lvl > 0u) ? ((size_t)cand_tg * 20u + 16u) : 0u;
+            size_t slot_bytes = (size_t)cand_tg * 20u;
+            uint32_t max_sh = (max_tg_mem > table_smem + inv_smem && slot_bytes > 0u)
+                ? (uint32_t)((max_tg_mem - table_smem - inv_smem) / slot_bytes)
+                : 0u;
+            if (cap_sh_slots < max_sh) max_sh = cap_sh_slots;
+            uint32_t cand_sh = (need_pref < max_sh) ? need_pref : max_sh;
+
+            MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+            [fcv setConstantValue:&fc_w type:MTLDataTypeUInt atIndex:0];
+            [fcv setConstantValue:&fc_b type:MTLDataTypeUInt atIndex:1];
+            [fcv setConstantValue:&fc_use_tg_tbl type:MTLDataTypeBool atIndex:2];
+            [fcv setConstantValue:&cand_lvl type:MTLDataTypeUInt atIndex:3];
+            [fcv setConstantValue:&cand_sh type:MTLDataTypeUInt atIndex:4];
+
+            id<MTLFunction> fn_fast = [lib newFunctionWithName:@"eccp131_walk_fast_metal_kernel"
+                                                constantValues:fcv error:&err];
+            if (!fn_fast) {
+                fprintf(stderr, "[eccp131_metal] walk_fast function failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return NULL;
+            }
+            id<MTLFunction> fn_snap = [lib newFunctionWithName:@"eccp131_walk_metal_kernel"
+                                                constantValues:fcv error:&err];
+            if (!fn_snap) {
+                fprintf(stderr, "[eccp131_metal] walk_snap function failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return NULL;
+            }
+            pso_fast = [dev newComputePipelineStateWithFunction:fn_fast error:&err];
+            if (!pso_fast) {
+                fprintf(stderr, "[eccp131_metal] pso_fast creation failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return NULL;
+            }
+            pso_snap = [dev newComputePipelineStateWithFunction:fn_snap error:&err];
+            if (!pso_snap) {
+                fprintf(stderr, "[eccp131_metal] pso_snap creation failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return NULL;
+            }
+
+            uint32_t simd_w = (uint32_t)pso_fast.threadExecutionWidth;
+            if ((uint32_t)pso_snap.threadExecutionWidth > simd_w) {
+                simd_w = (uint32_t)pso_snap.threadExecutionWidth;
+            }
+            if (simd_w == 0u) simd_w = 32u;
+            uint32_t max_tg = (uint32_t)pso_fast.maxTotalThreadsPerThreadgroup;
+            if ((uint32_t)pso_snap.maxTotalThreadsPerThreadgroup < max_tg) {
+                max_tg = (uint32_t)pso_snap.maxTotalThreadsPerThreadgroup;
+            }
+
+            uint32_t eff_tg = cand_tg;
+            if (eff_tg < simd_w && simd_w <= max_tg) eff_tg = simd_w;
+            if (eff_tg > max_tg) eff_tg = max_tg;
+            if (eff_tg > simd_w) eff_tg = (eff_tg / simd_w) * simd_w;
+            if (eff_tg == 0u) eff_tg = (simd_w <= max_tg) ? simd_w : max_tg;
+
+            size_t static_tg = (size_t)pso_fast.staticThreadgroupMemoryLength;
+            if ((size_t)pso_snap.staticThreadgroupMemoryLength > static_tg) {
+                static_tg = (size_t)pso_snap.staticThreadgroupMemoryLength;
+            }
+            size_t avail_tg_mem = (max_tg_mem > static_tg) ? (max_tg_mem - static_tg) : 0u;
+            size_t eff_inv_smem = (cand_lvl > 0u) ? ((size_t)eff_tg * 20u + 16u) : 0u;
+            size_t eff_pref_smem = (size_t)cand_sh * (size_t)eff_tg * 20u;
+            size_t raw_smem = table_smem + eff_inv_smem + eff_pref_smem;
+            size_t eff_smem = (raw_smem + 15u) & ~(size_t)15u;
+            if (eff_smem < (size_t)eff_tg * sizeof(uint64_t)) {
+                eff_smem = ((size_t)eff_tg * sizeof(uint64_t) + 15u) & ~(size_t)15u;
+            }
+
+            bool lvl_valid = (cand_lvl == 0u) ||
+                (eff_tg >= simd_w * (1u << cand_lvl) && (eff_tg % (simd_w * (1u << cand_lvl))) == 0u);
+            if (eff_tg > 0u && lvl_valid && eff_smem <= avail_tg_mem) {
+                tg = eff_tg;
+                fc_inv_levels = cand_lvl;
+                fc_sh_pref = cand_sh;
+                shmem_bytes = eff_smem;
+                break;
+            }
+
+            /* Narrow limits and re-specialize cleanly */
+            probe_simd = simd_w;
+            req_tg = eff_tg;
+            if (eff_smem > avail_tg_mem && cand_sh > 0u) {
+                size_t fit_budget = (avail_tg_mem > table_smem + eff_inv_smem)
+                    ? (avail_tg_mem - table_smem - eff_inv_smem) : 0u;
+                uint32_t fit_sh = (eff_tg > 0u)
+                    ? (uint32_t)(fit_budget / ((size_t)eff_tg * 20u)) : 0u;
+                if (fit_sh >= cand_sh) fit_sh = cand_sh - 1u;
+                cap_sh_slots = fit_sh;
+            } else if (cand_lvl > 0u) {
+                fc_inv_levels = cand_lvl - 1u;
+            } else {
+                fprintf(stderr, "[eccp131_metal] required threadgroup memory (%zu B) exceeds available (%zu B)\n",
+                        eff_smem, avail_tg_mem);
+                return NULL;
+            }
+        }
+        if (tg == 0u || !pso_fast || !pso_snap) {
+            fprintf(stderr, "[eccp131_metal] failed to configure valid threadgroup size\n");
             return NULL;
         }
 
@@ -623,67 +734,11 @@ void *eccp131_metal_create_on_device(
         const char *cname = dev.name ? dev.name.UTF8String : "Apple Metal GPU";
         strlcpy(ctx->device_name, cname, sizeof(ctx->device_name));
 
-        /* Choose threadgroup size (multiple of SIMD width: 32 on Apple Silicon, 64 on AMD Mac2)
-         * and dynamic threadgroup memory within available limit (excluding static TG allocations).
-         * Default tg_size=32 + constant-cache table (256 B dynamic TG memory) maximizes shader-core
-         * occupancy on Apple Silicon (M1..M6). */
-        uint32_t simd_w = (uint32_t)pso_fast.threadExecutionWidth;
-        if ((uint32_t)pso_snap.threadExecutionWidth > simd_w) {
-            simd_w = (uint32_t)pso_snap.threadExecutionWidth;
-        }
-        if (simd_w == 0u) simd_w = 32u;
-        uint32_t max_tg = (uint32_t)pso_fast.maxTotalThreadsPerThreadgroup;
-        if ((uint32_t)pso_snap.maxTotalThreadsPerThreadgroup < max_tg) {
-            max_tg = (uint32_t)pso_snap.maxTotalThreadsPerThreadgroup;
-        }
-        uint32_t req_tg = parse_env_u32("ECCP131_METAL_TG_SIZE", 32u, 32u, 256u);
-        uint32_t tg = req_tg;
-        if (tg < simd_w && simd_w <= max_tg) tg = simd_w;
-        if (tg > max_tg) tg = max_tg;
-        if (tg > simd_w) tg = (tg / simd_w) * simd_w;
-        if (tg == 0u) tg = (simd_w <= max_tg) ? simd_w : max_tg;
-        if (tg == 0u) {
-            fprintf(stderr, "[eccp131_metal] invalid threadgroup size limit\n");
-            return NULL;
-        }
         ctx->tg_size = tg;
         ctx->walk_grid_tgs = (params->num_threads + tg - 1u) / tg;
         ctx->tg_steps_len = ctx->walk_grid_tgs > CATCHUP_TGS ? ctx->walk_grid_tgs : CATCHUP_TGS;
-
-        size_t static_tg = (size_t)pso_fast.staticThreadgroupMemoryLength;
-        if ((size_t)pso_snap.staticThreadgroupMemoryLength > static_tg) {
-            static_tg = (size_t)pso_snap.staticThreadgroupMemoryLength;
-        }
-        size_t max_tg_mem = (size_t)dev.maxThreadgroupMemoryLength;
-        size_t avail_tg_mem = (max_tg_mem > static_tg) ? (max_tg_mem - static_tg) : 0u;
-        size_t table_smem = fc_use_tg_tbl ? sizeof(DeviceTable131) : 0u;
-        size_t slot_bytes = (size_t)tg * (sizeof(simd_uint4) + sizeof(uint32_t)); /* 20 B * tg */
-        uint32_t max_sh_slots = (fc_use_tg_tbl && avail_tg_mem > table_smem && slot_bytes > 0)
-            ? (uint32_t)((avail_tg_mem - table_smem) / slot_bytes)
-            : 0u;
-        /* Default 0 threadgroup prefix slots: Apple Silicon's L1/SLC + dynamic caching achieves
-         * significantly higher shader-core occupancy when threadgroup memory stays minimal (256 B). */
-        uint32_t cap_sh_slots = parse_env_u32("ECCP131_METAL_MAX_SH_PREF", 0u, 0u, 64u);
-        if (cap_sh_slots < max_sh_slots) max_sh_slots = cap_sh_slots;
-        uint32_t need_pref = (params->batch_per_thread > 1u) ? (params->batch_per_thread - 1u) : 0u;
-        ctx->sh_pref_slots = (need_pref < max_sh_slots) ? need_pref : max_sh_slots;
-        /* Round shmem_bytes up to 16-byte alignment (Metal requirement) */
-        size_t raw_smem = table_smem + (size_t)ctx->sh_pref_slots * slot_bytes;
-        ctx->shmem_bytes = (raw_smem + 15u) & ~(size_t)15u;
-        while (ctx->shmem_bytes > avail_tg_mem && ctx->sh_pref_slots > 0u) {
-            ctx->sh_pref_slots--;
-            raw_smem = table_smem + (size_t)ctx->sh_pref_slots * slot_bytes;
-            ctx->shmem_bytes = (raw_smem + 15u) & ~(size_t)15u;
-        }
-        /* Ensure shmem_bytes >= tg_size * sizeof(uint64_t) for epilogue step reduction */
-        if (ctx->shmem_bytes < (size_t)tg * sizeof(uint64_t)) {
-            ctx->shmem_bytes = ((size_t)tg * sizeof(uint64_t) + 15u) & ~(size_t)15u;
-        }
-        if (ctx->shmem_bytes > avail_tg_mem) {
-            fprintf(stderr, "[eccp131_metal] required threadgroup memory (%zu B) exceeds available (%zu B)\n",
-                    ctx->shmem_bytes, avail_tg_mem);
-            return NULL;
-        }
+        ctx->sh_pref_slots = fc_sh_pref;
+        ctx->shmem_bytes = shmem_bytes;
 
         size_t global_pref_elems = (need_pref > ctx->sh_pref_slots)
             ? (size_t)(need_pref - ctx->sh_pref_slots) * (size_t)params->num_threads
