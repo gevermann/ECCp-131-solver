@@ -2095,6 +2095,7 @@ __device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
 ) {
     const u140m one_m = {{ONE0, ONE1, ONE2, ONE3, ONE4}};
     constexpr uint32_t FULL_MASK = (1u << B_BANK) - 1u;
+    const bool no_degen = __all_sync(0xffffffffu, (am & WS_DEGEN_FLAG) == 0u);
     am &= FULL_MASK;
     uint32_t next_degen = 0u;
     u140m acc = one_m;
@@ -2109,7 +2110,7 @@ __device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
                                    sh_pref_lo, pref_lo_buf, pref_hi_buf, phr, val);
     };
 
-    if (am == 0u) {
+    if (__all_sync(0xffffffffu, am == 0u)) {
         #pragma unroll 1
         for (int k = 0; k < B_BANK - 1; k++) {
             uint32_t slot = dir ? (uint32_t)k : (uint32_t)(B_BANK - 2 - k);
@@ -2118,6 +2119,179 @@ __device__ __noinline__ FastPartialBankResult warpspec_fast_partial_bank(
         return {one_m, 0u, 0u, phr};
     }
 
+    /* Fast predicated non-divergent path for DP-depleted warps (no_degen == true):
+     * keeps active lanes at full unrolled streaming speed so a single DP hit in one
+     * warp no longer turns its CTA into a straggler that stalls all other SMs. */
+    if (ECCP131_EXPECT(no_degen, 1)) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        uint64_t l2_pol = ws_l2_evict_last_policy();
+        asm volatile("" : "+l"(l2_pol) :: "memory");
+#else
+        uint64_t l2_pol = 0ULL;
+#endif
+        uint32_t dp_mask_ev = 0u;
+        uint32_t idx = b_off + (dir ? 0u : (uint32_t)(B_BANK - 1)) * nthreads + wtid;
+        const uint32_t idx_step = dir ? nthreads : (0u - nthreads);
+#if ECCP131_WS_UNPACKED_PREF
+        constexpr bool direct_smem = (B_BANK - 1 <= (int)WS_SH_PREF);
+        uint4 *pref_ptr = nullptr;
+        int32_t pref_step = 0;
+        (void)pref_ptr;
+        (void)pref_step;
+        if constexpr (direct_smem) {
+            static_assert(B_BANK == 5 || B_BANK == 6,
+                          "direct_smem unpacked prefix path expects B_BANK in {5, 6}");
+            pref_ptr = sh_pref_lo + (((cur * WS_SH_PREF) * WS_W_WALK + wid) << 5) + lane
+                       + (dir ? 0u : (uint32_t)(B_BANK - 2) * (WS_W_WALK << 5));
+            pref_step = dir ? (int32_t)(WS_W_WALK << 5) : -(int32_t)(WS_W_WALK << 5);
+        }
+#endif
+        steps_added = __popc(am);
+        #pragma unroll
+        for (int k = 0; k < B_BANK; k++) {
+            const uint32_t ii = dir ? (uint32_t)k : (uint32_t)(B_BANK - 1 - k);
+            const uint32_t slot = dir ? (uint32_t)k : (uint32_t)(B_BANK - 2 - k);
+            (void)slot;
+            const bool has_pref = (k + 1 < B_BANK);
+            const bool is_act = ((am >> ii) & 1u) != 0u;
+
+            uint2 xy4 = ws_ldg_stream_v2_pol(xy4_buf + idx, l2_pol);
+            uint4 xlo = ws_ldg_stream_v4_pol(x_lo_buf + idx, l2_pol);
+            uint4 ylo = ws_ldg_stream_v4_pol(y_lo_buf + idx, l2_pol);
+            uint32_t idx_next = idx + idx_step;
+
+            u140m di;
+            if (has_pref) {
+                u140m prev;
+#if ECCP131_WS_UNPACKED_PREF
+                if constexpr (direct_smem) {
+                    uint4 lo = *pref_ptr;
+                    uint32_t hi;
+                    if constexpr (B_BANK == 6) {
+                        hi = (k == 0) ? (dir ? phr.h0 : phr.h4)
+                           : (k == 1) ? (dir ? phr.h1 : phr.h3)
+                           : (k == 2) ? phr.h2
+                           : (k == 3) ? (dir ? phr.h3 : phr.h1)
+                                      : (dir ? phr.h4 : phr.h0);
+                    } else {
+                        hi = (k == 0) ? (dir ? phr.h0 : phr.h3)
+                           : (k == 1) ? (dir ? phr.h1 : phr.h2)
+                           : (k == 2) ? (dir ? phr.h2 : phr.h1)
+                                      : (dir ? phr.h3 : phr.h0);
+                    }
+                    prev = {{lo.x, lo.y, lo.z, lo.w, hi}};
+                } else {
+                    prev = load_pref(slot);
+                }
+#else
+                prev = load_pref(slot);
+#endif
+                di = mont_mul28(inv, prev);
+            } else {
+                di = inv;
+            }
+
+            uint32_t j = xy4.x >> 24;
+            uint4 rxl = sh_rxp_lo[j], ryl = sh_ryp_lo[j];
+            uint2 rhi = sh_rxy_hi[j];
+            u140m rxp = {{rxl.x, rxl.y, rxl.z, rxl.w, rhi.x}};
+            u140m ryp = {{ryl.x, ryl.y, ryl.z, ryl.w, rhi.y}};
+            u140m x1 = {{xlo.x, xlo.y, xlo.z, xlo.w, xy4.x & 0x00ffffffu}};
+            u140m y1 = {{ylo.x, ylo.y, ylo.z, ylo.w, xy4.y & 0x00ffffffu}};
+            if (has_pref) {
+                u140m inv_n = mont_mul28(inv, sub_pre_28(rxp, x1));
+                inv.v[0] = is_act ? inv_n.v[0] : inv.v[0];
+                inv.v[1] = is_act ? inv_n.v[1] : inv.v[1];
+                inv.v[2] = is_act ? inv_n.v[2] : inv.v[2];
+                inv.v[3] = is_act ? inv_n.v[3] : inv.v[3];
+                inv.v[4] = is_act ? inv_n.v[4] : inv.v[4];
+            }
+
+            u140m lam = mont_mul28(di, sub_red_28(ryp, y1));
+            u140m x3 = sub_if_ge_p(sub_if_ge_p2(mont_sqr_sub2_p3_28(lam, x1, rxp)));
+            u140m y3 = mont_mul_sub_p_28(lam, sub_p_28_red(x1, x3), y1);
+            y3 = sub_if_ge_p(y3);
+            if (ECCP131_EXPECT((y3.v[4] > P4) || (y3.v[4] == P4 && y3.v[3] >= P3), 0)) y3 = sub_if_ge_p(y3);
+
+            bool neg = (y3.v[0] & 1u) != 0u;
+            {
+                u140m yn = mod_neg28_nz(y3);
+                y3.v[0] = neg ? yn.v[0] : y3.v[0];
+                y3.v[1] = neg ? yn.v[1] : y3.v[1];
+                y3.v[2] = neg ? yn.v[2] : y3.v[2];
+                y3.v[3] = neg ? yn.v[3] : y3.v[3];
+                y3.v[4] = neg ? yn.v[4] : y3.v[4];
+            }
+            uint32_t jn = branch_index28_t<W_MODE>(x3, w);
+            if (ECCP131_EXPECT(is_act && neg && jn == j, 0)) {
+                if (!u140_lt(x3, x1)) { x3 = x1; y3 = y1; }
+                jn = (j + 1u) & TABLE_MASK;
+            }
+            if (ECCP131_EXPECT(is_act, 1)) {
+                ws_stg_stream_v4_pol(x_lo_buf + idx, make_uint4(x3.v[0], x3.v[1], x3.v[2], x3.v[3]), l2_pol);
+                ws_stg_stream_v4_pol(y_lo_buf + idx, make_uint4(y3.v[0], y3.v[1], y3.v[2], y3.v[3]), l2_pol);
+                ws_stg_stream_v2_pol(xy4_buf + idx,  make_uint2(x3.v[4] | (jn << 24), y3.v[4] | (1u << 24)), l2_pol);
+            }
+
+            uint4 nlo = sh_rxp_lo[jn];
+            u140m d_new = sub_pre_28({{nlo.x, nlo.y, nlo.z, nlo.w, sh_rxy_hi[jn].x}}, x3);
+            if (ECCP131_EXPECT(!is_act, 0)) {
+                d_new = one_m;
+            } else {
+                bool maybe_rare = ((W_MODE == 28 || W_MODE == 30 || W_MODE == 32)
+                                       ? (x3.v[0] == 0u)
+                                       : is_dp28_t<W_MODE>(x3, dp_mask))
+                                  || (d_new.v[0] == P0);
+                if (ECCP131_EXPECT(maybe_rare, 0)) {
+                    if (is_dp28_t<W_MODE>(x3, dp_mask)) {
+                        am &= ~(1u << ii);
+                        dp_mask_ev |= (1u << ii);
+                        d_new = one_m;
+                    } else if (u140_eq_p(d_new)) {
+                        next_degen = WS_DEGEN_FLAG;
+                        d_new = one_m;
+                    }
+                }
+            }
+            acc = (k == 0) ? d_new : mont_mul28(acc, d_new);
+            if (has_pref) {
+#if ECCP131_WS_UNPACKED_PREF
+                if constexpr (direct_smem) {
+                    *pref_ptr = make_uint4(acc.v[0], acc.v[1], acc.v[2], acc.v[3]);
+                    if constexpr (B_BANK == 6) {
+                        if (k == 0)      { if (dir) phr.h0 = acc.v[4]; else phr.h4 = acc.v[4]; }
+                        else if (k == 1) { if (dir) phr.h1 = acc.v[4]; else phr.h3 = acc.v[4]; }
+                        else if (k == 2) { phr.h2 = acc.v[4]; }
+                        else if (k == 3) { if (dir) phr.h3 = acc.v[4]; else phr.h1 = acc.v[4]; }
+                        else             { if (dir) phr.h4 = acc.v[4]; else phr.h0 = acc.v[4]; }
+                    } else {
+                        if (k == 0)      { if (dir) phr.h0 = acc.v[4]; else phr.h3 = acc.v[4]; }
+                        else if (k == 1) { if (dir) phr.h1 = acc.v[4]; else phr.h2 = acc.v[4]; }
+                        else if (k == 2) { if (dir) phr.h2 = acc.v[4]; else phr.h1 = acc.v[4]; }
+                        else             { if (dir) phr.h3 = acc.v[4]; else phr.h0 = acc.v[4]; }
+                    }
+                    if (k + 2 < B_BANK) pref_ptr += pref_step;
+                } else {
+                    store_pref(slot, acc);
+                }
+#else
+                store_pref(slot, acc);
+#endif
+            }
+            idx = idx_next;
+        }
+        asm volatile("" ::: "memory");
+        if (ECCP131_EXPECT(dp_mask_ev != 0u, 0)) {
+            warpspec_flush_dp_events<B_BANK>(
+                dp_mask_ev, b_off, nthreads, wtid,
+                step_idx, max_events, x_lo_buf, y_lo_buf, xy4_buf,
+                t_buf, steps_buf, snap_buf, events, counters
+            );
+        }
+        return {acc, am | next_degen, steps_added, phr};
+    }
+
+    /* Rare degenerate fallback (WS_DEGEN_FLAG set on at least one lane in the warp) */
     #pragma unroll 1
     for (int k = 0; k < B_BANK; k++) {
         uint32_t i = dir ? (uint32_t)k : (uint32_t)(B_BANK - 1 - k);
@@ -3285,6 +3459,169 @@ __device__ __forceinline__ void jac_madd_28(u140m &X1, u140m &Y1, u140m &Z1, u14
     X1 = X3; Y1 = Y3; Z1 = Z3;
 }
 
+/* Jacobian + Jacobian addition (add-2007-bl) in canonical Montgomery 5x28 */
+__device__ __forceinline__ void jac_add_28(u140m &X1, u140m &Y1, u140m &Z1,
+                                           u140m X2, u140m Y2, u140m Z2) {
+    if (u140_is_zero(Z2)) return;
+    if (u140_is_zero(Z1)) { X1 = X2; Y1 = Y2; Z1 = Z2; return; }
+    u140m Z1Z1 = fe_sqr_mod28(Z1);
+    u140m Z2Z2 = fe_sqr_mod28(Z2);
+    u140m U1 = fe_mul_mod28(X1, Z2Z2);
+    u140m U2 = fe_mul_mod28(X2, Z1Z1);
+    u140m S1 = fe_mul_mod28(Y1, fe_mul_mod28(Z2, Z2Z2));
+    u140m S2 = fe_mul_mod28(Y2, fe_mul_mod28(Z1, Z1Z1));
+    u140m H = fe_sub_mod28(U2, U1);
+    u140m r = fe_sub_mod28(S2, S1);
+    r = add_mod_p_28(r, r);
+    if (u140_is_zero(H)) {
+        if (u140_is_zero(r)) {
+            jac_dbl_28(X1, Y1, Z1);
+        } else {
+            const u140m one_m = {{ONE0, ONE1, ONE2, ONE3, ONE4}};
+            const u140m zero_m = {{0u, 0u, 0u, 0u, 0u}};
+            X1 = one_m; Y1 = one_m; Z1 = zero_m;
+        }
+        return;
+    }
+    u140m I = fe_sqr_mod28(add_mod_p_28(H, H));
+    u140m J = fe_mul_mod28(H, I);
+    u140m V = fe_mul_mod28(U1, I);
+    u140m X3 = fe_sub_mod28(fe_sub_mod28(fe_sqr_mod28(r), J), add_mod_p_28(V, V));
+    u140m S1J = fe_mul_mod28(S1, J);
+    u140m Y3 = fe_sub_mod28(fe_mul_mod28(r, fe_sub_mod28(V, X3)), add_mod_p_28(S1J, S1J));
+    u140m Z3 = fe_mul_mod28(fe_sub_mod28(fe_sub_mod28(fe_sqr_mod28(add_mod_p_28(Z1, Z2)), Z1Z1), Z2Z2), H);
+    X1 = X3; Y1 = Y3; Z1 = Z3;
+}
+
+/* Precompute 16 byte-shifted affine bases 2^{8k}*P, 2^{8k}*Q, 2^{8k}*(P+Q) (cached per P,Q).
+ * If a synthetic off-curve point hits Z == 0 under doubling, bit 31 of ax.v[4] flags infinity. */
+__global__ void eccp131_precompute_init_bases_kernel(
+    u140m px_m, u140m py_m,
+    u140m qx_m, u140m qy_m,
+    u140m pqx_m, u140m pqy_m,
+    u140m * __restrict__ out_bases /* 96 u140m: [k*6 + 0..5] = (Px,Py,Qx,Qy,PQx,PQy) */
+) {
+    uint32_t lane = threadIdx.x;
+    if (lane >= 3u) return;
+    const u140m one_m = {{ONE0, ONE1, ONE2, ONE3, ONE4}};
+    u140m X = (lane == 0u) ? px_m : (lane == 1u) ? qx_m : pqx_m;
+    u140m Y = (lane == 0u) ? py_m : (lane == 1u) ? qy_m : pqy_m;
+    u140m Z = one_m;
+    for (int k = 0; k < 16; k++) {
+        u140m ax = X, ay = Y;
+        if (k > 0) {
+            /* Keep all 3 lanes converged through mont_inv28_divsteps_ee even if Z == 0. */
+            u140m zi = sub_if_ge_p(mont_inv28_divsteps_ee(Z));
+            if (u140_is_zero(Z)) {
+                ax = {{0u, 0u, 0u, 0u, 1u << 31}};
+                ay = {{0u, 0u, 0u, 0u, 0u}};
+            } else {
+                u140m zi2 = fe_sqr_mod28(zi);
+                u140m zi3 = fe_mul_mod28(zi2, zi);
+                ax = fe_mul_mod28(X, zi2);
+                ay = fe_mul_mod28(Y, zi3);
+            }
+        }
+        out_bases[k * 6 + lane * 2 + 0] = ax;
+        out_bases[k * 6 + lane * 2 + 1] = ay;
+        if (k + 1 < 16) {
+            for (int d = 0; d < 8; d++) jac_dbl_28(X, Y, Z);
+        }
+    }
+}
+
+/* 16-thread-per-walk parallel byte-sliced Shamir init for low-latency DP refills (count < 4096):
+ * cuts sequential depth from 128 dbls + ~96 madds down to 7 dbls + ~6 madds + 4 shfl-tree jadds.
+ * Block size MUST be a multiple of 32 so every 16-lane half-warp shares uniform walk_i < count. */
+__global__ void eccp131_init_slots_par16_kernel(
+    const SlotInitReq131 * __restrict__ reqs,
+    uint32_t count,
+    uint32_t w,
+    const u140m * __restrict__ bases96,
+    uint4 * __restrict__ x_lo_buf,
+    uint4 * __restrict__ y_lo_buf,
+    uint2 * __restrict__ xy4_buf,
+    uint64_t * __restrict__ t_buf,
+    uint64_t * __restrict__ steps_buf,
+    uint64_t * __restrict__ snap_buf,
+    uint32_t * __restrict__ inf_count
+) {
+    uint32_t gtid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t walk_i = gtid >> 4;
+    uint32_t k = gtid & 15u; /* byte index 0..15 */
+    if (walk_i >= count) return;
+    SlotInitReq131 req = reqs[walk_i];
+
+    u140m px  = bases96[k * 6 + 0], py  = bases96[k * 6 + 1];
+    u140m qx  = bases96[k * 6 + 2], qy  = bases96[k * 6 + 3];
+    u140m pqx = bases96[k * 6 + 4], pqy = bases96[k * 6 + 5];
+
+    uint32_t a_byte = (k >= 8u) ? (uint32_t)((req.a_hi >> ((k - 8u) * 8u)) & 0xffu)
+                                : (uint32_t)((req.a_lo >> (k * 8u)) & 0xffu);
+    uint32_t b_byte = (k >= 8u) ? (uint32_t)((req.b_hi >> ((k - 8u) * 8u)) & 0xffu)
+                                : (uint32_t)((req.b_lo >> (k * 8u)) & 0xffu);
+
+    const u140m one_m = {{ONE0, ONE1, ONE2, ONE3, ONE4}};
+    const u140m zero_m = {{0u, 0u, 0u, 0u, 0u}};
+    u140m X = one_m, Y = one_m, Z = zero_m;
+
+    #pragma unroll 1
+    for (int bit = 7; bit >= 0; bit--) {
+        if (!u140_is_zero(Z)) jac_dbl_28(X, Y, Z);
+        uint32_t sel = ((a_byte >> bit) & 1u) | (((b_byte >> bit) & 1u) << 1);
+        if (sel == 1u) {
+            if ((px.v[4] >> 31) == 0u) jac_madd_28(X, Y, Z, px, py);
+        } else if (sel == 2u) {
+            if ((qx.v[4] >> 31) == 0u) jac_madd_28(X, Y, Z, qx, qy);
+        } else if (sel == 3u) {
+            if ((pqx.v[4] >> 31) == 0u) jac_madd_28(X, Y, Z, pqx, pqy);
+        }
+    }
+
+    const uint32_t mask16 = ((threadIdx.x & 16u) != 0u) ? 0xffff0000u : 0x0000ffffu;
+    #pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) {
+        u140m X2, Y2, Z2;
+        #pragma unroll
+        for (int i = 0; i < 5; i++) {
+            X2.v[i] = __shfl_down_sync(mask16, X.v[i], off, 16);
+            Y2.v[i] = __shfl_down_sync(mask16, Y.v[i], off, 16);
+            Z2.v[i] = __shfl_down_sync(mask16, Z.v[i], off, 16);
+        }
+        if (k < (uint32_t)off) {
+            jac_add_28(X, Y, Z, X2, Y2, Z2);
+        }
+    }
+
+    if (k == 0u) {
+        uint32_t idx = req.idx;
+        if (u140_is_zero(Z)) {
+            xy4_buf[idx] = make_uint2(0u, 0u);
+            t_buf[idx] = req.t;
+            steps_buf[idx] = 0ULL;
+            snap_buf[idx] = 0ULL;
+            atomicAdd(inf_count, 1u);
+            return;
+        }
+        u140m zi = sub_if_ge_p(mont_inv28_divsteps_ee(Z));
+        u140m zi2 = fe_sqr_mod28(zi);
+        u140m zi3 = fe_mul_mod28(zi2, zi);
+        u140m x_m = fe_mul_mod28(X, zi2);
+        u140m y_m = fe_mul_mod28(Y, zi3);
+        if ((y_m.v[0] & 1u) != 0u) {
+            y_m = mod_neg28_nz(y_m);
+        }
+        uint32_t br = branch_index28(x_m, w);
+        uint64_t sn = snap_tag28(x_m, br);
+        x_lo_buf[idx] = make_uint4(x_m.v[0], x_m.v[1], x_m.v[2], x_m.v[3]);
+        y_lo_buf[idx] = make_uint4(y_m.v[0], y_m.v[1], y_m.v[2], y_m.v[3]);
+        xy4_buf[idx]  = make_uint2(x_m.v[4] | (br << 24), y_m.v[4] | (1u << 24));
+        t_buf[idx]    = req.t;
+        steps_buf[idx] = 0ULL;
+        snap_buf[idx]  = sn;
+    }
+}
+
 __global__ void eccp131_init_slots_kernel(
     const SlotInitReq131 * __restrict__ reqs,
     uint32_t count,
@@ -3362,6 +3699,9 @@ typedef struct {
     int device_id;
     cudaStream_t stream;
     DeviceTable131 *d_table;
+    u140m *d_init_bases;
+    u140m init_bases_key[6];
+    int init_bases_valid;
     uint4 *d_x_lo;
     uint4 *d_y_lo;
     uint2 *d_xy4;
@@ -4421,6 +4761,31 @@ ECCP131_API int eccp131_cuda_init_slots_batch(
         return -1;
     }
 
+    const bool use_par16 = (count < 4096u);
+    if (use_par16) {
+        if (!ctx->d_init_bases) {
+            if (cudaMalloc(&ctx->d_init_bases, 96u * sizeof(u140m)) != cudaSuccess) {
+                ctx->d_init_bases = NULL;
+                (void)cudaGetLastError();
+                ctx->poisoned = 1;
+                return -1;
+            }
+        }
+        u140m key[6] = {*px_m, *py_m, *qx_m, *qy_m, *pqx_m, *pqy_m};
+        if (!ctx->init_bases_valid || memcmp(ctx->init_bases_key, key, sizeof(key)) != 0) {
+            (void)cudaGetLastError();
+            eccp131_precompute_init_bases_kernel<<<1u, 32u, 0, ctx->stream>>>(
+                *px_m, *py_m, *qx_m, *qy_m, *pqx_m, *pqy_m, ctx->d_init_bases
+            );
+            if (cudaGetLastError() != cudaSuccess) {
+                ctx->poisoned = 1;
+                return -1;
+            }
+            memcpy(ctx->init_bases_key, key, sizeof(key));
+            ctx->init_bases_valid = 1;
+        }
+    }
+
     size_t offset = 0;
     while (offset < (size_t)count) {
         size_t chunk = (size_t)count - offset;
@@ -4438,18 +4803,33 @@ ECCP131_API int eccp131_cuda_init_slots_batch(
             return -1;
         }
         uint32_t n = (uint32_t)chunk;
-        uint32_t block = n < 256u ? n : 256u;
-        uint32_t grid = (n + block - 1u) / block;
         (void)cudaGetLastError();
-        eccp131_init_slots_kernel<<<grid, block, 0, ctx->stream>>>(
-            reinterpret_cast<const SlotInitReq131 *>(ctx->d_patches),
-            n,
-            ctx->params.w,
-            *px_m, *py_m, *qx_m, *qy_m, *pqx_m, *pqy_m,
-            ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
-            ctx->d_t, ctx->d_steps, ctx->d_snap,
-            &ctx->d_counters->overflow
-        );
+        if (use_par16) {
+            uint32_t tot_t = n * 16u;
+            uint32_t block = (n <= 512u) ? 32u : 128u;
+            uint32_t grid = (tot_t + block - 1u) / block;
+            eccp131_init_slots_par16_kernel<<<grid, block, 0, ctx->stream>>>(
+                reinterpret_cast<const SlotInitReq131 *>(ctx->d_patches),
+                n,
+                ctx->params.w,
+                ctx->d_init_bases,
+                ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+                ctx->d_t, ctx->d_steps, ctx->d_snap,
+                &ctx->d_counters->overflow
+            );
+        } else {
+            uint32_t block = n < 256u ? n : 256u;
+            uint32_t grid = (n + block - 1u) / block;
+            eccp131_init_slots_kernel<<<grid, block, 0, ctx->stream>>>(
+                reinterpret_cast<const SlotInitReq131 *>(ctx->d_patches),
+                n,
+                ctx->params.w,
+                *px_m, *py_m, *qx_m, *qy_m, *pqx_m, *pqy_m,
+                ctx->d_x_lo, ctx->d_y_lo, ctx->d_xy4,
+                ctx->d_t, ctx->d_steps, ctx->d_snap,
+                &ctx->d_counters->overflow
+            );
+        }
         err = cudaGetLastError();
         if (err != cudaSuccess) {
             ctx->poisoned = 1;
@@ -4807,7 +5187,8 @@ ECCP131_API void eccp131_cuda_destroy(void *vctx) {
             (void)cudaStreamSynchronize(ctx->stream);
             (void)cudaStreamDestroy(ctx->stream);
         }
-        if (ctx->d_table)     cudaFree(ctx->d_table);
+        if (ctx->d_table)      cudaFree(ctx->d_table);
+        if (ctx->d_init_bases) cudaFree(ctx->d_init_bases);
         if (ctx->d_x_lo)      cudaFree(ctx->d_x_lo);
         if (ctx->d_y_lo)      cudaFree(ctx->d_y_lo);
         if (ctx->d_xy4)       cudaFree(ctx->d_xy4);

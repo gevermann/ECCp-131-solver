@@ -2854,6 +2854,250 @@ class EccP131SolverTests(unittest.TestCase):
         self.assertEqual(s131.EccP131MetalSolver._abi_prefix, "eccp131_metal")
         self.assertFalse(s131.EccP131MetalSolver._has_warpspec)
 
+    def test_cuda_par16_init_and_warpspec_fast_partial_bank(self):
+        """Exercise 16-thread parallel byte-sliced Shamir init (odd/even counts, block=32 vs
+        block=128 threshold, jac_add_28 doubling/inverse branches, divergent infinity return,
+        and cached-base invalidation on base change) and the predicated WarpSpec
+        warpspec_fast_partial_bank path across B in {10, 12, 14, 16, 18} and w in {12, 28}."""
+        if not s131.eccp131_cuda_has_device():
+            self.skipTest("CUDA device not available")
+        table = s131.build_eccp131_table()
+
+        # 1) par16 init: odd/even counts across block=32 (n<=512) and block=128 (n>512),
+        #    full state bit-parity, jac_add_28 doubling/inverse branches, and base-cache invalidation.
+        with s131.EccP131CudaSolver(
+            w=28, num_threads=64, batch_per_thread=10,
+            init_walks=False, tag=b"par16-edge",
+        ) as sv:
+            for cnt in (1, 2, 3, 15, 16, 17, 37, 513):
+                pairs = [(i, 100000 + cnt * 1000 + i) for i in range(cnt)]
+                sv._init_slots_batch_unlocked(pairs)
+                for i in sorted({0, cnt // 2, cnt - 1}):
+                    seed_i = 100000 + cnt * 1000 + i
+                    st = sv.get_walk_state(i)
+                    _, _, (rx, ry) = s131.derive_start(seed_i, tag=b"par16-edge")
+                    xm = s131._to_mont(rx)
+                    br = (xm >> 28) & s131.TABLE_MASK
+                    self.assertEqual(
+                        (st["x"], st["y"], st["t"], st["steps"], st["active"], st["branch_j"], st["snap_x"]),
+                        (rx, ry, seed_i, 0, 1, br, s131._snap_tag(xm, br)),
+                    )
+
+            # Direct C ABI check:
+            # (a) trivial infinity (a=0, b=0),
+            # (b) jac_add_28 doubling branch (Q = 256*P, a=256, b=1 -> byte1=256*P + byte0=256*P),
+            # (c) jac_add_28 inverse branch + divergent Z==0 return in same warp
+            #     (Q = -256*P, walk0: a=256, b=1 -> O; walk1: a=1, b=0 -> P),
+            # (d) base-cache invalidation on a general second Q point.
+            lib = sv.lib
+            px_m, py_m, qx_m, qy_m, pqx_m, pqy_m = sv._gpu_init_bases
+            inf_req = s131.SlotInitReq131(idx=5, _pad=0, t=42, a_lo=0, a_hi=0, b_lo=0, b_hi=0)
+            out_inf = ctypes.c_uint32(0)
+            self.assertEqual(lib.eccp131_cuda_init_slots_batch(
+                sv.ctx, ctypes.byref(inf_req), 1,
+                ctypes.byref(px_m), ctypes.byref(py_m),
+                ctypes.byref(qx_m), ctypes.byref(qy_m),
+                ctypes.byref(pqx_m), ctypes.byref(pqy_m),
+                ctypes.byref(out_inf),
+            ), 0)
+            self.assertEqual(out_inf.value, 1)
+            self.assertEqual(sv.get_walk_state(5)["active"], 0)
+
+            def _u160_pt(pt):
+                return (
+                    s131.U160.from_int_28(s131._to_mont(pt[0])),
+                    s131.U160.from_int_28(s131._to_mont(pt[1])),
+                )
+
+            p256 = s131.ECCP131_CURVE.mul(256, s131.ECCP131_P_POINT)
+            pp256 = s131.ECCP131_CURVE.add(s131.ECCP131_P_POINT, p256)
+            q_dx, q_dy = _u160_pt(p256)
+            pq_dx, pq_dy = _u160_pt(pp256)
+            dbl_req = s131.SlotInitReq131(idx=6, _pad=0, t=606, a_lo=256, a_hi=0, b_lo=1, b_hi=0)
+            out_inf.value = 0
+            self.assertEqual(lib.eccp131_cuda_init_slots_batch(
+                sv.ctx, ctypes.byref(dbl_req), 1,
+                ctypes.byref(px_m), ctypes.byref(py_m),
+                ctypes.byref(q_dx), ctypes.byref(q_dy),
+                ctypes.byref(pq_dx), ctypes.byref(pq_dy),
+                ctypes.byref(out_inf),
+            ), 0)
+            self.assertEqual(out_inf.value, 0)
+            exp_512 = s131.ECCP131_CURVE.mul(512, s131.ECCP131_P_POINT)
+            ex512, ey512 = exp_512
+            if s131._to_mont(ey512) & 1:
+                ey512 = s131.ECCP131_P - ey512
+            st6 = sv.get_walk_state(6)
+            self.assertEqual((st6["x"], st6["y"], st6["t"], st6["active"]), (ex512, ey512, 606, 1))
+
+            neg_p256 = (p256[0], (s131.ECCP131_P - p256[1]) % s131.ECCP131_P)
+            p_neg256 = s131.ECCP131_CURVE.add(s131.ECCP131_P_POINT, neg_p256)
+            q_ix, q_iy = _u160_pt(neg_p256)
+            pq_ix, pq_iy = _u160_pt(p_neg256)
+            inv_reqs = (s131.SlotInitReq131 * 2)(
+                s131.SlotInitReq131(idx=8, _pad=0, t=808, a_lo=256, a_hi=0, b_lo=1, b_hi=0),
+                s131.SlotInitReq131(idx=9, _pad=0, t=909, a_lo=1, a_hi=0, b_lo=0, b_hi=0),
+            )
+            out_inf.value = 0
+            self.assertEqual(lib.eccp131_cuda_init_slots_batch(
+                sv.ctx, inv_reqs, 2,
+                ctypes.byref(px_m), ctypes.byref(py_m),
+                ctypes.byref(q_ix), ctypes.byref(q_iy),
+                ctypes.byref(pq_ix), ctypes.byref(pq_iy),
+                ctypes.byref(out_inf),
+            ), 0)
+            self.assertEqual(out_inf.value, 1)
+            self.assertEqual(sv.get_walk_state(8)["active"], 0)
+            epx, epy = s131.ECCP131_P_POINT
+            if s131._to_mont(epy) & 1:
+                epy = s131.ECCP131_P - epy
+            st9 = sv.get_walk_state(9)
+            self.assertEqual((st9["x"], st9["y"], st9["t"], st9["active"]), (epx, epy, 909, 1))
+
+            q2 = s131.ECCP131_CURVE.add(s131.ECCP131_Q_POINT, s131.ECCP131_Q_POINT)
+            pq2 = s131.ECCP131_CURVE.add(s131.ECCP131_P_POINT, q2)
+            q2x_m, q2y_m = _u160_pt(q2)
+            pq2x_m, pq2y_m = _u160_pt(pq2)
+            a_val = 0x0102030405060708090a0b0c0d0e0f10
+            b_val = 0x1112131415161718191a1b1c1d1e1f20
+            req2 = s131.SlotInitReq131(
+                idx=7, _pad=0, t=777,
+                a_lo=a_val & ((1 << 64) - 1), a_hi=a_val >> 64,
+                b_lo=b_val & ((1 << 64) - 1), b_hi=b_val >> 64,
+            )
+            out_inf.value = 0
+            self.assertEqual(lib.eccp131_cuda_init_slots_batch(
+                sv.ctx, ctypes.byref(req2), 1,
+                ctypes.byref(px_m), ctypes.byref(py_m),
+                ctypes.byref(q2x_m), ctypes.byref(q2y_m),
+                ctypes.byref(pq2x_m), ctypes.byref(pq2y_m),
+                ctypes.byref(out_inf),
+            ), 0)
+            self.assertEqual(out_inf.value, 0)
+            exp_pt = s131.ECCP131_CURVE.add(
+                s131.ECCP131_CURVE.mul(a_val, s131.ECCP131_P_POINT),
+                s131.ECCP131_CURVE.mul(b_val, q2),
+            )
+            ex, ey = exp_pt
+            if s131._to_mont(ey) & 1:
+                ey = s131.ECCP131_P - ey
+            st7 = sv.get_walk_state(7)
+            self.assertEqual((st7["x"], st7["y"], st7["t"], st7["active"]), (ex, ey, 777, 1))
+
+        # 2) Predicated warpspec_fast_partial_bank across B in {10, 12, 14, 16, 18} (w=12)
+        #    plus W_MODE=28 (B=12, w=28) covering the x3.v[0]==0u maybe_rare fast check:
+        #    covers direct_smem (B=10,12), global-prefix overflow (B=14,16,18), warp-uniform
+        #    am==0 early exit, single-lane am==0 inside an active warp, partial no_degen lanes,
+        #    STG gating on inactive slots, live DPs replayed against CPU, exact steps_done
+        #    accounting, and degenerate x1==rx[0] fallback inside warpspec_fast_kernel.
+        require_ws = os.environ.get("ECCP131_REQUIRE_WARPSPEC") == "1"
+        for b_val, w_val in ((10, 12), (12, 12), (14, 12), (16, 12), (18, 12), (12, 28)):
+            with s131.EccP131CudaSolver(
+                w=w_val, num_threads=480, batch_per_thread=b_val,
+                rng_t=itertools.count(50000 + b_val * 10000 + w_val * 100).__next__,
+            ) as ws:
+                if require_ws:
+                    self.assertTrue(ws.is_warpspec, f"Expected WarpSpec for B={b_val} w={w_val}")
+                if not ws.is_warpspec:
+                    continue
+                b_bank = b_val // 2
+                inactive_saved = {}
+                # Deactivate entire warp 0 bank 0 (warp-uniform am==0 early exit)
+                for bi in range(b_bank):
+                    for lane in range(32):
+                        idx = bi * 480 + lane
+                        st = ws.get_walk_state(idx)
+                        ws.set_slot_raw(idx, st["x"], st["y"], st["t"],
+                                        steps=0, active=0, branch_j=st["branch_j"])
+                        if idx == 0:
+                            inactive_saved[idx] = (st["x"], st["y"], 0, st["branch_j"])
+                # Deactivate all bank-0 slots on single lane wtid=35 inside warp 1 (mixed am==0 lane!)
+                for bi in range(b_bank):
+                    idx = bi * 480 + 35
+                    st = ws.get_walk_state(idx)
+                    ws.set_slot_raw(idx, st["x"], st["y"], st["t"],
+                                    steps=0, active=0, branch_j=st["branch_j"])
+                    if bi == 0:
+                        inactive_saved[idx] = (st["x"], st["y"], 0, st["branch_j"])
+                # Deactivate a single slot in warp 1 bank 0 (wtid=33) & warp 2 bank 1 (wtid=67)
+                for idx in (480 + 33, b_bank * 480 + 67):
+                    st = ws.get_walk_state(idx)
+                    ws.set_slot_raw(idx, st["x"], st["y"], st["t"],
+                                    steps=0, active=0, branch_j=st["branch_j"])
+                    inactive_saved[idx] = (st["x"], st["y"], 0, st["branch_j"])
+
+                # Step past SNAP_WINDOW (8) so aligned_phase == 8 and the next step() call
+                # enters eccp131_walk_warpspec_fast_kernel + warpspec_fast_partial_bank directly.
+                ws.step(8, auto_replace=False)
+                self.assertTrue(ws.is_phase_aligned)
+                # Inject degenerate slot (x1 == rx[0], canonical even y_m) at steps=8 in warp 3 bank 0
+                # to exercise warpspec_fast_partial_bank's degenerate fallback inside fast_kernel!
+                degen_idx = 2 * 480 + 99
+                rx0, ry0, _, _ = table[0]
+                if s131._to_mont(ry0) & 1:
+                    ry0 = s131.ECCP131_P - ry0
+                ws.set_slot_raw(degen_idx, rx0, ry0, 999999, steps=8, active=1, branch_j=0)
+
+                # Run deep into warpspec_fast_kernel + fast_partial_bank
+                n_fast = 1032 if w_val == 12 else 64
+                dps = ws.step(n_fast, auto_replace=False)
+                self.assertTrue(ws.is_phase_aligned)
+                if w_val == 12:
+                    self.assertGreater(len(dps), 0)
+                    # Verify emitted DPs (flushed from warpspec_fast_partial_bank) against CPU replay
+                    for dp in dps[:8]:
+                        ref = s131.replay_walk_fast(dp["t"], dp["steps"], table, w=w_val)
+                        self.assertEqual((dp["x"], dp["y"]), (ref[0], ref[1]),
+                                         f"DP replay mismatch B={b_val} t={dp['t']}")
+                self.assertEqual(ws.get_walk_state(degen_idx)["active"], 0)
+                self.assertEqual(ws.abandoned, 1)
+
+                # Verify explicitly deactivated slots stayed inactive with unchanged state (STG gating)
+                for idx, exp_saved in inactive_saved.items():
+                    st = ws.get_walk_state(idx)
+                    self.assertEqual((st["x"], st["y"], st["steps"], st["branch_j"], st["active"]),
+                                     (*exp_saved, 0),
+                                     f"Inactive slot mutated B={b_val} w={w_val} idx={idx}")
+
+                # Spot-check active siblings on the EXACT partial/degen lanes (33, 35, 67, 99) + full lanes
+                checked = 0
+                for idx in (
+                    33, 2 * 480 + 33, b_bank * 480 + 35,
+                    (b_bank + 1) * 480 + 67, 99, 480 + 99,
+                    32, 480 + 34, (b_val - 1) * 480 + 479,
+                ):
+                    st = ws.get_walk_state(idx)
+                    if st["active"]:
+                        ref = s131.replay_walk_fast(st["t"], st["steps"], table, w=w_val)
+                        self.assertEqual(
+                            (st["x"], st["y"], st["branch_j"], st["snap_x"]),
+                            (ref[0], ref[1], ref[4], ref[5]),
+                            f"WarpSpec fast_partial mismatch B={b_val} w={w_val} idx={idx}",
+                        )
+                        checked += 1
+                self.assertGreaterEqual(checked, 4)
+
+                # Verify exact steps_done accounting (steps_added == __popc(am)) via export_slots on B=12 w=12
+                if b_val == 12 and w_val == 12:
+                    n_all = 480 * b_val
+                    raw_buf = (ctypes.c_char * (64 * n_all))()
+                    base_addr = ctypes.addressof(raw_buf)
+                    rc = ws.lib.eccp131_cuda_export_slots(
+                        ws.ctx,
+                        ctypes.c_void_p(base_addr),
+                        ctypes.c_void_p(base_addr + 16 * n_all),
+                        ctypes.c_void_p(base_addr + 32 * n_all),
+                        ctypes.c_void_p(base_addr + 40 * n_all),
+                        ctypes.c_void_p(base_addr + 48 * n_all),
+                        ctypes.c_void_p(base_addr + 56 * n_all),
+                    )
+                    self.assertEqual(rc, 0)
+                    steps_bytes = bytes(raw_buf[48 * n_all:56 * n_all])
+                    # Each slot's steps includes the 8 steps executed before degen_idx was overwritten at steps=8
+                    total_slot_steps = sum(int.from_bytes(steps_bytes[i * 8:(i + 1) * 8], "little")
+                                           for i in range(n_all))
+                    self.assertEqual(ws.steps_done, total_slot_steps)
+
 
 if __name__ == "__main__":
     unittest.main()
