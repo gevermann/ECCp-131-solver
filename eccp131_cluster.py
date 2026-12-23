@@ -1804,16 +1804,109 @@ class RadixDpStore:
                 self._lock_fh = None
 
 
+class _AsyncAuditReservoir:
+    """Thread-safe bounded audit queue with Algorithm-R reservoir replacement.
+
+    When queue depth < capacity, items enqueue FIFO with zero drops (preserving
+    100% deterministic auditing for low traffic and unit tests). When untrusted
+    DP arrival rate exceeds CPU walk-replay capacity (e.g. w=30 multi-GPU fleets),
+    incoming sampled DPs compete via uniform Algorithm-R reservoir replacement
+    against queued (not-yet-started) items so:
+      1. HTTP DP uploads never block or return HTTP 503 when background CPU
+         auditing is saturated.
+      2. All background audit worker threads stay 100% busy auditing a uniformly
+         random sample across ALL incoming untrusted DPs (preventing queue-fill
+         flooding attacks).
+    """
+
+    def __init__(self, capacity: int, rng: secrets.SystemRandom):
+        self._cap = max(1, int(capacity))
+        self._rng = rng
+        self._lock = threading.Lock()
+        self._not_empty = threading.Condition(self._lock)
+        self._all_done = threading.Condition(self._lock)
+        self._buf: list[tuple] = []
+        self._active = 0
+        self._epoch_seen = 0
+        self._saturated_epoch = False
+        self._closed = False
+        self.replaced_count = 0
+
+    def enqueue(self, item: tuple) -> bool:
+        """Insert item (or reservoir-replace a queued item if full). Returns True if retained."""
+        with self._lock:
+            if self._closed:
+                return False
+            if len(self._buf) < self._cap:
+                self._buf.append(item)
+                self._epoch_seen = len(self._buf)
+                self._not_empty.notify()
+                return True
+            self._saturated_epoch = True
+            self._epoch_seen += 1
+            j = self._rng.randrange(self._epoch_seen)
+            self.replaced_count += 1
+            if j < self._cap:
+                self._buf[j] = item
+                return True
+            return False
+
+    def pop(self) -> tuple | None:
+        with self._lock:
+            while not self._buf and not self._closed:
+                self._not_empty.wait()
+            if self._closed:
+                return None
+            if self._saturated_epoch and len(self._buf) > 1:
+                idx = self._rng.randrange(len(self._buf))
+                item = self._buf[idx]
+                self._buf[idx] = self._buf[-1]
+                self._buf.pop()
+            else:
+                item = self._buf.pop(0)
+            if not self._buf:
+                self._epoch_seen = 0
+                self._saturated_epoch = False
+            self._active += 1
+            return item
+
+    def task_done(self) -> None:
+        with self._lock:
+            if self._active > 0:
+                self._active -= 1
+            if self._active == 0 and not self._buf:
+                self._all_done.notify_all()
+
+    def join(self) -> None:
+        with self._lock:
+            while self._active > 0 or self._buf:
+                self._all_done.wait()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._buf.clear()
+            self._epoch_seen = 0
+            self._saturated_epoch = False
+            self._not_empty.notify_all()
+            if self._active == 0:
+                self._all_done.notify_all()
+
+    def stats(self) -> tuple[int, int, int]:
+        """Return (queued, active, replaced_count)."""
+        with self._lock:
+            return len(self._buf), self._active, self.replaced_count
+
+
 def _async_audit_worker(
     coord_ref: weakref.ReferenceType,
-    audit_q: queue.Queue,
+    audit_q: _AsyncAuditReservoir,
     cancel_flag: ctypes.c_int,
 ) -> None:
-    """Single-core bounded background walk-replay auditor for long w>=28 untrusted DPs."""
+    """Bounded multi-worker background walk-replay auditor for long w>=28 untrusted DPs."""
     while True:
-        item = audit_q.get()
+        item = audit_q.pop()
         if item is None:
-            audit_q.task_done()
             return
         coord = coord_ref()
         try:
@@ -1822,8 +1915,6 @@ def _async_audit_worker(
         except Exception:
             pass
         finally:
-            if coord is not None:
-                coord._on_async_audit_done()
             audit_q.task_done()
 
 
@@ -1974,6 +2065,7 @@ class CoordinatorState:
         audit_samples_trusted: int = 0,
         sync_audit_max_steps: int = 500_000,
         async_audit_queue_max: int = 256,
+        audit_workers: int = 1,
         max_strikes: int = 1,
         hot_cache_slots: int = 1 << 20,
         fsync_archive: bool = True,
@@ -2009,6 +2101,8 @@ class CoordinatorState:
             raise ValueError("sync_audit_max_steps must be an int >= 0")
         if type(async_audit_queue_max) is not int or async_audit_queue_max < 1:
             raise ValueError("async_audit_queue_max must be an int >= 1")
+        if type(audit_workers) is not int or not (1 <= audit_workers <= 64):
+            raise ValueError("audit_workers must be an int in [1, 64]")
         if type(max_strikes) is not int or max_strikes < 1:
             raise ValueError("max_strikes must be an int >= 1")
         if auth_token is not None and (not isinstance(auth_token, str) or not auth_token.strip()):
@@ -2041,6 +2135,7 @@ class CoordinatorState:
         self.audit_samples_trusted = audit_samples_trusted
         self.sync_audit_max_steps = sync_audit_max_steps
         self.async_audit_queue_max = async_audit_queue_max
+        self.audit_workers = audit_workers
         self.max_strikes = max_strikes
         self._sysrand = secrets.SystemRandom()
 
@@ -2052,12 +2147,11 @@ class CoordinatorState:
         self._closed = False
         self._state_loaded = False
         self._cancel_flag = ctypes.c_int(0)
-        self._pending_async_audits = 0
-        self._async_audit_q: queue.Queue = queue.Queue()
+        self._async_audit_q = _AsyncAuditReservoir(async_audit_queue_max, self._sysrand)
         self._untrusted_rec_spans: deque[tuple[int, int, str, str]] = deque(maxlen=65536)
         self._dp_rec_spans: deque[tuple[int, int, str, str, str | None, int | None]] = deque(maxlen=65536)
         self._untrusted_lease_seeds: dict[str, _UntrustedLeaseSeedTracker] = {}
-        self._audit_thread: threading.Thread | None = None
+        self._audit_threads: list[threading.Thread] = []
         self.store: RadixDpStore | None = None
 
         self.next_seed = base_seed
@@ -2089,31 +2183,42 @@ class CoordinatorState:
                 )
                 self._load_or_init_state()
 
+            # Pre-warm C11 replay library before spawning concurrent audit workers.
+            solver_mod.load_eccp131_cpu_replay_lib()
+
             cf = self._cancel_flag
             aq = self._async_audit_q
-            thr = threading.Thread(
-                target=_async_audit_worker,
-                args=(weakref.ref(self), aq, cf),
-                name="Coordinator-AsyncAuditWorker",
-                daemon=True,
-            )
-            thr.start()
-            self._audit_thread = thr
+            thrs: list[threading.Thread] = []
+            for wi in range(self.audit_workers):
+                thr = threading.Thread(
+                    target=_async_audit_worker,
+                    args=(weakref.ref(self), aq, cf),
+                    name=f"Coordinator-AsyncAuditWorker-{wi}",
+                    daemon=True,
+                )
+                thr.start()
+                thrs.append(thr)
+            self._audit_threads = thrs
 
-            def _cleanup_audit(q_obj: queue.Queue, c_flag: ctypes.c_int, t_obj: threading.Thread):
+            def _cleanup_audit(
+                q_obj: _AsyncAuditReservoir,
+                c_flag: ctypes.c_int,
+                t_objs: list[threading.Thread],
+            ):
                 c_flag.value = 1
-                q_obj.put_nowait(None)
-                t_obj.join(timeout=2.0)
+                q_obj.close()
+                for t_obj in t_objs:
+                    t_obj.join(timeout=2.0)
 
-            self._finalizer = weakref.finalize(self, _cleanup_audit, aq, cf, thr)
+            self._finalizer = weakref.finalize(self, _cleanup_audit, aq, cf, thrs)
         except BaseException:
             self.close()
             raise
 
-    def _on_async_audit_done(self) -> None:
-        with self._lock:
-            if self._pending_async_audits > 0:
-                self._pending_async_audits -= 1
+    @property
+    def _pending_async_audits(self) -> int:
+        q_len, active_n, _ = self._async_audit_q.stats()
+        return q_len + active_n
 
     def flush_background_tasks(self) -> None:
         """Wait for all queued async walk audits and background collision replays to complete."""
@@ -2123,12 +2228,13 @@ class CoordinatorState:
 
     def close(self) -> None:
         self._cancel_flag.value = 1
-        thr = self._audit_thread
-        if thr is not None:
-            self._async_audit_q.put_nowait(None)
-            if threading.current_thread() is not thr:
+        self._async_audit_q.close()
+        thrs = list(self._audit_threads)
+        self._audit_threads = []
+        cur_t = threading.current_thread()
+        for thr in thrs:
+            if cur_t is not thr:
                 thr.join(timeout=5.0)
-            self._audit_thread = None
         fin = getattr(self, "_finalizer", None)
         if fin is not None and fin.alive:
             fin.detach()
@@ -2851,6 +2957,12 @@ class CoordinatorState:
 
     def _run_async_audit_item(self, item: tuple, cancel_flag: ctypes.c_int) -> None:
         wkey, lease_id, rec_id, dp_u = item
+        with self._lock:
+            if self._closed or not self._state_loaded:
+                return
+            wrec_pre = self.workers.get(wkey)
+            if wrec_pre is not None and wrec_pre.get("banned", False):
+                return
         ov = self.store.start_overrides.get(dp_u["t"]) if self.store.start_overrides else None
         rc, rep = audit_or_replay_dp_walk(
             dp_u["t"],
@@ -2872,6 +2984,7 @@ class CoordinatorState:
                 self._penalize_untrusted_cheater_unlocked(wkey, lease_id, [rec_id])
             else:
                 self.total_audits_passed += 1
+                self._invalidate_leaderboard_cache()
 
     def acquire_lease(
         self,
@@ -3288,11 +3401,20 @@ class CoordinatorState:
                         audit_candidates = [
                             i for i in range(count) if not tracker_p2.is_seen(int(t_c[i]))
                         ]
+                    wrec_p2 = self.workers.get(wkey)
+                    is_first_untrusted_batch = (
+                        wrec_p2 is not None and int(wrec_p2.get("dps_accepted", 0)) == 0
+                    )
                 n_cand = len(audit_candidates)
-                n_audit = min(
-                    n_cand,
-                    max(self.audit_samples_untrusted, int(math.ceil(n_cand * self.audit_rate_untrusted))),
-                )
+                exp_rate = n_cand * self.audit_rate_untrusted
+                n_rate = int(exp_rate)
+                frac = exp_rate - n_rate
+                if frac > 0.0 and self._sysrand.random() < frac:
+                    n_rate += 1
+                min_samples = self.audit_samples_untrusted
+                if min_samples == 0 and self.audit_rate_untrusted > 0.0 and is_first_untrusted_batch:
+                    min_samples = 1
+                n_audit = min(n_cand, max(min_samples, n_rate))
             if n_audit > 0:
                 sample_indices = self._sysrand.sample(audit_candidates, n_audit)
                 overrides = self.store.start_overrides
@@ -3301,10 +3423,8 @@ class CoordinatorState:
                     if not ok_u or dp_u is None:
                         raise BatchValidationError(f"Record {s_idx} failed unpack during audit", code=-2, bad_index=s_idx)
                     if not trusted and dp_u["steps"] > self.sync_audit_max_steps:
-                        # Defer long w>=28 walk replay to bounded background auditor so honest
-                        # public batches return in <10 ms while still auditing uniformly!
-                        if self._pending_async_audits + len(deferred_async_samples) >= self.async_audit_queue_max:
-                            raise ServerBusyError("Untrusted background walk-audit queue is full; retry later")
+                        # Defer long w>=28 walk replay to bounded Algorithm-R reservoir auditor
+                        # so honest public batches return in <10 ms without HTTP 503 stalls!
                         deferred_async_samples.append((s_idx, dp_u))
                         continue
                     ov = overrides.get(dp_u["t"]) if overrides is not None else None
@@ -3424,27 +3544,16 @@ class CoordinatorState:
                     idx_map = {orig_i: new_i for new_i, orig_i in enumerate(novel_indices)}
                     eff_deferred = [(idx_map[s_i], dp_u) for s_i, dp_u in deferred_async_samples if s_i in idx_map]
 
-            n_def = len(eff_deferred)
-            if n_def > 0:
-                if self._pending_async_audits + n_def > self.async_audit_queue_max:
-                    raise ServerBusyError("Untrusted background walk-audit queue is full; retry later")
-                self._pending_async_audits += n_def
-
-            try:
-                res = self.store.ingest_preverified_batch(
-                    raw_to_ingest,
-                    shards_ing,
-                    klo_ing,
-                    khi_ing,
-                    t_ing,
-                    steps_ing,
-                    reject_in_batch_duplicates=False,
-                    wait_collisions=False,
-                )
-            except BaseException:
-                if n_def > 0:
-                    self._pending_async_audits -= n_def
-                raise
+            res = self.store.ingest_preverified_batch(
+                raw_to_ingest,
+                shards_ing,
+                klo_ing,
+                khi_ing,
+                t_ing,
+                steps_ing,
+                reject_in_batch_duplicates=False,
+                wait_collisions=False,
+            )
 
             base_rec_id = int(res["base_rec_id"])
             if not trusted:
@@ -3453,7 +3562,7 @@ class CoordinatorState:
                         tracker.mark_seen(int(t_ing[i]))
                 self._untrusted_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id))
                 for s_idx, dp_u in eff_deferred:
-                    self._async_audit_q.put_nowait((wkey, lease_id, base_rec_id + s_idx, dp_u))
+                    self._async_audit_q.enqueue((wkey, lease_id, base_rec_id + s_idx, dp_u))
 
             new_dps_accepted = int(info["dps_accepted"]) + accepted_n
             max_t_plus_1 = max(int(t_ing[i]) + 1 for i in range(accepted_n))
@@ -3689,6 +3798,7 @@ class CoordinatorState:
             banned_workers = sum(1 for w in self.workers.values() if isinstance(w, dict) and w.get("banned", False))
             reclaimed_seeds = sum(hi - lo for lo, hi in self.reclaimed_ranges)
             tot_dps, act_dps, act_steps = self.store.stats_snapshot()
+            q_queued, q_active, q_replaced = self._async_audit_q.stats()
             status = {
                 "campaign": self._campaign_descriptor(),
                 "solved": self.store.solution is not None,
@@ -3704,7 +3814,11 @@ class CoordinatorState:
                 "reclaimed_seeds": reclaimed_seeds,
                 "audits_passed": self.total_audits_passed,
                 "audits_failed": self.total_audits_failed,
-                "pending_async_audits": self._pending_async_audits,
+                "audit_workers": self.audit_workers,
+                "pending_async_audits": q_queued + q_active,
+                "async_audits_queued": q_queued,
+                "async_audits_active": q_active,
+                "async_audits_replaced": q_replaced,
                 "public_workers_enabled": self.allow_public_workers,
                 "hardware_summary": hw_summary,
             }
@@ -7021,6 +7135,8 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
         audit_rate_untrusted=args.audit_rate_untrusted,
         audit_samples_trusted=args.audit_samples_trusted,
         sync_audit_max_steps=args.sync_audit_max_steps,
+        async_audit_queue_max=args.async_audit_queue_max,
+        audit_workers=args.audit_workers,
         hot_cache_slots=args.hot_cache_slots,
     ) as coord:
         srv = CoordinatorHTTPServer(
@@ -7035,7 +7151,13 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
         def _shutdown_sig(_signum, _frame):
             if not stop_once.is_set():
                 stop_once.set()
-                threading.Thread(target=srv.shutdown, daemon=True).start()
+                coord._cancel_flag.value = 1
+
+                def _do_shutdown() -> None:
+                    coord._async_audit_q.close()
+                    srv.shutdown()
+
+                threading.Thread(target=_do_shutdown, daemon=True).start()
 
         signal.signal(signal.SIGTERM, _shutdown_sig)
         signal.signal(signal.SIGINT, _shutdown_sig)
@@ -7046,14 +7168,16 @@ def _run_coordinator_cli(args: argparse.Namespace) -> int:
         host_fmt = f"[{host_b}]" if ":" in str(host_b) else str(host_b)
         print(
             f"ECCp-131 Coordinator listening on http://{host_fmt}:{port_b} | "
-            f"w={args.w} | public_workers={allow_public} | total_dps={coord.store.total_records}",
+            f"w={args.w} | public_workers={allow_public} | audit_workers={args.audit_workers} | "
+            f"total_dps={coord.store.total_records}",
             flush=True,
         )
         try:
             srv.serve_forever(poll_interval=0.25)
         finally:
             srv.server_close()
-            coord.flush_background_tasks()
+            if not stop_once.is_set():
+                coord.flush_background_tasks()
             coord.store.scan_dirty_shards(force=True, wait_collisions=True)
     return 0
 
@@ -7078,10 +7202,13 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")
     ap_c.add_argument("--lease-ttl-sec", type=float, default=1800.0, help="Lease expiration TTL in seconds without heartbeat (default: 1800)")
     ap_c.add_argument("--max-batch-dps", type=int, default=4096, help="Maximum DPs per HTTP submission batch (default: 4096)")
-    ap_c.add_argument("--audit-samples-untrusted", type=int, default=2, help="Minimum C11 walk-replay spot audits per untrusted batch (default: 2)")
-    ap_c.add_argument("--audit-rate-untrusted", type=float, default=0.02, help="Fractional C11 spot-audit rate on untrusted batches (default: 0.02)")
+    default_audit_workers = max(1, min(4, (os.cpu_count() or 1) // 2))
+    ap_c.add_argument("--audit-samples-untrusted", type=int, default=0, help="Minimum C11 walk-replay spot audits per untrusted batch (default: 0; relies on batch-size-invariant --audit-rate-untrusted + guaranteed first-batch audit)")
+    ap_c.add_argument("--audit-rate-untrusted", type=float, default=0.01, help="Batch-size-invariant Bernoulli C11 spot-audit rate on untrusted DPs (default: 0.01)")
     ap_c.add_argument("--audit-samples-trusted", type=int, default=0, help="C11 spot audits per trusted private-fleet batch (default: 0)")
-    ap_c.add_argument("--sync-audit-max-steps", type=int, default=500_000, help="Max walk steps audited synchronously on HTTP thread before deferring to background audit worker (default: 500000)")
+    ap_c.add_argument("--sync-audit-max-steps", type=int, default=200_000, help="Max walk steps audited synchronously on HTTP thread before deferring to background audit reservoir (default: 200000)")
+    ap_c.add_argument("--async-audit-queue-max", type=int, default=64, help="Bounded Algorithm-R reservoir size for background walk audits (default: 64)")
+    ap_c.add_argument("--audit-workers", type=int, default=default_audit_workers, help=f"Parallel background C11 walk-audit threads (default: {default_audit_workers})")
     ap_c.add_argument("--hot-cache-slots", type=int, default=1 << 20, help="Power-of-two entries in 16 B/entry hot RAM collision cache (default: 1,048,576 = 16 MiB)")
 
     ap_w = sub.add_parser("worker", help="Run single- or multi-GPU distributed lease worker")
