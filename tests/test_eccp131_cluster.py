@@ -1188,7 +1188,11 @@ class EccP131ClusterTests(unittest.TestCase):
                     # P2-06: Two distinct proxied public users (X-Forwarded-For rightmost IP) do NOT
                     # collapse onto 127.0.0.1 despite max_active_leases_per_public_ip=1, whereas
                     # client-prepended fake X-Forwarded-For from the SAME real proxy IP is blocked (403)!
-                    b1 = json.dumps({"worker_id": "pub-ip1", "requested_seeds": 10}).encode("utf-8")
+                    b1 = json.dumps({
+                        "worker_id": "pub-ip1",
+                        "requested_seeds": 10,
+                        "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                    }).encode("utf-8")
                     c_ip1, r_ip1 = raw_tx(
                         "POST", "/api/v1/lease", b1,
                         {"Content-Type": "application/json", "X-Forwarded-For": "10.0.0.1, 198.51.100.10"}, 5.0,
@@ -1197,7 +1201,11 @@ class EccP131ClusterTests(unittest.TestCase):
                     l_ip1 = json.loads(r_ip1.decode("utf-8"))["lease"]
 
                     # Spoofing prepended X-Forwarded-For from same real rightmost IP 198.51.100.10 -> 403!
-                    b1_spoof = json.dumps({"worker_id": "pub-ip1b", "requested_seeds": 10}).encode("utf-8")
+                    b1_spoof = json.dumps({
+                        "worker_id": "pub-ip1b",
+                        "requested_seeds": 10,
+                        "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                    }).encode("utf-8")
                     c_spoof, _ = raw_tx(
                         "POST", "/api/v1/lease", b1_spoof,
                         {"Content-Type": "application/json", "X-Forwarded-For": "8.8.8.8, 198.51.100.10"}, 5.0,
@@ -1205,7 +1213,11 @@ class EccP131ClusterTests(unittest.TestCase):
                     self.assertEqual(c_spoof, 403)
 
                     # Distinct second public user IP 203.0.113.22 succeeds!
-                    b2 = json.dumps({"worker_id": "pub-ip2", "requested_seeds": 10}).encode("utf-8")
+                    b2 = json.dumps({
+                        "worker_id": "pub-ip2",
+                        "requested_seeds": 10,
+                        "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                    }).encode("utf-8")
                     c_ip2, r_ip2 = raw_tx(
                         "POST", "/api/v1/lease", b2,
                         {"Content-Type": "application/json", "X-Forwarded-For": "203.0.113.22"}, 5.0,
@@ -1229,7 +1241,11 @@ class EccP131ClusterTests(unittest.TestCase):
                     )
                     self.assertEqual(sub_end["confirmed_cursor"], l_ip2["seed_lo"] + 2)
                     # Now acquire a second sibling lease for pub-ip2 (from a /64 IPv6 address) and cheat via code=-10!
-                    b2_sib = json.dumps({"worker_id": "pub-ip2", "requested_seeds": 1}).encode("utf-8")
+                    b2_sib = json.dumps({
+                        "worker_id": "pub-ip2",
+                        "requested_seeds": 1,
+                        "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                    }).encode("utf-8")
                     c_sib, r_sib = raw_tx(
                         "POST", "/api/v1/lease", b2_sib,
                         {"Content-Type": "application/json", "X-Forwarded-For": "2001:db8:1111:2222::1"}, 5.0,
@@ -1238,7 +1254,11 @@ class EccP131ClusterTests(unittest.TestCase):
                     l_sib = json.loads(r_sib.decode("utf-8"))["lease"]
                     # Also verify second IPv6 address in SAME /64 is bucketed together -> 403!
                     c_v6_same64, _ = raw_tx(
-                        "POST", "/api/v1/lease", json.dumps({"worker_id": "other-v6", "requested_seeds": 1}).encode("utf-8"),
+                        "POST", "/api/v1/lease", json.dumps({
+                            "worker_id": "other-v6",
+                            "requested_seeds": 1,
+                            "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                        }).encode("utf-8"),
                         {"Content-Type": "application/json", "X-Forwarded-For": "2001:db8:1111:2222::9999"}, 5.0,
                     )
                     self.assertEqual(c_v6_same64, 403)
@@ -1463,7 +1483,11 @@ class EccP131ClusterTests(unittest.TestCase):
                     self.assertEqual(_send_raw_http(dup_cl_req), 400)
 
                     # Multi-line X-Forwarded-For: attacker sends line 1 (1.1.1.1 then 2.2.2.2), proxy appends line 2 (198.51.100.88)
-                    body_m1 = json.dumps({"worker_id": "mhdr-1", "requested_seeds": 10}).encode("utf-8")
+                    body_m1 = json.dumps({
+                        "worker_id": "mhdr-1",
+                        "requested_seeds": 10,
+                        "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                    }).encode("utf-8")
                     req_m1 = (
                         b"POST /api/v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                         b"X-Forwarded-For: 1.1.1.1\r\n"
@@ -1471,7 +1495,11 @@ class EccP131ClusterTests(unittest.TestCase):
                         b"Content-Length: " + str(len(body_m1)).encode("ascii") + b"\r\n\r\n" + body_m1
                     )
                     self.assertEqual(_send_raw_http(req_m1), 200)
-                    body_m2 = json.dumps({"worker_id": "mhdr-2", "requested_seeds": 10}).encode("utf-8")
+                    body_m2 = json.dumps({
+                        "worker_id": "mhdr-2",
+                        "requested_seeds": 10,
+                        "walk_config_magic": s131.WALK_CONFIG_MAGIC,
+                    }).encode("utf-8")
                     req_m2 = (
                         b"POST /api/v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                         b"X-Forwarded-For: 2.2.2.2\r\n"
@@ -2331,23 +2359,31 @@ class EccP131ClusterTests(unittest.TestCase):
                         public_cli.submit_dpbin(l_ch["lease_id"], l_ch["lease_token"], 2, c131.pack_dpbin_record(bad_dp), steps_delta=50)
                     self.assertEqual(ctx_ch.exception.status_code, 422)
 
-                    # Verify leaderboard scrubbed evil-bot from BOTH worker & TeamHN totals, and ranks by verified DPs!
+                    # Verify leaderboard scrubbed evil-bot from BOTH worker & TeamHN totals, and tracks exact sum(dp.steps)!
+                    exp_sum_steps = dp_s1["steps"] + dp_s2["steps"] + dp_a1["steps"] + dp_a2["steps"]
                     lb = public_cli.leaderboard(limit=10)
                     self.assertEqual(lb["total_verified_dps"], 4)  # 2 SponsorA + 1 alice/TeamHN + 1 alice/TeamB (cheater tombstoned!)
-                    self.assertEqual(lb["estimated_unique_steps"], 4 * (1 << w))
-                    exp_prob = -math.expm1(-((4 * (1 << w)) ** 2) / float(s131.ECCP131_N))
+                    self.assertEqual(lb["estimated_unique_steps"], exp_sum_steps)
+                    self.assertEqual(lb["verified_dp_steps"], exp_sum_steps)
+                    exp_prob = -math.expm1(-(float(exp_sum_steps) ** 2) / float(s131.ECCP131_N))
                     self.assertAlmostEqual(lb["collision_probability"], exp_prob, places=15)
                     self.assertNotIn("solution_hex", lb)
                     handles = [r["handle"] for r in lb["workers"]]
                     self.assertNotIn("evil-bot", handles)
                     self.assertEqual(set(handles), {"sponsor-gpu0", "alice"})
+                    workers_map = {r["handle"]: r for r in lb["workers"]}
+                    self.assertEqual(workers_map["sponsor-gpu0"]["estimated_steps"], dp_s1["steps"] + dp_s2["steps"])
+                    self.assertEqual(workers_map["alice"]["estimated_steps"], dp_a1["steps"] + dp_a2["steps"])
                     for wr in lb["workers"]:
                         self.assertNotIn("client_ip", wr)
                         self.assertNotIn("lease_token", wr)
                     teams_map = {t["team"]: t for t in lb["teams"]}
                     self.assertEqual(teams_map["SponsorA"]["dps_accepted"], 2)
+                    self.assertEqual(teams_map["SponsorA"]["estimated_steps"], dp_s1["steps"] + dp_s2["steps"])
                     self.assertEqual(teams_map["TeamHN"]["dps_accepted"], 1)  # alice's DP preserved; evil-bot scrubbed!
+                    self.assertEqual(teams_map["TeamHN"]["estimated_steps"], dp_a1["steps"])
                     self.assertEqual(teams_map["TeamB"]["dps_accepted"], 1)   # non-retroactive team switch!
+                    self.assertEqual(teams_map["TeamB"]["estimated_steps"], dp_a2["steps"])
 
                     # Query limit=1 and invalid limit=0 / limit=abc / oversized / duplicate
                     lb1 = public_cli.leaderboard(limit=1)
@@ -3645,6 +3681,154 @@ class EccP131ClusterTests(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
                     thr.join(timeout=5)
+
+    def test_snap_window_16_verified_dp_steps_sum_and_walk_config_guard(self):
+        """Verify SNAP_WINDOW=16, max_len=10*2^w, exact sum(dp.steps) archive coverage
+        (including duplicate pruning, crash recovery & legacy rebuild), and walk_config_magic guards."""
+        self.assertEqual(s131.SNAP_WINDOW, 16)
+        self.assertEqual(s131.DEFAULT_MAX_LEN_MULT, 10)
+        w = 6
+        tbl = s131.build_eccp131_table()
+        with tempfile.TemporaryDirectory(prefix="eccp131_sw16_") as td:
+            dpath = Path(td) / "coord"
+            with c131.CoordinatorState(
+                dpath, w=w, auth_token="secret-t", allow_public_workers=True,
+                audit_samples_untrusted=0, audit_rate_untrusted=0.0,
+            ) as coord:
+                self.assertEqual(coord.store.max_steps, 10 * (1 << w))
+                # Mismatched / omitted / bool walk_config_magic rejected on acquire_lease
+                for bad_wcfg in (None, True, False, (256 << 32) | (1023 << 8) | 8):
+                    with self.assertRaisesRegex(ValueError, "walk_config_magic mismatch"):
+                        coord.acquire_lease("old-worker", walk_config_magic=bad_wcfg)
+
+                # Verify raw HTTP POST /api/v1/lease omitting walk_config_magic (legacy v0.2.x client) returns HTTP 409!
+                srv_wc = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                port_wc = srv_wc.server_address[1]
+                thr_wc = threading.Thread(target=srv_wc.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr_wc.start()
+                try:
+                    raw_wc = _build_wire_transport_if_tcp_sandboxed(srv_wc)
+                    if raw_wc is None:
+                        def raw_wc(m, p, b, h, t):
+                            conn = http.client.HTTPConnection("127.0.0.1", port_wc, timeout=t)
+                            try:
+                                conn.request(m, p, body=b, headers=h)
+                                r = conn.getresponse()
+                                return int(r.status), r.read()
+                            finally:
+                                conn.close()
+                    for legacy_body in (
+                        {"worker_id": "legacy-v023"},
+                        {"worker_id": "legacy-null", "walk_config_magic": None},
+                        {"worker_id": "legacy-true", "walk_config_magic": True},
+                        {"worker_id": "legacy-false", "walk_config_magic": False},
+                        {"worker_id": "legacy-sw8", "walk_config_magic": (256 << 32) | (1023 << 8) | 8},
+                    ):
+                        st_wc, body_wc = raw_wc(
+                            "POST", "/api/v1/lease",
+                            json.dumps(legacy_body).encode("utf-8"),
+                            {"Content-Type": "application/json"}, 5.0,
+                        )
+                        self.assertEqual(st_wc, 409)
+                        self.assertIn(b"walk_config_magic mismatch", body_wc)
+                finally:
+                    srv_wc.shutdown()
+                    srv_wc.server_close()
+                    thr_wc.join(timeout=5)
+
+                # Submit two distinct real DPs from trusted worker + duplicate of dp1 from another lease
+                l1 = coord.acquire_lease("w1", requested_seeds=100, bearer_token="secret-t", team="Alpha")["lease"]
+                dp1 = _find_first_real_dp(l1["seed_lo"], tbl, w=w)
+                dp2 = _find_first_real_dp(l1["seed_lo"] + 1, tbl, w=w)
+                raw12 = c131.pack_dpbin_record(dp1) + c131.pack_dpbin_record(dp2)
+                coord.submit_dpbin(l1["lease_id"], l1["lease_token"], 1, raw12, steps_delta=100)
+                coord.store.flush_collisions()
+
+                exp_steps = dp1["steps"] + dp2["steps"]
+                self.assertEqual(coord.store.active_records, 2)
+                self.assertEqual(coord.store.active_steps, exp_steps)
+                lb1 = coord.get_leaderboard()
+                self.assertEqual(lb1["estimated_unique_steps"], exp_steps)
+                self.assertEqual(lb1["verified_dp_steps"], exp_steps)
+                self.assertEqual(lb1["workers"][0]["estimated_steps"], exp_steps)
+                self.assertEqual(lb1["teams"][0]["estimated_steps"], exp_steps)
+
+                # Duplicate submission of dp1 gets pruned in RadixDpStore and deducts exact dp1["steps"]
+                coord.submit_dpbin(l1["lease_id"], l1["lease_token"], 2, c131.pack_dpbin_record(dp1), steps_delta=10)
+                coord.store.scan_dirty_shards(force=True, wait_collisions=True)
+                self.assertEqual(coord.store.active_records, 2)
+                self.assertEqual(coord.store.active_steps, exp_steps)
+                lb2 = coord.get_leaderboard()
+                self.assertEqual(lb2["estimated_unique_steps"], exp_steps)
+                self.assertEqual(lb2["workers"][0]["dps_accepted"], 2)
+                self.assertEqual(lb2["workers"][0]["estimated_steps"], exp_steps)
+                self.assertEqual(lb2["teams"][0]["dps_accepted"], 2)
+                self.assertEqual(lb2["teams"][0]["estimated_steps"], exp_steps)
+
+            # Reopen cleanly from persisted index_meta.json
+            with c131.CoordinatorState(dpath, w=w, auth_token="secret-t", allow_public_workers=True) as coord2:
+                self.assertEqual(coord2.store.active_records, 2)
+                self.assertEqual(coord2.store.active_steps, exp_steps)
+                self.assertEqual(coord2.get_leaderboard()["estimated_unique_steps"], exp_steps)
+
+            # Strip total_steps/tombstoned_steps from index_meta.json to verify legacy exact recovery
+            meta_p = dpath / "shards" / "index_meta.json"
+            meta_doc = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta_doc.pop("total_steps", None)
+            meta_doc.pop("tombstoned_steps", None)
+            meta_doc.pop("tombstoned_count", None)
+            meta_p.write_text(json.dumps(meta_doc), encoding="utf-8")
+            with c131.CoordinatorState(dpath, w=w, auth_token="secret-t", allow_public_workers=True) as coord3:
+                self.assertEqual(coord3.store.active_records, 2)
+                self.assertEqual(coord3.store.active_steps, exp_steps)
+                self.assertEqual(coord3.get_leaderboard()["estimated_unique_steps"], exp_steps)
+
+            # Verify corrupted null/negative dp_steps_accepted never crashes leaderboard (P2-3)
+            # and team eviction prunes team_dp_steps cleanly (P1-2)
+            with c131.CoordinatorState(dpath, w=w, auth_token="secret-t", allow_public_workers=True) as coord4:
+                with coord4._lock:
+                    coord4.workers["trusted:w1"]["dp_steps_accepted"] = None
+                    coord4.teams["Alpha"]["dp_steps_accepted"] = -999
+                lb_corrupt = coord4.get_leaderboard()
+                self.assertEqual(lb_corrupt["workers"][0]["estimated_steps"], 2 * (1 << w))
+                self.assertEqual(lb_corrupt["teams"][0]["estimated_steps"], 2 * (1 << w))
+                with coord4._lock:
+                    coord4.workers["trusted:w1"]["dp_steps_accepted"] = exp_steps
+                    coord4.teams["Alpha"]["dp_steps_accepted"] = exp_steps
+                    # Fill 4097 teams so oldest zero-DP team is evicted along with worker team_dp_steps
+                    coord4.workers["trusted:w1"]["team_dps"]["EvictMe"] = 0
+                    coord4.workers["trusted:w1"]["team_dp_steps"]["EvictMe"] = 999999
+                    coord4.teams["EvictMe"] = {"team": "EvictMe", "dps_accepted": 0, "dp_steps_accepted": 0, "last_seen": 1.0}
+                    for i in range(4096):
+                        tn = f"KeepTeam{i:04d}"
+                        coord4.teams[tn] = {"team": tn, "dps_accepted": 1, "dp_steps_accepted": 10, "last_seen": 100.0 + i}
+                    coord4._prune_tables_unlocked()
+                    self.assertNotIn("EvictMe", coord4.teams)
+                    self.assertNotIn("EvictMe", coord4.workers["trusted:w1"]["team_dp_steps"])
+                    # Clean up synthetic teams before closing
+                    for i in range(4096):
+                        coord4.teams.pop(f"KeepTeam{i:04d}", None)
+
+            # Worker fails fast when coordinator advertises a different or missing walk_config_magic
+            w_bad = c131.DistributedLeaseWorker(
+                coordinator_url="http://127.0.0.1:13100",
+                work_dir=Path(td) / "w_bad",
+                worker_id="mismatch-w",
+                allow_insecure_http=True,
+                engine_factory=c131.CpuSimulatedWalkEngine,
+            )
+            for bad_camp_wcfg in ((256 << 32) | (1023 << 8) | 8, None, True):
+                camp_bad = {
+                    "w": w,
+                    "q_point_x_hex": hex(s131.ECCP131_Q_POINT[0]),
+                    "q_point_y_hex": hex(s131.ECCP131_Q_POINT[1]),
+                    "tag_hex": b"eccp131-v1".hex(),
+                }
+                if bad_camp_wcfg is not None:
+                    camp_bad["walk_config_magic"] = bad_camp_wcfg
+                with mock.patch.object(w_bad.client, "status", return_value={"solved": False, "campaign": camp_bad}):
+                    with self.assertRaisesRegex(RuntimeError, "walk_config mismatch"):
+                        w_bad.run(max_batches=1)
 
 
 if __name__ == "__main__":

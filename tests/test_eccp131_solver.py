@@ -2176,7 +2176,7 @@ class EccP131SolverTests(unittest.TestCase):
         pre_cycle = s131.replay_walk_fast(1, esc_snap, table, w=32)
         self.assertIsNotNone(pre_cycle)
 
-        # 1) Real 4-cycle escape + catchup + 1016-step pure-fast kernel + slot checkpoint alignment
+        # 1) Real 4-cycle escape + catchup + (1024-SNAP_WINDOW)-step pure-fast kernel + slot checkpoint alignment
         require_ws = os.environ.get("ECCP131_REQUIRE_WARPSPEC") == "1"
         with tempfile.TemporaryDirectory(prefix="eccp131_phase_") as td:
             ck = Path(td) / "aligned.ckpt"
@@ -2230,7 +2230,7 @@ class EccP131SolverTests(unittest.TestCase):
                 self.assertEqual((st0_3["x"], st0_3["y"], st0_3["branch_j"], st0_3["snap_x"]),
                                  (ref0_3[0], ref0_3[1], ref0_3[4], ref0_3[5]))
 
-        # 2) Frequent DP refills at w=11 (max_len=40960, multiple of period) stay 100% aligned & exact
+        # 2) Frequent DP refills at w=11 (max_len=20480, multiple of period) stay 100% aligned & exact
         with s131.EccP131CudaSolver(w=11, num_threads=480, batch_per_thread=12,
                                     rng_t=itertools.count(90000).__next__) as s_dp:
             dps1 = s_dp.step(period, auto_replace=True)
@@ -2405,7 +2405,7 @@ class EccP131SolverTests(unittest.TestCase):
             self.assertEqual((st_mid["active"], st_mid["steps"]), (0, period - 9))
             self.assertEqual((st_pro["active"], st_pro["steps"]), (0, period - 10))
 
-        # 6) Split-SNAP_WINDOW catch-up (step(3) then step(5) across m=4 cycle, then fast phase)
+        # 6) Split-SNAP_WINDOW catch-up (step(3) then step(SNAP_WINDOW - 3) across m=4 cycle, then fast phase)
         #    + low-w (w=5) snap+catchup DP verification + non-multiple max_len fallback
         with s131.EccP131CudaSolver(w=32, num_threads=480, batch_per_thread=14,
                                     init_walks=False) as s_split:
@@ -2417,15 +2417,15 @@ class EccP131SolverTests(unittest.TestCase):
             s_split.step(3, auto_replace=False)
             self.assertTrue(s_split.is_phase_aligned)
             self.assertEqual(s_split.cycle_escapes, 0)
-            s_split.step(5, auto_replace=False)
+            s_split.step(s131.SNAP_WINDOW - 3, auto_replace=False)
             self.assertTrue(s_split.is_phase_aligned)
             self.assertEqual(s_split.cycle_escapes, 1)
             st_s0 = s_split.get_walk_state(0)
-            ref_s0 = s131.replay_walk_fast(1, esc_snap + 8, table, w=32)
-            self.assertEqual(st_s0["steps"], esc_snap + 8)
+            ref_s0 = s131.replay_walk_fast(1, esc_snap + s131.SNAP_WINDOW, table, w=32)
+            self.assertEqual(st_s0["steps"], esc_snap + s131.SNAP_WINDOW)
             self.assertEqual((st_s0["x"], st_s0["y"], st_s0["branch_j"], st_s0["snap_x"]),
                              (ref_s0[0], ref_s0[1], ref_s0[4], ref_s0[5]))
-            s_split.step(period - 8, auto_replace=False)
+            s_split.step(period - s131.SNAP_WINDOW, auto_replace=False)
             self.assertTrue(s_split.is_phase_aligned)
             st_s0_end = s_split.get_walk_state(0)
             ref_s0_end = s131.replay_walk_fast(1, esc_snap + period, table, w=32)
@@ -2494,7 +2494,7 @@ class EccP131SolverTests(unittest.TestCase):
                              (3, mid_dp_pt[0], mid_dp_pt[1]))
 
         # Secondary cycle during catch-up: step from pre_h (steps=1) -> hp (m=2 escape -> vert[1])
-        # -> 4 catch-up steps -> returns to vert[1] at m_step=6 (secondary escape -> esc2) -> 2 steps to m=8
+        # -> 4 catch-up steps -> returns to vert[1] at m_step=6 (secondary escape -> esc2) -> (SNAP_WINDOW - 6) steps to m=SNAP_WINDOW
         v1_pt, _, _, v1_j, _ = s131._step_one_point((pre_cycle[0], pre_cycle[1]), 0, 0, pre_cycle[4], table, 32)
         hp = c.mul((s131.ECCP131_N + 1) // 2, v1_pt)
         if s131._to_mont(hp[1]) & 1:
@@ -2522,7 +2522,7 @@ class EccP131SolverTests(unittest.TestCase):
             self.assertEqual(s_sec.cycle_escapes, 2)
             self.assertTrue(s_sec.is_phase_aligned)
             st_sec = s_sec.get_walk_state(0)
-            ref_sec = s131.replay_walk_fast(1, esc_snap + 6, table, w=32)
+            ref_sec = s131.replay_walk_fast(1, esc_snap + s131.SNAP_WINDOW - 2, table, w=32)
             self.assertEqual((st_sec["active"], st_sec["steps"]), (1, s131.SNAP_WINDOW))
             self.assertEqual((st_sec["x"], st_sec["y"], st_sec["branch_j"], st_sec["snap_x"]),
                              (ref_sec[0], ref_sec[1], ref_sec[4], ref_sec[5]))
@@ -2687,7 +2687,7 @@ class EccP131SolverTests(unittest.TestCase):
                     if require_ws:
                         self.fail(f"ECCP131_REQUIRE_WARPSPEC=1 set, but B={b_tot} w={w_val} fell back")
                     self.skipTest("GPU lacks 97.5 KiB dynamic SMEM for WarpSpec 15+1 kernel")
-                # Step 29 from phase 0: 8 snap steps (0 -> 8) + 21 pure-fast unrolled steps (8 -> 29, dir=0 & dir=1)
+                # Step 29 from phase 0: 16 snap steps (0 -> 16) + 13 pure-fast unrolled steps (16 -> 29, dir=0 & dir=1)
                 sws.step(29, auto_replace=False)
                 self.assertTrue(sws.is_phase_aligned)
                 half = b_tot // 2
@@ -3026,17 +3026,17 @@ class EccP131SolverTests(unittest.TestCase):
                                     steps=0, active=0, branch_j=st["branch_j"])
                     inactive_saved[idx] = (st["x"], st["y"], 0, st["branch_j"])
 
-                # Step past SNAP_WINDOW (8) so aligned_phase == 8 and the next step() call
+                # Step past SNAP_WINDOW so aligned_phase == SNAP_WINDOW and the next step() call
                 # enters eccp131_walk_warpspec_fast_kernel + warpspec_fast_partial_bank directly.
-                ws.step(8, auto_replace=False)
+                ws.step(s131.SNAP_WINDOW, auto_replace=False)
                 self.assertTrue(ws.is_phase_aligned)
-                # Inject degenerate slot (x1 == rx[0], canonical even y_m) at steps=8 in warp 3 bank 0
+                # Inject degenerate slot (x1 == rx[0], canonical even y_m) at steps=SNAP_WINDOW in warp 3 bank 0
                 # to exercise warpspec_fast_partial_bank's degenerate fallback inside fast_kernel!
                 degen_idx = 2 * 480 + 99
                 rx0, ry0, _, _ = table[0]
                 if s131._to_mont(ry0) & 1:
                     ry0 = s131.ECCP131_P - ry0
-                ws.set_slot_raw(degen_idx, rx0, ry0, 999999, steps=8, active=1, branch_j=0)
+                ws.set_slot_raw(degen_idx, rx0, ry0, 999999, steps=s131.SNAP_WINDOW, active=1, branch_j=0)
 
                 # Run deep into warpspec_fast_kernel + fast_partial_bank
                 n_fast = 1032 if w_val == 12 else 64
@@ -3093,10 +3093,85 @@ class EccP131SolverTests(unittest.TestCase):
                     )
                     self.assertEqual(rc, 0)
                     steps_bytes = bytes(raw_buf[48 * n_all:56 * n_all])
-                    # Each slot's steps includes the 8 steps executed before degen_idx was overwritten at steps=8
+                    # Each slot's steps includes the SNAP_WINDOW steps executed before degen_idx was overwritten
                     total_slot_steps = sum(int.from_bytes(steps_bytes[i * 8:(i + 1) * 8], "little")
                                            for i in range(n_all))
                     self.assertEqual(ws.steps_done, total_slot_steps)
+
+    def test_snap_window_16_cycle_escape_boundary_python_and_c11(self):
+        """Verify SNAP_WINDOW=16 escapes cycles at m=10 and m=16 identically across Python,
+        C11 incremental stepper, Metal, and Vulkan while ignoring matches at m=17 (> SNAP_WINDOW)."""
+        self.assertEqual(s131.SNAP_WINDOW, 16)
+        self.assertEqual(s131.DEFAULT_MAX_LEN_MULT, 10)
+        w = 32
+        table = s131.build_eccp131_table()
+        _, _, p0 = s131.derive_start(12345)
+        j0 = (s131._to_mont(p0[0]) >> w) & 255
+        p1, _, _, j1, _ = s131._step_one_point(p0, 0, 0, j0, table, w)
+        stag1 = s131._snap_tag(s131._to_mont(p1[0]), j1)
+
+        c_tbl = s131._marshal_cpu_replay_table(tuple(table))
+        lib = s131.load_eccp131_cpu_replay_lib()
+        self.assertIsNotNone(lib)
+        self.assertEqual(lib.eccp131_cpu_replay_walk_config(), s131.WALK_CONFIG_MAGIC)
+
+        def _c11_step_one(pt, steps_start, snap_x_in, j_in):
+            xm = s131.U160.from_int_28(s131._to_mont(pt[0]))
+            ym = s131.U160.from_int_28(s131._to_mont(pt[1]))
+            cx = (ctypes.c_uint32 * 5)(*xm.v)
+            cy = (ctypes.c_uint32 * 5)(*ym.v)
+            cst = ctypes.c_uint64(steps_start)
+            csn = ctypes.c_uint64(snap_x_in)
+            cj = ctypes.c_uint32(j_in)
+            otaken = ctypes.c_uint64(0)
+            ox = (ctypes.c_uint32 * 5)()
+            oy = (ctypes.c_uint32 * 5)()
+            rc = lib.eccp131_cpu_step_slot(
+                c_tbl, w, 10000, 1, cx, cy,
+                ctypes.byref(cst), ctypes.byref(csn), ctypes.byref(cj),
+                ctypes.byref(otaken), ox, oy,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(int(otaken.value), 1)
+            r_inv = pow(1 << 140, -1, s131.ECCP131_P)
+            out_x = (sum(int(cx[k]) << (28 * k) for k in range(5)) * r_inv) % s131.ECCP131_P
+            out_y = (sum(int(cy[k]) << (28 * k) for k in range(5)) * r_inv) % s131.ECCP131_P
+            return (out_x, out_y), int(cst.value), int(csn.value), int(cj.value)
+
+        expected_by_m = {}
+        for m_hit in (10, 16):
+            pt_c, st_c, sn_c, j_c = _c11_step_one(p0, m_hit - 1, stag1, j0)
+            esc_py = s131.canonical_cycle_escape(p1, 0, 0, j1, m_hit, table, w)
+            self.assertIsNotNone(esc_py)
+            self.assertEqual(st_c, m_hit)
+            self.assertEqual((pt_c, j_c, sn_c), (esc_py[0], esc_py[3], esc_py[4]))
+            expected_by_m[m_hit] = (esc_py[0], esc_py[3], esc_py[4])
+
+        # At m = 17 (> SNAP_WINDOW=16), snap match must NOT trigger cycle escape
+        pt_17, st_17, sn_17, j_17 = _c11_step_one(p0, 16, stag1, j0)
+        self.assertEqual(st_17, 17)
+        self.assertEqual((pt_17, j_17, sn_17), (p1, j1, stag1))
+        expected_by_m[17] = (p1, j1, stag1)
+
+        # Cross-check CUDA, Metal, and Vulkan GPU backends if present on this host
+        for cls, probe_fn in (
+            (s131.EccP131CudaSolver, s131.eccp131_cuda_device_count),
+            (s131.EccP131MetalSolver, s131.eccp131_metal_device_count),
+            (s131.EccP131VulkanSolver, s131.eccp131_vulkan_device_count),
+        ):
+            if probe_fn() <= 0:
+                continue
+            with cls(w=w, num_threads=64, batch_per_thread=4, max_len=10240, init_walks=False) as gpu_s:
+                for slot_i, m_hit in enumerate((10, 16, 17)):
+                    gpu_s.set_slot_raw(slot_i, p0[0], p0[1], seed_t=12345 + slot_i,
+                                       steps=m_hit - 1, active=1, branch_j=j0, snap_x=stag1)
+                gpu_s.step(1, auto_replace=False)
+                self.assertEqual(gpu_s.cycle_escapes, 2)
+                for slot_i, m_hit in enumerate((10, 16, 17)):
+                    st = gpu_s.get_walk_state(slot_i)
+                    exp_pt, exp_j, exp_sn = expected_by_m[m_hit]
+                    self.assertEqual(st["steps"], m_hit)
+                    self.assertEqual(((st["x"], st["y"]), st["branch_j"], st["snap_x"]), (exp_pt, exp_j, exp_sn))
 
 
 if __name__ == "__main__":

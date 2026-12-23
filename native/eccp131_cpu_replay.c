@@ -34,7 +34,7 @@ static const uint32_t MASK28      = 0x0fffffffu;
 static const uint32_t MASK30      = 0x3fffffffu;
 static const uint32_t TABLE_MASK  = 255u;
 static const uint64_t SNAP_MASK   = 1023ULL;
-static const uint32_t SNAP_WINDOW = 8u;
+static const uint32_t SNAP_WINDOW = 16u;
 
 /* Certicom ECCp-131 prime p in 5x28-bit little-endian limbs */
 static const uint32_t P0  = 0x0b3abc0bu;

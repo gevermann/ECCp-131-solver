@@ -42,7 +42,7 @@ const uint MASK30          = 0x3fffffffu;
 const uint TABLE_LEN       = 256u;
 const uint TABLE_MASK      = 255u;
 const uint64_t SNAP_MASK   = uint64_t(1023u);
-const uint SNAP_WINDOW     = 8u;
+const uint SNAP_WINDOW     = 16u;
 const uint64_t DEGEN_FLAG  = uint64_t(1u) << 63u;
 
 /* Certicom ECCp-131 prime p in 5x28-bit little-endian limbs (R = 2^140) */
