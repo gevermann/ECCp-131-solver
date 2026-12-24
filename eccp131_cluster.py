@@ -32,6 +32,7 @@ except ImportError:  # pragma: no cover - POSIX
 import hashlib
 import hmac
 from http import HTTPStatus
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import itertools
@@ -5037,6 +5038,7 @@ class CoordinatorHTTPServer(ThreadingHTTPServer):
                     ("gpu", "gpu.html"),
                     ("blog", "blog.html"),
                     ("about", "about.html"),
+                    ("privacy", "privacy.html"),
                 ):
                     sp = dp.parent / fname
                     try:
@@ -5460,6 +5462,22 @@ def _is_coordinator_json_error(body: str) -> bool:
     except (ValueError, TypeError):
         return False
     return isinstance(obj, dict) and isinstance(obj.get("error"), str)
+
+
+def _is_transient_worker_error(exc: BaseException) -> bool:
+    """Return True for transient network/upstream errors that a GUI/daemon supervisor
+    should retry with backoff rather than treating as a permanent fatal failure."""
+    if isinstance(exc, ssl.SSLError):
+        return False
+    if isinstance(exc, CoordinatorHTTPError):
+        return (
+            exc.status_code in (408, 429)
+            or exc.status_code >= 500
+            or (exc.status_code in (403, 404, 409) and not _is_coordinator_json_error(exc.body))
+        )
+    if isinstance(exc, urllib.error.URLError):
+        return not isinstance(exc.reason, ssl.SSLError)
+    return isinstance(exc, (TimeoutError, ConnectionError, socket.timeout, socket.gaierror, http.client.HTTPException))
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -6923,6 +6941,90 @@ def check_spot_gpu_health(
     return info
 
 
+ECCP131_EVENT_PREFIX = "ECCP131_EVENT "
+_STDERR_LOCK = threading.Lock()
+
+
+def _write_stderr_line(line: str) -> None:
+    err = sys.stderr
+    if err is None:
+        return
+    with _STDERR_LOCK:
+        try:
+            err.write(line + "\n")
+            err.flush()
+        except (OSError, ValueError):
+            pass
+
+
+def _emit_worker_event(enabled: bool, event_type: str, **fields: object) -> None:
+    if not enabled:
+        return
+    payload: dict[str, object] = {"type": str(event_type), "ts": round(time.time(), 3)}
+    for k, v in fields.items():
+        if isinstance(v, float) and not math.isfinite(v):
+            payload[k] = None
+        else:
+            payload[k] = v
+    try:
+        line = ECCP131_EVENT_PREFIX + json.dumps(
+            payload, separators=(",", ":"), sort_keys=True, allow_nan=False
+        )
+    except (ValueError, TypeError):
+        return
+    _write_stderr_line(line)
+
+
+def _start_stdin_stop_watcher(on_stop, stdin_stream=None) -> threading.Thread:
+    """Watch stdin in a daemon thread; invoke ``on_stop()`` once on EOF or a stop command.
+
+    Reads raw bytes when ``stream.buffer`` is available so undecodable platform-codepage
+    bytes cannot abort the watcher, and never invokes ``on_stop()`` twice if it raises.
+    """
+    raw_stream = sys.stdin if stdin_stream is None else stdin_stream
+    stream = getattr(raw_stream, "buffer", raw_stream)
+
+    def _watch() -> None:
+        if stream is None:
+            return
+        should_stop = False
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    should_stop = True
+                    break
+                if isinstance(line, (bytes, bytearray)):
+                    txt = bytes(line).decode("utf-8", errors="replace").strip()
+                else:
+                    txt = str(line).strip()
+                if not txt:
+                    continue
+                low = txt.lower()
+                if low in ("stop", "quit", "exit"):
+                    should_stop = True
+                    break
+                if txt.startswith("{"):
+                    try:
+                        obj = json.loads(txt)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and str(obj.get("cmd", "")).strip().lower() in ("stop", "quit", "exit"):
+                        should_stop = True
+                        break
+        except (OSError, ValueError):
+            should_stop = True
+        if should_stop:
+            try:
+                on_stop()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_watch, name="eccp131-stdin-ctl", daemon=True)
+    t.start()
+    return t
+
+
 class DistributedLeaseWorker:
     """Single-GPU (or CPU-sim) lease worker with store-and-forward `.dpbin` spooling,
     SHA-256-linked live slot checkpoints, and checkpoint-first `SIGTERM` preemption shutdown."""
@@ -6952,6 +7054,7 @@ class DistributedLeaseWorker:
         allow_insecure_http: bool = False,
         backend: str = "auto",
         async_net_io: bool | None = None,
+        emit_events: bool = False,
     ):
         if not isinstance(backend, str) or backend not in VALID_GPU_BACKENDS:
             raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {backend!r}")
@@ -7021,6 +7124,7 @@ class DistributedLeaseWorker:
         )
         self.engine_factory = engine_factory
         self.async_net_io = (engine_factory is None) if async_net_io is None else bool(async_net_io)
+        self.emit_events = bool(emit_events)
 
         self.spooler = StoreAndForwardSpooler(self.work_dir / f"spool_gpu{device_id}", self.client)
         self.slot_ckpt_path = self.work_dir / f"slots_gpu{device_id}.ckpt"
@@ -7040,13 +7144,17 @@ class DistributedLeaseWorker:
     def _log(self, msg: str) -> None:
         if self.status_interval_sec <= 0.0:
             return
-        err = sys.stderr
-        if err is None:
-            return
-        try:
-            print(f"[eccp131] {msg}", file=err, flush=True)
-        except (OSError, ValueError):
-            pass
+        _write_stderr_line(f"[eccp131] {msg}")
+
+    def _emit_event(self, event_type: str, **fields: object) -> None:
+        _emit_worker_event(
+            self.emit_events,
+            event_type,
+            device_id=self.device_id,
+            backend=self._resolved_backend or self.backend,
+            worker_id=self.worker_id,
+            **fields,
+        )
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -7068,6 +7176,7 @@ class DistributedLeaseWorker:
             self._log(
                 f"{self._worker_tag()} | Coordinator unreachable; spooling DPs locally and retrying in background"
             )
+            self._emit_event("net_status", online=False, uploaded_dps=self.spooler.uploaded_dps)
 
     def _record_net_success(self) -> None:
         log_up = False
@@ -7082,6 +7191,7 @@ class DistributedLeaseWorker:
                 f"{self._worker_tag()} | Coordinator connection restored "
                 f"(DPs uploaded: {self.spooler.uploaded_dps:,})"
             )
+            self._emit_event("net_status", online=True, uploaded_dps=self.spooler.uploaded_dps)
 
     def _try_upload_spool_nonblocking(self) -> bool:
         if time.monotonic() < self._get_next_net_retry_t():
@@ -7257,11 +7367,13 @@ class DistributedLeaseWorker:
                         break
                     if attempt == 2:
                         raise
-                    time.sleep(0.25 * (2 ** attempt))
+                    if self._stop_event.wait(0.25 * (2 ** attempt)):
+                        return None, False
                 except Exception:
                     if attempt == 2:
                         raise
-                    time.sleep(0.25 * (2 ** attempt))
+                    if self._stop_event.wait(0.25 * (2 ** attempt)):
+                        return None, False
 
             if lease_expired:
                 continue
@@ -7462,6 +7574,7 @@ class DistributedLeaseWorker:
         tag_id = self._worker_tag()
         if self._stop_event.is_set():
             self._log(f"{tag_id} | Stopped before connecting")
+            self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         st0 = None
         for attempt in range(4):
@@ -7471,6 +7584,7 @@ class DistributedLeaseWorker:
             except Exception:
                 if self._stop_event.is_set():
                     self._log(f"{tag_id} | Stopped before connecting")
+                    self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
                     return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
                 if attempt == 3:
                     raise
@@ -7478,9 +7592,11 @@ class DistributedLeaseWorker:
                     self._log(f"{tag_id} | Waiting for coordinator {safe_url} (retrying...)")
                 if self._stop_event.wait(0.5 * (2 ** attempt)):
                     self._log(f"{tag_id} | Stopped before connecting")
+                    self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
                     return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         if st0 is None or st0.get("solved"):
             self._log(f"{tag_id} | Campaign already solved on {safe_url}")
+            self._emit_event("solved", session_steps=0, uploaded_dps=self.spooler.uploaded_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
             return {"solved": True, "batches_ran": 0, "uploaded_dps": 0}
         campaign = st0["campaign"]
         camp_wcfg = campaign.get("walk_config_magic")
@@ -7495,6 +7611,7 @@ class DistributedLeaseWorker:
 
         if self._stop_event.is_set():
             self._log(f"{tag_id} | Stopped before starting search")
+            self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         team_part = f" | team={_sanitize_log_text(self.team, max_len=64)}" if self.team else ""
         if self.engine_factory is None:
@@ -7548,18 +7665,36 @@ class DistributedLeaseWorker:
                     f"GPU {self.device_id} ready: {dev_nm} ({backend_label}) | "
                     f"C11 self-test OK{extra_str}"
                 )
+                self._emit_event(
+                    "ready",
+                    device_name=dev_nm,
+                    is_warpspec=self._gpu_is_warpspec,
+                    compute_cap=self._gpu_compute_cap,
+                    w=int(campaign["w"]),
+                    team=self.team,
+                )
         else:
-            self._log(
-                f"Connected to {safe_url} | w={int(campaign['w'])} | "
-                f"worker={_sanitize_log_text(self.worker_id)}{team_part} | "
-                f"device {self.device_id}"
-            )
+            if not self._stop_event.is_set():
+                self._log(
+                    f"Connected to {safe_url} | w={int(campaign['w'])} | "
+                    f"worker={_sanitize_log_text(self.worker_id)}{team_part} | "
+                    f"device {self.device_id}"
+                )
+                self._emit_event(
+                    "ready",
+                    device_name=self._gpu_device_name or "CPU-C11-Sim",
+                    is_warpspec=self._gpu_is_warpspec,
+                    compute_cap=self._gpu_compute_cap,
+                    w=int(campaign["w"]),
+                    team=self.team,
+                )
         if self._stop_event.is_set():
             self._log(f"{tag_id} | Stopped before starting search")
+            self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
             return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
         try:
-            flushed_boot = self.spooler.flush_pending()
+            flushed_boot = self.spooler.flush_pending(max_wall_sec=5.0)
             if flushed_boot > 0:
                 self._log(
                     f"{tag_id} | Flushed {flushed_boot} previously spooled batch(es) "
@@ -7569,18 +7704,29 @@ class DistributedLeaseWorker:
             pass
         if self.spooler.campaign_solved:
             self._log(f"{tag_id} | Campaign already solved!")
+            self._emit_event("solved", session_steps=0, uploaded_dps=self.spooler.uploaded_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
             return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+        if self._stop_event.is_set():
+            self._log(f"{tag_id} | Stopped before resuming leases")
+            self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
+            return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
         batches_ran = 0
         multi, resumed = self._try_resume_saved_leases(campaign)
         if self.spooler.campaign_solved:
             self._log(f"{tag_id} | Campaign already solved!")
+            self._emit_event("solved", session_steps=0, uploaded_dps=self.spooler.uploaded_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
             return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
+        if self._stop_event.is_set():
+            self._log(f"{tag_id} | Stopped before acquiring lease")
+            self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
+            return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
         if multi is None:
             self._clear_worker_checkpoint()
             first_lease, camp_new = self._acquire_one_lease(campaign=campaign)
             if first_lease is None or self.spooler.campaign_solved:
                 self._log(f"{tag_id} | Campaign already solved!")
+                self._emit_event("solved", session_steps=0, uploaded_dps=self.spooler.uploaded_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
                 return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
             if camp_new is not None:
                 campaign = camp_new
@@ -7589,6 +7735,10 @@ class DistributedLeaseWorker:
                 lambda: self._acquire_one_lease(campaign=campaign, retry_transient=True)[0],
             )
             resumed = False
+        if self._stop_event.is_set():
+            self._log(f"{tag_id} | Stopped before initializing GPU engine")
+            self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
+            return {"solved": False, "stopped": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
 
         max_steps = int(campaign["max_steps"])
         if resumed:
@@ -7623,6 +7773,7 @@ class DistributedLeaseWorker:
                 first_lease, _ = self._acquire_one_lease(campaign=campaign)
                 if first_lease is None or self.spooler.campaign_solved:
                     self._log(f"{tag_id} | Campaign already solved!")
+                    self._emit_event("solved", session_steps=0, uploaded_dps=self.spooler.uploaded_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
                     return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
                 multi = MultiLeaseSeedAllocator(
                     [first_lease],
@@ -7653,9 +7804,11 @@ class DistributedLeaseWorker:
                 except StopIteration:
                     if self.spooler.campaign_solved:
                         self._log(f"{tag_id} | Campaign already solved!")
+                        self._emit_event("solved", session_steps=0, uploaded_dps=self.spooler.uploaded_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
                         return {"solved": True, "batches_ran": 0, "uploaded_dps": self.spooler.uploaded_dps}
                     if self._stop_event.is_set():
                         self._log(f"{tag_id} | Stopped during expired-lease slot refresh")
+                        self._emit_event("stopped", stopped=True, session_steps=0, uploaded_dps=self.spooler.uploaded_dps, queued_dps=self.spooler.pending_dps, avg_raw_sps=0.0, uptime_sec=0.0, batches_ran=0)
                         return {
                             "solved": False,
                             "stopped": True,
@@ -8195,10 +8348,15 @@ class DistributedLeaseWorker:
                         self._save_worker_checkpoint(engine, multi, campaign["cfg_digest_hex"])
                         last_ckpt_t = now_m
 
-                    if self.status_interval_sec > 0.0:
+                    progress_interval = (
+                        self.status_interval_sec
+                        if self.status_interval_sec > 0.0
+                        else (DEFAULT_STATUS_INTERVAL_SEC if self.emit_events else 0.0)
+                    )
+                    if progress_interval > 0.0:
                         now_s = time.monotonic()
                         dt_s = now_s - last_status_t
-                        if dt_s >= self.status_interval_sec:
+                        if dt_s >= progress_interval:
                             cur_steps = int(getattr(engine, "steps_done", 0))
                             d_steps = max(0, cur_steps - last_status_steps)
                             sess_steps = max(0, cur_steps - start_steps)
@@ -8211,6 +8369,17 @@ class DistributedLeaseWorker:
                                 f"steps {_fmt_steps_short(sess_steps)} | "
                                 f"DPs {self.spooler.uploaded_dps:,} uploaded{q_str} | "
                                 f"up {_fmt_uptime(now_s - run_start_t)}"
+                            )
+                            self._emit_event(
+                                "progress",
+                                device_name=self._gpu_device_name or getattr(engine, "device_name", ""),
+                                raw_sps=raw_rate,
+                                equiv_sps=eq_rate,
+                                session_steps=sess_steps,
+                                uploaded_dps=self.spooler.uploaded_dps,
+                                queued_dps=queued_dps,
+                                uptime_sec=round(now_s - run_start_t, 2),
+                                w=int(campaign["w"]),
                             )
                             last_status_t = now_s
                             last_status_steps = cur_steps
@@ -8225,6 +8394,7 @@ class DistributedLeaseWorker:
                         else "saving slot checkpoint & flushing DPs"
                     )
                     self._log(f"{tag_id} | Stop requested - {stop_act}...")
+                    self._emit_event("checkpointing", release_on_stop=bool(release_on_stop))
                 # Preemption & mid-run error durability order:
                 # 1. Spool any staged in-RAM DPs and save volatile GPU walk slots to local disk FIRST
                 #    (never waits on in-flight background HTTPS requests!).
@@ -8240,6 +8410,7 @@ class DistributedLeaseWorker:
                 if engine_alive and not self.spooler.campaign_solved and not release_on_stop:
                     try:
                         self._save_worker_checkpoint(engine, multi, campaign["cfg_digest_hex"])
+                        self._emit_event("checkpoint_saved")
                     except Exception:
                         if sys.exc_info()[0] is None:
                             raise
@@ -8320,6 +8491,14 @@ class DistributedLeaseWorker:
                 f"DPs {self.spooler.uploaded_dps:,} uploaded | avg {_fmt_rate_short(avg_rate)} | "
                 f"up {_fmt_uptime(total_dt)}"
             )
+            self._emit_event(
+                "solved",
+                session_steps=sess_steps,
+                uploaded_dps=self.spooler.uploaded_dps,
+                avg_raw_sps=avg_rate,
+                uptime_sec=round(total_dt, 2),
+                batches_ran=batches_ran,
+            )
         else:
             rem_q = self.spooler.pending_dps
             q_sfx = f" (+{rem_q:,} spooled locally)" if rem_q > 0 else ""
@@ -8328,6 +8507,16 @@ class DistributedLeaseWorker:
                 f"{tag_id} | {end_word} | steps {_fmt_steps_short(sess_steps)} | "
                 f"DPs {self.spooler.uploaded_dps:,} uploaded{q_sfx} | avg {_fmt_rate_short(avg_rate)} | "
                 f"up {_fmt_uptime(total_dt)}"
+            )
+            self._emit_event(
+                "stopped",
+                stopped=self._stop_event.is_set(),
+                session_steps=sess_steps,
+                uploaded_dps=self.spooler.uploaded_dps,
+                queued_dps=rem_q,
+                avg_raw_sps=avg_rate,
+                uptime_sec=round(total_dt, 2),
+                batches_ran=batches_ran,
             )
 
         return {
@@ -8390,30 +8579,44 @@ def parse_gpu_targets(gpus_spec: str, backend: str = "auto") -> list[int]:
 
 
 def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
+    emit_events = bool(getattr(args, "events_json", False))
+    control_stdin = bool(getattr(args, "control_stdin", False))
     req_backend = getattr(args, "backend", "auto")
     if not isinstance(req_backend, str) or req_backend not in VALID_GPU_BACKENDS:
-        raise ValueError(f"backend must be one of {VALID_GPU_BACKENDS}, got {req_backend!r}")
+        msg = f"backend must be one of {VALID_GPU_BACKENDS}, got {req_backend!r}"
+        _write_stderr_line(f"[eccp131] Configuration error: {msg}")
+        _emit_worker_event(emit_events, "error", message=msg, exit_code=EXIT_CODE_GPU_HEALTH_FAILED)
+        if emit_events:
+            return EXIT_CODE_GPU_HEALTH_FAILED
+        raise ValueError(msg)
     auth_token = args.auth_token or os.environ.get("ECCP131_AUTH_TOKEN")
     # Validate all worker CLI flags upfront so multi-GPU supervisor fails fast on bad CLI args
     raw_status_interval = getattr(args, "status_interval_sec", DEFAULT_STATUS_INTERVAL_SEC)
     spool_flush_dps_arg = getattr(args, "spool_flush_dps", 256)
     spool_flush_interval_arg = getattr(args, "spool_flush_interval_sec", 30.0)
-    _, _, _, _, _, _, status_sec_val, norm_team = _validate_worker_config(
-        batch_per_thread=args.batch_per_thread,
-        num_threads=args.num_threads,
-        steps_per_call=args.steps_per_call,
-        lease_seeds=args.lease_seeds,
-        checkpoint_interval_sec=args.checkpoint_interval_sec,
-        heartbeat_interval_sec=args.heartbeat_interval_sec,
-        spool_flush_dps=spool_flush_dps_arg,
-        spool_flush_interval_sec=spool_flush_interval_arg,
-        min_power_limit_watts=args.min_power_limit_watts,
-        min_raw_bps=getattr(args, "min_raw_bps", None),
-        throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
-        status_interval_sec=raw_status_interval,
-        worker_id=args.worker_id,
-        team=getattr(args, "team", None),
-    )
+    try:
+        _, _, _, _, _, _, status_sec_val, norm_team = _validate_worker_config(
+            batch_per_thread=args.batch_per_thread,
+            num_threads=args.num_threads,
+            steps_per_call=args.steps_per_call,
+            lease_seeds=args.lease_seeds,
+            checkpoint_interval_sec=args.checkpoint_interval_sec,
+            heartbeat_interval_sec=args.heartbeat_interval_sec,
+            spool_flush_dps=spool_flush_dps_arg,
+            spool_flush_interval_sec=spool_flush_interval_arg,
+            min_power_limit_watts=args.min_power_limit_watts,
+            min_raw_bps=getattr(args, "min_raw_bps", None),
+            throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
+            status_interval_sec=raw_status_interval,
+            worker_id=args.worker_id,
+            team=getattr(args, "team", None),
+        )
+    except ValueError as exc:
+        _write_stderr_line(f"[eccp131] Configuration error: {exc}")
+        _emit_worker_event(emit_events, "error", message=str(exc), exit_code=EXIT_CODE_GPU_HEALTH_FAILED)
+        if emit_events:
+            return EXIT_CODE_GPU_HEALTH_FAILED
+        raise
     resolved_backend = resolve_gpu_backend(req_backend)
     eff_status_interval_sec = (
         DEFAULT_STATUS_INTERVAL_SEC
@@ -8421,16 +8624,29 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         else (0.0 if status_sec_val == 0.0 else float(status_sec_val))
     )
     spec = args.gpus.strip().lower()
-    explicit_ids = None if spec == "all" else parse_gpu_targets(args.gpus, backend=resolved_backend)
+    try:
+        explicit_ids = None if spec == "all" else parse_gpu_targets(args.gpus, backend=resolved_backend)
+    except (ValueError, RuntimeError) as exc:
+        _write_stderr_line(f"[eccp131] Configuration error: {exc}")
+        _emit_worker_event(emit_events, "error", backend=resolved_backend, message=str(exc), exit_code=EXIT_CODE_GPU_HEALTH_FAILED)
+        if emit_events:
+            return EXIT_CODE_GPU_HEALTH_FAILED
+        raise
     dev_cnt = gpu_device_count_for_backend(resolved_backend)
     backend_label = _BACKEND_LABELS[resolved_backend]
     if dev_cnt <= 0:
         if req_backend == "auto" and sys.platform != "darwin":
-            print(
-                "[eccp131] GPU health check failed: No CUDA or Vulkan GPU devices detected "
-                "(install current NVIDIA or AMD/Intel Vulkan 1.1+ graphics drivers)",
-                file=sys.stderr,
-                flush=True,
+            err_msg = (
+                "No CUDA or Vulkan GPU devices detected "
+                "(install current NVIDIA or AMD/Intel Vulkan 1.1+ graphics drivers)"
+            )
+            _write_stderr_line(f"[eccp131] GPU health check failed: {err_msg}")
+            _emit_worker_event(
+                emit_events,
+                "error",
+                backend=resolved_backend,
+                message=err_msg,
+                exit_code=EXIT_CODE_GPU_HEALTH_FAILED,
             )
             return EXIT_CODE_GPU_HEALTH_FAILED
         hint = (
@@ -8438,22 +8654,37 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             if resolved_backend == "metal"
             else (" (ensure Vulkan 1.1+ GPU graphics drivers are installed)" if resolved_backend == "vulkan" else "")
         )
-        print(
-            f"[eccp131] GPU health check failed: No {backend_label} GPU devices detected{hint}",
-            file=sys.stderr,
-            flush=True,
+        err_msg = f"No {backend_label} GPU devices detected{hint}"
+        _write_stderr_line(f"[eccp131] GPU health check failed: {err_msg}")
+        _emit_worker_event(
+            emit_events,
+            "error",
+            backend=resolved_backend,
+            message=err_msg,
+            exit_code=EXIT_CODE_GPU_HEALTH_FAILED,
         )
         return EXIT_CODE_GPU_HEALTH_FAILED
     gpu_ids = list(range(dev_cnt)) if explicit_ids is None else explicit_ids
     for gid in gpu_ids:
         if gid >= dev_cnt:
-            raise ValueError(f"Requested {backend_label} device {gid} out of range (only {dev_cnt} visible GPU(s))")
+            msg = f"Requested {backend_label} device {gid} out of range (only {dev_cnt} visible GPU(s))"
+            _write_stderr_line(f"[eccp131] Configuration error: {msg}")
+            _emit_worker_event(emit_events, "error", backend=resolved_backend, message=msg, exit_code=EXIT_CODE_GPU_HEALTH_FAILED)
+            if emit_events:
+                return EXIT_CODE_GPU_HEALTH_FAILED
+            raise ValueError(msg)
     if resolved_backend != "cuda" and args.min_power_limit_watts is not None:
-        print(
-            f"[eccp131] GPU health check failed: --min-power-limit-watts requires CUDA nvidia-smi "
-            f"and is not supported on {backend_label} backend",
-            file=sys.stderr,
-            flush=True,
+        err_msg = (
+            f"--min-power-limit-watts requires CUDA nvidia-smi "
+            f"and is not supported on {backend_label} backend"
+        )
+        _write_stderr_line(f"[eccp131] GPU health check failed: {err_msg}")
+        _emit_worker_event(
+            emit_events,
+            "error",
+            backend=resolved_backend,
+            message=err_msg,
+            exit_code=EXIT_CODE_GPU_HEALTH_FAILED,
         )
         return EXIT_CODE_GPU_HEALTH_FAILED
 
@@ -8466,28 +8697,43 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     )
 
     if len(gpu_ids) == 1:
-        worker = DistributedLeaseWorker(
-            coordinator_url=args.coordinator,
-            work_dir=work_dir_path,
-            worker_id=args.worker_id,
-            team=norm_team,
-            auth_token=auth_token,
-            device_id=gpu_ids[0],
-            batch_per_thread=args.batch_per_thread,
-            num_threads=args.num_threads,
-            steps_per_call=args.steps_per_call,
-            lease_seeds=args.lease_seeds,
-            checkpoint_interval_sec=args.checkpoint_interval_sec,
-            heartbeat_interval_sec=args.heartbeat_interval_sec,
-            spool_flush_dps=spool_flush_dps_arg,
-            spool_flush_interval_sec=spool_flush_interval_arg,
-            min_power_limit_watts=args.min_power_limit_watts,
-            min_raw_bps=getattr(args, "min_raw_bps", None),
-            throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
-            status_interval_sec=eff_status_interval_sec,
-            allow_insecure_http=args.allow_insecure_http,
-            backend=resolved_backend,
-        )
+        try:
+            worker = DistributedLeaseWorker(
+                coordinator_url=args.coordinator,
+                work_dir=work_dir_path,
+                worker_id=args.worker_id,
+                team=norm_team,
+                auth_token=auth_token,
+                device_id=gpu_ids[0],
+                batch_per_thread=args.batch_per_thread,
+                num_threads=args.num_threads,
+                steps_per_call=args.steps_per_call,
+                lease_seeds=args.lease_seeds,
+                checkpoint_interval_sec=args.checkpoint_interval_sec,
+                heartbeat_interval_sec=args.heartbeat_interval_sec,
+                spool_flush_dps=spool_flush_dps_arg,
+                spool_flush_interval_sec=spool_flush_interval_arg,
+                min_power_limit_watts=args.min_power_limit_watts,
+                min_raw_bps=getattr(args, "min_raw_bps", None),
+                throughput_probe_sec=getattr(args, "throughput_probe_sec", 5.0),
+                status_interval_sec=eff_status_interval_sec,
+                allow_insecure_http=args.allow_insecure_http,
+                backend=resolved_backend,
+                emit_events=emit_events,
+            )
+        except (ValueError, OSError) as exc:
+            _write_stderr_line(f"[eccp131] Configuration error: {exc}")
+            _emit_worker_event(
+                emit_events,
+                "error",
+                device_id=gpu_ids[0],
+                backend=resolved_backend,
+                message=str(exc),
+                exit_code=EXIT_CODE_GPU_HEALTH_FAILED,
+            )
+            if emit_events:
+                return EXIT_CODE_GPU_HEALTH_FAILED
+            raise
 
         def _handle_sig(_signum, _frame):
             worker.request_stop()
@@ -8496,16 +8742,48 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGINT, _handle_sig)
         if hasattr(signal, "SIGBREAK"):
             signal.signal(signal.SIGBREAK, _handle_sig)
+        if control_stdin:
+            _start_stdin_stop_watcher(worker.request_stop)
         try:
             res = worker.run(release_on_stop=args.release_on_stop)
         except SpotGpuHealthError as exc:
-            print(f"[eccp131] GPU health check failed: {exc}", file=sys.stderr, flush=True)
+            _write_stderr_line(f"[eccp131] GPU health check failed: {exc}")
+            _emit_worker_event(
+                emit_events,
+                "error",
+                device_id=gpu_ids[0],
+                backend=resolved_backend,
+                message=str(exc),
+                exit_code=EXIT_CODE_GPU_HEALTH_FAILED,
+            )
             return EXIT_CODE_GPU_HEALTH_FAILED
+        except (CoordinatorHTTPError, urllib.error.URLError, http.client.HTTPException, RuntimeError, OSError, ValueError) as exc:
+            if _is_transient_worker_error(exc):
+                _write_stderr_line(f"[eccp131] Worker transient error (will retry): {exc}")
+                if emit_events:
+                    return 1
+                raise
+            _write_stderr_line(f"[eccp131] Worker fatal error: {exc}")
+            _emit_worker_event(
+                emit_events,
+                "error",
+                device_id=gpu_ids[0],
+                backend=resolved_backend,
+                message=str(exc),
+                exit_code=EXIT_CODE_GPU_HEALTH_FAILED,
+            )
+            if emit_events:
+                return EXIT_CODE_GPU_HEALTH_FAILED
+            raise
         print(json.dumps(res), flush=True)
         return 0 if (res.get("solved") or res.get("stopped")) else 2
 
-    # Multi-GPU host: spawn 1 isolated child worker process per GPU and forward SIGTERM/SIGINT
+    # Multi-GPU host: spawn 1 isolated child worker process per GPU and forward stop cleanly
     procs: dict[int, subprocess.Popen] = {}
+    stdin_signaled: set[int] = set()
+    rapid_crashes: dict[int, int] = {}
+    last_spawn_t: dict[int, float] = {}
+    stop_event = threading.Event()
     stopping = False
     forced_kill = False
     health_failed = False
@@ -8515,6 +8793,15 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
     if auth_token:
         child_env["ECCP131_AUTH_TOKEN"] = auth_token
 
+    def _close_child_stdin(proc: subprocess.Popen) -> None:
+        st = getattr(proc, "stdin", None)
+        if st is not None:
+            try:
+                if not st.closed:
+                    st.close()
+            except (OSError, ValueError):
+                pass
+
     def _spawn_for_gpu(gid: int) -> subprocess.Popen:
         prefix = (
             args.worker_id.strip()[:112]
@@ -8522,11 +8809,13 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             else _sanitize_hostname_prefix(socket.gethostname(), max_len=28)
         ) or "node"
         wid = f"{prefix}-gpu{gid}"
-        base_cmd = (
-            [sys.executable]
-            if getattr(sys, "frozen", False)
-            else [sys.executable, "-O", "-u", str(Path(__file__).resolve())]
-        )
+        if getattr(sys, "frozen", False):
+            base_cmd = [sys.executable]
+        else:
+            py_flags = ["-O", "-u"]
+            if getattr(sys.flags, "dont_write_bytecode", 0):
+                py_flags.insert(0, "-B")
+            base_cmd = [sys.executable, *py_flags, str(Path(__file__).resolve())]
         cmd = base_cmd + [
             "worker",
             "--coordinator",
@@ -8569,14 +8858,42 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
             cmd.append("--release-on-stop")
         if args.allow_insecure_http:
             cmd.append("--allow-insecure-http")
+        if emit_events:
+            cmd.append("--events-json")
+        if control_stdin:
+            cmd.append("--control-stdin")
         popen_kwargs: dict = {"env": child_env}
+        if control_stdin:
+            popen_kwargs["stdin"] = subprocess.PIPE
         if sys.platform == "win32":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if control_stdin:
+                flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            popen_kwargs["creationflags"] = flags
+        last_spawn_t[gid] = time.monotonic()
         return subprocess.Popen(cmd, **popen_kwargs)
 
     def _signal_child_graceful(proc: subprocess.Popen) -> None:
         if proc.poll() is not None:
+            _close_child_stdin(proc)
             return
+        if control_stdin:
+            pid_key = id(proc)
+            if pid_key in stdin_signaled:
+                return
+            stdin_signaled.add(pid_key)
+            st = getattr(proc, "stdin", None)
+            if st is not None:
+                try:
+                    if not st.closed:
+                        st.write(b'{"cmd":"stop"}\n')
+                        st.flush()
+                except (OSError, ValueError):
+                    pass
+                _close_child_stdin(proc)
+                # Under CREATE_NO_WINDOW / --control-stdin, never fall through to
+                # CTRL_BREAK_EVENT or Win32 TerminateProcess() mid-checkpoint.
+                return
         if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
             try:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -8589,92 +8906,110 @@ def run_multi_gpu_supervisor(args: argparse.Namespace) -> int:
         except OSError:
             pass
 
-    def _forward_stop(_signum, _frame):
+    def _request_supervisor_stop(_signum=None, _frame=None) -> None:
         nonlocal stopping
         stopping = True
-        for p in list(procs.values()):
-            _signal_child_graceful(p)
+        stop_event.set()
 
-    client = CoordinatorClient(
-        args.coordinator,
-        auth_token=auth_token,
-        allow_insecure_http=args.allow_insecure_http,
-    )
-    signal.signal(signal.SIGTERM, _forward_stop)
-    signal.signal(signal.SIGINT, _forward_stop)
+    try:
+        client = CoordinatorClient(
+            args.coordinator,
+            auth_token=auth_token,
+            timeout_sec=3.0,
+            allow_insecure_http=args.allow_insecure_http,
+        )
+    except ValueError as exc:
+        _write_stderr_line(f"[eccp131] Configuration error: {exc}")
+        _emit_worker_event(emit_events, "error", backend=resolved_backend, message=str(exc), exit_code=EXIT_CODE_GPU_HEALTH_FAILED)
+        if emit_events:
+            return EXIT_CODE_GPU_HEALTH_FAILED
+        raise
+    signal.signal(signal.SIGTERM, _request_supervisor_stop)
+    signal.signal(signal.SIGINT, _request_supervisor_stop)
     if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, _forward_stop)
+        signal.signal(signal.SIGBREAK, _request_supervisor_stop)
+    if control_stdin:
+        _start_stdin_stop_watcher(_request_supervisor_stop)
 
     try:
         if eff_status_interval_sec > 0.0 and not stopping:
-            err = sys.stderr
-            if err is not None:
-                try:
-                    print(
-                        f"[eccp131] Launching {len(gpu_ids)} {backend_label} GPU worker(s) "
-                        f"(gpus={','.join(str(g) for g in gpu_ids)}) | "
-                        f"coordinator={_safe_coord_url_for_log(args.coordinator)}",
-                        file=err,
-                        flush=True,
-                    )
-                except (OSError, ValueError):
-                    pass
+            _write_stderr_line(
+                f"[eccp131] Launching {len(gpu_ids)} {backend_label} GPU worker(s) "
+                f"(gpus={','.join(str(g) for g in gpu_ids)}) | "
+                f"coordinator={_safe_coord_url_for_log(args.coordinator)}"
+            )
         for gid in gpu_ids:
-            if stopping:
+            if stopping or stop_event.is_set():
                 break
             procs[gid] = _spawn_for_gpu(gid)
 
+        def _sup_wait(sec: float) -> bool:
+            if control_stdin:
+                return stop_event.wait(sec)
+            time.sleep(sec)
+            return stopping or stop_event.is_set()
+
         last_status_poll_t = 0.0
-        while not stopping:
-            time.sleep(2.0)
+        while not stopping and not stop_event.is_set():
+            if _sup_wait(2.0):
+                break
             now_sup = time.monotonic()
             solved_now = False
-            if (now_sup - last_status_poll_t) >= 30.0:
+            if (now_sup - last_status_poll_t) >= 30.0 and not stopping and not stop_event.is_set():
                 last_status_poll_t = now_sup
                 try:
                     solved_now = bool(client.status().get("solved"))
                 except Exception:
                     pass
             if solved_now:
-                _forward_stop(signal.SIGTERM, None)
+                _request_supervisor_stop()
                 break
             polled = {gid: proc.poll() for gid, proc in list(procs.items())}
             failed_gids = [gid for gid, rc in polled.items() if rc == EXIT_CODE_GPU_HEALTH_FAILED]
-            if failed_gids and not stopping:
+            if failed_gids and not stopping and not stop_event.is_set():
                 health_failed = True
-                print(
-                    f"[eccp131] GPU {failed_gids[0]} failed startup health/throughput check "
-                    f"(exit {EXIT_CODE_GPU_HEALTH_FAILED}); stopping node",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                _forward_stop(signal.SIGTERM, None)
+                err_msg = f"GPU {failed_gids[0]} failed startup health/throughput check (exit {EXIT_CODE_GPU_HEALTH_FAILED}); stopping node"
+                _write_stderr_line(f"[eccp131] {err_msg}")
+                _request_supervisor_stop()
                 break
             for gid, rc in polled.items():
-                if rc is not None and not stopping:
+                if rc is not None and not stopping and not stop_event.is_set():
+                    _close_child_stdin(procs[gid])
                     if rc == 0:
                         try:
                             if client.status().get("solved"):
-                                _forward_stop(signal.SIGTERM, None)
+                                _request_supervisor_stop()
                                 break
                         except Exception:
                             pass
-                    time.sleep(2.0)
-                    if not stopping:
+                    else:
+                        rapid = (time.monotonic() - last_spawn_t.get(gid, 0.0)) < 30.0
+                        rapid_crashes[gid] = (rapid_crashes.get(gid, 0) + 1) if rapid else 1
+                        if rapid_crashes[gid] >= 3:
+                            health_failed = True
+                            err_msg = f"GPU {gid} exited repeatedly (exit {rc}); stopping node"
+                            _write_stderr_line(f"[eccp131] {err_msg}")
+                            _emit_worker_event(emit_events, "error", device_id=gid, backend=resolved_backend, message=err_msg, exit_code=EXIT_CODE_GPU_HEALTH_FAILED)
+                            _request_supervisor_stop()
+                            break
+                    if _sup_wait(2.0):
+                        break
+                    if not stopping and not stop_event.is_set():
                         procs[gid] = _spawn_for_gpu(gid)
     finally:
-        # Ensure all live child GPU processes receive graceful stop before waiting the 15s budget
-        for proc in procs.values():
+        # Main thread exclusively signals all live children once before waiting the 15s budget
+        for proc in list(procs.values()):
             _signal_child_graceful(proc)
         # Wait across all child GPU processes concurrently against a shared 15s preemption budget
         deadline = time.monotonic() + 15.0
-        for proc in procs.values():
+        for proc in list(procs.values()):
             rem = max(0.05, deadline - time.monotonic())
             try:
                 proc.wait(timeout=rem)
             except subprocess.TimeoutExpired:
                 pass
-        for proc in procs.values():
+        for proc in list(procs.values()):
+            _close_child_stdin(proc)
             if proc.poll() is None:
                 forced_kill = True
                 try:
@@ -8781,7 +9116,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--public-workers", action="store_true", help="Allow unauthenticated public contributors with C11 spot-replay auditing")
     ap_c.add_argument("--trust-proxy-headers", action="store_true", help="Trust X-Forwarded-For / X-Real-IP from loopback reverse proxies (127.0.0.1 / ::1)")
     ap_c.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header for read-only GET /api/v1/status & /api/v1/leaderboard (e.g. https://eccp131.org or '*')")
-    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/ HTML pages (/, /math, /gpu, /blog, /about)")
+    ap_c.add_argument("--no-dashboard", action="store_true", help="Disable serving static web/ HTML pages (/, /math, /gpu, /blog, /about, /privacy)")
     ap_c.add_argument("--base-seed", type=int, default=1, help="Initial 64-bit walk seed offset (default: 1)")
     ap_c.add_argument("--lease-seeds", type=int, default=1 << 22, help="Default seeds allocated per lease (default: 4,194,304)")
     ap_c.add_argument("--max-lease-seeds", type=int, default=1 << 26, help="Maximum seeds per lease (default: 67,108,864)")
@@ -8823,6 +9158,8 @@ def main(argv: list[str] | None = None) -> int:
     ap_w.add_argument("--throughput-probe-sec", type=float, default=5.0, help="Timed full-GPU throughput probe duration in seconds when --min-raw-bps is set (default: 5.0)")
     ap_w.add_argument("--release-on-stop", action="store_true", help="Release unused lease seeds to coordinator on stop instead of saving for local resume")
     ap_w.add_argument("--allow-insecure-http", action="store_true", help="Allow plaintext http:// coordinator URLs on trusted private WireGuard/VPC links")
+    ap_w.add_argument("--events-json", action="store_true", help="Emit structured ECCP131_EVENT JSON telemetry lines on stderr for GUI/supervisors")
+    ap_w.add_argument("--control-stdin", action="store_true", help="Watch stdin for 'stop' or EOF to trigger graceful checkpoint shutdown without console signals")
 
     ap_s = sub.add_parser("status", help="Query coordinator campaign status")
     ap_s.add_argument("--coordinator", required=True, help="Coordinator base URL")

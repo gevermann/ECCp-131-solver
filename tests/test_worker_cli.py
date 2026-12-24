@@ -3,7 +3,9 @@
 runtime helpers, HTTPS CA bundle wiring, CLI dispatch, and web join tabs."""
 from __future__ import annotations
 
+import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -12,6 +14,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -609,6 +612,7 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
             "blog.html": "https://eccp131.org/blog",
             "blog/dabbling-in-cryptography.html": "https://eccp131.org/blog/dabbling-in-cryptography",
             "about.html": "https://eccp131.org/about",
+            "privacy.html": "https://eccp131.org/privacy",
         }
         for fname, canonical in expected_pages.items():
             html = (web_dir / fname).read_text(encoding="utf-8")
@@ -727,7 +731,8 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
         self.assertEqual(headers_txt, (REPO_ROOT / "site" / "public" / "_headers").read_text(encoding="utf-8"))
         self.assertIn("Referrer-Policy: strict-origin-when-cross-origin", headers_txt)
         self.assertIn("style-src 'self' 'unsafe-inline'", headers_txt)
-        self.assertIn("script-src 'self' 'unsafe-inline'", headers_txt)
+        self.assertIn("script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com", headers_txt)
+        self.assertIn("connect-src 'self' https://coord.eccp131.org https://cloudflareinsights.com", headers_txt)
 
         self.assertTrue((web_dir / "favicon.svg").is_file())
         self.assertTrue((web_dir / "favicon-96x96.png").is_file())
@@ -738,15 +743,61 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
         height = int.from_bytes(og_bytes[20:24], "big")
         self.assertEqual((width, height), (1200, 630))
 
-        # Verify CoordinatorHTTPServer loads /blog and /blog/<slug> static dashboard routes
+        # Verify CoordinatorHTTPServer loads /blog, /blog/<slug>, and /privacy static dashboard routes
+        # AND serves live HTTP 200 + text/html + security headers for /privacy variants
+        import http.client
+        import socket
+
         with tempfile.TemporaryDirectory() as td:
             with c131.CoordinatorState(td, w=4, allow_public_workers=True) as coord:
                 srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                t_srv.start()
                 try:
-                    for route in ("/", "/math", "/gpu", "/blog", "/blog/", "/blog/dabbling-in-cryptography", "/about"):
+                    for route in ("/", "/math", "/gpu", "/blog", "/blog/", "/blog/dabbling-in-cryptography", "/about", "/privacy"):
                         self.assertIn(route, srv.static_html_pages, f"missing coordinator static route {route}")
+                    port = srv.server_address[1]
+                    use_socketpair = False
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                            pass
+                    except PermissionError:
+                        use_socketpair = True
+                    for priv_path in ("/privacy", "/privacy/", "/privacy.html"):
+                        if use_socketpair:
+                            cli_s, srv_s = socket.socketpair()
+                            try:
+                                cli_s.settimeout(5.0)
+                                srv.process_request(srv_s, ("127.0.0.1", 0))
+                                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                                conn.sock = cli_s
+                                cli_s = None
+                                try:
+                                    conn.request("GET", priv_path)
+                                    resp = conn.getresponse()
+                                    body = resp.read()
+                                    status = resp.status
+                                    ctype = resp.getheader("Content-Type", "")
+                                    csp = resp.getheader("Content-Security-Policy", "")
+                                finally:
+                                    conn.close()
+                            finally:
+                                if cli_s is not None:
+                                    cli_s.close()
+                        else:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}{priv_path}", timeout=5) as resp:
+                                status = resp.status
+                                ctype = resp.headers.get("Content-Type", "")
+                                csp = resp.headers.get("Content-Security-Policy", "")
+                                body = resp.read()
+                        self.assertEqual(status, 200)
+                        self.assertIn("text/html", ctype)
+                        self.assertTrue(csp)
+                        self.assertIn(b"Privacy Policy", body)
                 finally:
+                    srv.shutdown()
                     srv.server_close()
+                    t_srv.join(timeout=2.0)
 
 
 class TestHardwareTelemetryAndSummary(unittest.TestCase):
@@ -1104,6 +1155,679 @@ class TestHardwareTelemetryAndSummary(unittest.TestCase):
                 # Remove NaN entry before CoordinatorState.close() writes strict JSON
                 with coord._lock:
                     coord.leases["legacy-lease"]["updated_at"] = 0.0
+
+
+class TestDesktopIpcAndMsixPackager(unittest.TestCase):
+    def test_worker_cli_probe_json_schema_mocked_devices_and_arg_validation(self):
+        buf = io.StringIO()
+        err_clean = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err_clean):
+            rc = worker_cli.main(["--probe-json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err_clean.getvalue().strip(), "")
+        data = json.loads(buf.getvalue())
+        self.assertIn("version", data)
+        self.assertIn("platform", data)
+        self.assertIn("abis", data)
+        self.assertIsInstance(data["devices"], list)
+        self.assertIn(data["recommended_backend"], (None, "cuda", "metal", "vulkan"))
+        for k in ("cpu_replay", "radix_store", "cuda", "metal", "vulkan"):
+            self.assertIn(k, data["abis"])
+
+        # Exercise mocked multi-backend devices: verify max_events=1, accurate CUDA is_warpspec,
+        # and error capture instead of silent pass / stderr leakage.
+        captured_kwargs: list[dict] = []
+
+        class _FakeCudaSolver:
+            def __init__(self, **kw):
+                captured_kwargs.append(kw)
+                self.device_name = f"Fake RTX {kw['device_id']}"
+                self.is_warpspec = False  # Small probe grid returns False; cc>=80 must override!
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeFailVulkan:
+            def __init__(self, **kw):
+                raise RuntimeError("vk init busy")
+
+        fake_clib = mock.MagicMock()
+        fake_clib.eccp131_cuda_device_compute_cap.side_effect = lambda gid: 120 if gid == 0 else 75
+        fake_clib.eccp131_cuda_recommended_threads_for_device.side_effect = lambda gid: 81600 if gid == 0 else 20480
+        fake_info = {
+            "version": "v0.2.7",
+            "platform": "win32/AMD64",
+            "frozen": False,
+            "native_dir": str(s131.NATIVE_DIR),
+            "cpu_replay_abi": 6,
+            "radix_store_abi": 1,
+            "cuda_abi": 11,
+            "cuda_devices": 2,
+            "metal_abi": None,
+            "metal_devices": 0,
+            "vulkan_abi": 1,
+            "vulkan_devices": 1,
+        }
+        with (
+            mock.patch.object(worker_cli, "_probe_runtime_info", return_value=fake_info),
+            mock.patch.object(s131, "load_eccp131_cuda_lib", return_value=fake_clib),
+            mock.patch.object(s131, "EccP131CudaSolver", _FakeCudaSolver),
+            mock.patch.object(s131, "EccP131VulkanSolver", _FakeFailVulkan),
+        ):
+            probed = worker_cli._probe_devices_json()
+        self.assertEqual(probed["recommended_backend"], "cuda")
+        self.assertEqual(len(probed["devices"]), 3)
+        self.assertEqual(probed["devices"][0]["name"], "Fake RTX 0")
+        self.assertTrue(probed["devices"][0]["is_warpspec"])
+        self.assertFalse(probed["devices"][1]["is_warpspec"])
+        self.assertTrue(all(kw.get("max_events") == 1 for kw in captured_kwargs))
+        self.assertIn("vulkan_device_0_error", probed["errors"])
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_bad = worker_cli.main(["--probe-json", "--extra"])
+        self.assertEqual(rc_bad, 2)
+
+    def test_stdin_stop_watcher_edge_cases_and_single_invocation(self):
+        for payload in (
+            '{"cmd":"stop"}\n',
+            '{"cmd":"quit"}\n',
+            "\nnot-json\nstop\n",
+            "quit\n",
+            "exit\n",
+            "",
+        ):
+            ev = threading.Event()
+            t = c131._start_stdin_stop_watcher(ev.set, stdin_stream=io.StringIO(payload))
+            t.join(timeout=2.0)
+            self.assertTrue(ev.is_set(), f"watcher did not trigger on payload={payload!r}")
+
+        # Raw BytesIO with invalid UTF-8 line followed by valid stop must not abort prematurely
+        ev_b = threading.Event()
+        t_b = c131._start_stdin_stop_watcher(ev_b.set, stdin_stream=io.BytesIO(b"\xff\xfe\nstop\n"))
+        t_b.join(timeout=2.0)
+        self.assertTrue(ev_b.is_set())
+
+        # If on_stop() raises ValueError/OSError, it must NOT be invoked a second time
+        calls = [0]
+
+        def _raising_stop():
+            calls[0] += 1
+            raise ValueError("boom")
+
+        t_r = c131._start_stdin_stop_watcher(_raising_stop, stdin_stream=io.StringIO("stop\n"))
+        t_r.join(timeout=2.0)
+        self.assertEqual(calls[0], 1)
+
+    def test_emit_worker_event_prefix_and_nan_sanitization(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            c131._emit_worker_event(False, "progress", raw_sps=1.0)
+            self.assertEqual(buf.getvalue(), "")
+            c131._emit_worker_event(True, "progress", device_id=0, raw_sps=float("nan"), uploaded_dps=42)
+        line = buf.getvalue().strip()
+        self.assertTrue(line.startswith(c131.ECCP131_EVENT_PREFIX))
+        parsed = json.loads(line[len(c131.ECCP131_EVENT_PREFIX):])
+        self.assertEqual(parsed["type"], "progress")
+        self.assertEqual(parsed["device_id"], 0)
+        self.assertIsNone(parsed["raw_sps"])
+        self.assertEqual(parsed["uploaded_dps"], 42)
+
+    def test_multi_gpu_control_stdin_graceful_stop_no_double_close_and_crash_limit(self):
+        # Regression for P0-1 & P1-1 & P1-3: multi-GPU --control-stdin must not crash with
+        # ValueError: write to closed file in finally:, must wait for children cleanly, and
+        # must stop respawning after 3 rapid crashes.
+        class _FakeStdin:
+            def __init__(self, on_stop):
+                self.closed = False
+                self.writes = []
+                self._on_stop = on_stop
+
+            def write(self, data):
+                if self.closed:
+                    raise ValueError("write to closed file")
+                self.writes.append(data)
+                self._on_stop()
+                return len(data)
+
+            def flush(self):
+                if self.closed:
+                    raise ValueError("flush of closed file")
+
+            def close(self):
+                self.closed = True
+
+        class _FakeChild:
+            def __init__(self):
+                self.rc = None
+                self.waited = False
+                self.killed = False
+                self.signaled = False
+                self.stdin = _FakeStdin(self._mark_stopping)
+
+            def _mark_stopping(self):
+                # Remain running until wait() so finally: sees poll() is still None initially
+                pass
+
+            def poll(self):
+                return self.rc
+
+            def wait(self, timeout=None):
+                self.waited = True
+                self.rc = 0
+                return 0
+
+            def send_signal(self, _sig):
+                self.signaled = True
+
+            def terminate(self):
+                self.signaled = True
+
+            def kill(self):
+                self.killed = True
+                self.rc = -9
+
+        spawned: list[_FakeChild] = []
+
+        def _fake_popen(cmd, **kwargs):
+            self.assertIn("--control-stdin", cmd)
+            self.assertIn("--events-json", cmd)
+            self.assertEqual(kwargs.get("stdin"), subprocess.PIPE)
+            c = _FakeChild()
+            spawned.append(c)
+            return c
+
+        stop_r, stop_w = os.pipe()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                args = mock.MagicMock()
+                args.backend = "cuda"
+                args.auth_token = None
+                args.status_interval_sec = 0.0
+                args.spool_flush_dps = 256
+                args.spool_flush_interval_sec = 30.0
+                args.batch_per_thread = None
+                args.num_threads = None
+                args.steps_per_call = 4096
+                args.lease_seeds = None
+                args.checkpoint_interval_sec = 300.0
+                args.heartbeat_interval_sec = 60.0
+                args.min_power_limit_watts = None
+                args.min_raw_bps = None
+                args.throughput_probe_sec = 5.0
+                args.worker_id = "gui-test"
+                args.team = None
+                args.gpus = "0,1"
+                args.coordinator = "http://127.0.0.1:13100"
+                args.work_dir = td
+                args.release_on_stop = False
+                args.allow_insecure_http = False
+                args.events_json = True
+                args.control_stdin = True
+
+                def _delayed_stop():
+                    import time as _t
+                    _t.sleep(0.15)
+                    os.write(stop_w, b'{"cmd":"stop"}\n')
+                    os.close(stop_w)
+
+                t_send = threading.Thread(target=_delayed_stop, daemon=True)
+                t_send.start()
+                with (
+                    os.fdopen(stop_r, "rb") as fake_stdin_stream,
+                    mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"),
+                    mock.patch.object(c131, "gpu_device_count_for_backend", return_value=2),
+                    mock.patch.object(c131.subprocess, "Popen", side_effect=_fake_popen),
+                    mock.patch.object(c131.sys, "stdin", fake_stdin_stream),
+                ):
+                    rc = c131.run_multi_gpu_supervisor(args)
+                t_send.join(timeout=2.0)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(spawned), 2)
+                for c in spawned:
+                    self.assertTrue(c.waited)
+                    self.assertFalse(c.killed)
+                    self.assertFalse(c.signaled)
+                    self.assertTrue(c.stdin.closed)
+                    self.assertEqual(c.stdin.writes, [b'{"cmd":"stop"}\n'])
+        except Exception:
+            try:
+                os.close(stop_w)
+            except OSError:
+                pass
+            raise
+
+    def test_distributed_worker_emit_events_solved_and_progress_at_zero_log_interval(self):
+        sys.path.insert(0, str(REPO_ROOT / "tests"))
+        from test_eccp131_cluster import _build_wire_transport_if_tcp_sandboxed
+
+        with tempfile.TemporaryDirectory() as td:
+            coord_dir = Path(td) / "coord"
+            work_dir = Path(td) / "worker"
+            with c131.CoordinatorState(coord_dir, w=4, allow_public_workers=True) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord)
+                t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                t_srv.start()
+                try:
+                    url = f"http://127.0.0.1:{srv.server_address[1]}"
+                    tx = _build_wire_transport_if_tcp_sandboxed(srv)
+
+                    # 1. Pre-stopped worker still emits "stopped" event
+                    w = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=work_dir,
+                        worker_id="ev-test",
+                        status_interval_sec=0.0,
+                        emit_events=True,
+                        transport=tx,
+                        engine_factory=lambda *a, **kw: c131.CpuSimulatedWalkEngine(*a, **kw),
+                    )
+                    w.request_stop()
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        res = w.run()
+                    self.assertTrue(res["stopped"])
+                    events = [
+                        json.loads(ln[len(c131.ECCP131_EVENT_PREFIX):])
+                        for ln in err_buf.getvalue().splitlines()
+                        if ln.startswith(c131.ECCP131_EVENT_PREFIX)
+                    ]
+                    self.assertTrue(any(e["type"] == "stopped" for e in events))
+
+                    # 2. Active run with status_interval_sec=0.0 + emit_events=True still emits
+                    # ready, progress, checkpoint_saved, and stopped (without human stderr logs)
+                    w_prog = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=work_dir / "prog",
+                        worker_id="ev-prog",
+                        steps_per_call=16,
+                        num_threads=2,
+                        batch_per_thread=1,
+                        status_interval_sec=0.0,
+                        emit_events=True,
+                        transport=tx,
+                        engine_factory=lambda *a, **kw: c131.CpuSimulatedWalkEngine(*a, **kw),
+                    )
+                    err_prog = io.StringIO()
+                    with (
+                        mock.patch.object(c131, "DEFAULT_STATUS_INTERVAL_SEC", 0.0001),
+                        contextlib.redirect_stderr(err_prog),
+                    ):
+                        res_p = w_prog.run(max_batches=3)
+                    self.assertFalse(res_p["solved"])
+                    ev_types = [
+                        json.loads(ln[len(c131.ECCP131_EVENT_PREFIX):])["type"]
+                        for ln in err_prog.getvalue().splitlines()
+                        if ln.startswith(c131.ECCP131_EVENT_PREFIX)
+                    ]
+                    self.assertIn("ready", ev_types)
+                    self.assertIn("progress", ev_types)
+                    self.assertIn("checkpoint_saved", ev_types)
+                    self.assertIn("stopped", ev_types)
+
+                    # 3. Early solved path emits "solved" event
+                    with coord.store._lock:
+                        coord.store.solution = 12345
+                    w2 = c131.DistributedLeaseWorker(
+                        coordinator_url=url,
+                        work_dir=work_dir / "solved",
+                        worker_id="ev-test-2",
+                        status_interval_sec=0.0,
+                        emit_events=True,
+                        transport=tx,
+                        engine_factory=lambda *a, **kw: c131.CpuSimulatedWalkEngine(*a, **kw),
+                    )
+                    err_buf2 = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf2):
+                        res2 = w2.run()
+                    self.assertTrue(res2["solved"])
+                    events2 = [
+                        json.loads(ln[len(c131.ECCP131_EVENT_PREFIX):])
+                        for ln in err_buf2.getvalue().splitlines()
+                        if ln.startswith(c131.ECCP131_EVENT_PREFIX)
+                    ]
+                    self.assertTrue(any(e["type"] == "solved" for e in events2))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t_srv.join(timeout=2.0)
+
+    def test_msix_version_manifest_security_and_staging_layout(self):
+        import zipfile
+        import xml.etree.ElementTree as ET
+        import package_msix as pm
+
+        self.assertEqual(pm.normalize_msix_version("v0.2.7"), "0.2.7.0")
+        self.assertEqual(pm.normalize_msix_version("v0.2.7.9"), "0.2.7.0")
+        self.assertEqual(pm.normalize_msix_version("1.4.2-rc1"), "1.4.2.0")
+        self.assertEqual(pm.normalize_msix_version("sha-1234abc"), "0.2.7.0")
+        with self.assertRaises(ValueError):
+            pm.normalize_msix_version("0.0.0")
+
+        # Verify default PSF embeddable runtime SHA-256 is pinned & non-HTTPS / unpinned URLs are rejected
+        self.assertRegex(pm.DEFAULT_PYTHON_EMBED_SHA256, r"^[0-9a-f]{64}$")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with self.assertRaises(ValueError):
+                pm._ensure_python_embed_zip(None, "http://example.com/py.zip", pm.DEFAULT_PYTHON_EMBED_SHA256, root)
+            with self.assertRaises(ValueError):
+                pm._ensure_python_embed_zip(None, "https://example.com/py.zip", None, root)
+
+            # Reject backslash traversal and symlink zip entries
+            bad_zip = root / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("..\\evil.txt", b"nope")
+            with self.assertRaises(ValueError):
+                pm._safe_extract_zip(bad_zip, root / "out1")
+
+            sym_zip = root / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("link.txt")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, b"/etc/passwd")
+            with self.assertRaises(ValueError):
+                pm._safe_extract_zip(sym_zip, root / "out2")
+
+            fake_exe = root / "eccp131-desktop.exe"
+            fake_exe.write_bytes(b"MZ-fake-desktop")
+            fake_native = root / "native"
+            fake_native.mkdir()
+            for dll in pm.REQUIRED_WINDOWS_DLLS:
+                (fake_native / dll).write_bytes(b"MZ-fake-dll")
+            fake_ca = root / "cacert.pem"
+            fake_ca.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+            fake_py_zip = root / "python-3.12.10-embed-amd64.zip"
+            with zipfile.ZipFile(fake_py_zip, "w") as zf:
+                zf.writestr("python.exe", b"MZ-fake-python")
+                zf.writestr("python312.dll", b"MZ-fake-py312")
+                zf.writestr("python312.zip", b"PK-fake-stdlib")
+                zf.writestr("python312._pth", "python312.zip\n.\n#import site\n")
+
+            stage = root / "stage"
+            manifest_path = pm.stage_msix_layout(
+                stage,
+                desktop_exe=fake_exe,
+                native_dir=fake_native,
+                python_embed_zip=fake_py_zip,
+                ca_bundle=fake_ca,
+                build_version="v0.2.8",
+                identity_name="TestPub.ECCp131Solver",
+                publisher="CN=Test & Co",
+                publisher_display_name="Test & Co",
+                validate_ca=False,
+            )
+            self.assertTrue((stage / "eccp131-desktop.exe").is_file())
+            self.assertTrue((stage / "python" / "python.exe").is_file())
+            pth_txt = (stage / "python" / "python312._pth").read_text(encoding="utf-8")
+            self.assertIn("..\\worker", pth_txt)
+            self.assertTrue((stage / "worker" / "eccp131_cluster.py").is_file())
+            self.assertTrue((stage / "worker" / "eccp131_solver.py").is_file())
+            self.assertTrue((stage / "worker" / "scripts" / "worker_cli.py").is_file())
+            self.assertTrue((stage / "worker" / "certs" / "cacert.pem").is_file())
+            self.assertEqual((stage / "worker" / "BUILD_VERSION").read_text(encoding="utf-8").strip(), "v0.2.8")
+            for dll in pm.REQUIRED_WINDOWS_DLLS:
+                self.assertTrue((stage / "worker" / "native" / dll).is_file())
+            for asset in pm.REQUIRED_MSIX_ASSETS:
+                self.assertTrue((stage / "assets" / asset).is_file())
+
+            xml_root = ET.fromstring(manifest_path.read_text(encoding="utf-8"))
+            ns = {
+                "m": pm.EXPECTED_FOUNDATION_NS,
+                "uap": pm.EXPECTED_UAP_NS,
+                "rescap": pm.EXPECTED_RESCAP_NS,
+            }
+            ident = xml_root.find("m:Identity", ns)
+            self.assertIsNotNone(ident)
+            self.assertEqual(ident.attrib["Name"], "TestPub.ECCp131Solver")
+            self.assertEqual(ident.attrib["Publisher"], "CN=Test & Co")
+            self.assertEqual(ident.attrib["Version"], "0.2.8.0")
+            self.assertEqual(ident.attrib["ProcessorArchitecture"], "x64")
+            self.assertIsNotNone(xml_root.find("m:Applications/m:Application/uap:VisualElements", ns))
+            deps = [el.attrib.get("Name") for el in xml_root.findall("m:Dependencies/m:PackageDependency", ns)]
+            self.assertIn("Microsoft.VCLibs.140.00.UWPDesktop", deps)
+            caps = [el.attrib.get("Name") for el in xml_root.findall("m:Capabilities/*", ns)]
+            self.assertIn("internetClient", caps)
+            self.assertIn("runFullTrust", caps)
+
+    def test_tauri_desktop_config_capabilities_and_ui_js_syntax(self):
+        conf_path = REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
+        conf = json.loads(conf_path.read_text(encoding="utf-8"))
+        self.assertEqual(conf["build"]["frontendDist"], "../ui")
+        self.assertTrue(conf["app"]["withGlobalTauri"])
+        csp = conf["app"]["security"]["csp"]
+        self.assertIn("ipc: http://ipc.localhost", csp)
+        self.assertIn("base-uri 'none'", csp)
+        self.assertIn("form-action 'none'", csp)
+        for rel_icon in conf["bundle"]["icon"]:
+            self.assertTrue((conf_path.parent / rel_icon).is_file(), f"missing Tauri icon {rel_icon}")
+
+        # Verify opener:default is NOT exposed directly to WebView IPC (only Rust allowlisted commands)
+        cap_path = REPO_ROOT / "desktop" / "src-tauri" / "capabilities" / "default.json"
+        cap = json.loads(cap_path.read_text(encoding="utf-8"))
+        self.assertNotIn("opener:default", cap["permissions"])
+
+        app_js = REPO_ROOT / "desktop" / "ui" / "app.js"
+        self.assertTrue(app_js.is_file())
+        node = shutil.which("node")
+        if node:
+            res = subprocess.run([node, "--check", str(app_js)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"desktop/ui/app.js syntax error:\n{res.stderr}")
+
+    def test_single_gpu_events_json_transient_vs_fatal_and_config_errors(self):
+        import ssl
+        import urllib.error
+
+        def _make_args(td: str, **overrides):
+            args = mock.MagicMock()
+            args.backend = "cuda"
+            args.auth_token = None
+            args.status_interval_sec = 0.0
+            args.spool_flush_dps = 256
+            args.spool_flush_interval_sec = 30.0
+            args.batch_per_thread = None
+            args.num_threads = None
+            args.steps_per_call = 4096
+            args.lease_seeds = None
+            args.checkpoint_interval_sec = 300.0
+            args.heartbeat_interval_sec = 60.0
+            args.min_power_limit_watts = None
+            args.min_raw_bps = None
+            args.throughput_probe_sec = 5.0
+            args.worker_id = "gui-test"
+            args.team = None
+            args.gpus = "0"
+            args.coordinator = "http://127.0.0.1:13100"
+            args.work_dir = td
+            args.release_on_stop = False
+            args.allow_insecure_http = False
+            args.events_json = True
+            args.control_stdin = False
+            for k, v in overrides.items():
+                setattr(args, k, v)
+            return args
+
+        def _extract_events(text: str) -> list[dict]:
+            return [
+                json.loads(ln[len(c131.ECCP131_EVENT_PREFIX):])
+                for ln in text.splitlines()
+                if ln.startswith(c131.ECCP131_EVENT_PREFIX)
+            ]
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Upfront bad config returns exit 78 + error event (no uncaught exception)
+            err_cfg = io.StringIO()
+            with contextlib.redirect_stderr(err_cfg):
+                rc_cfg = c131.run_multi_gpu_supervisor(_make_args(td, backend="bogus"))
+            self.assertEqual(rc_cfg, c131.EXIT_CODE_GPU_HEALTH_FAILED)
+            evs_cfg = _extract_events(err_cfg.getvalue())
+            self.assertEqual(len(evs_cfg), 1)
+            self.assertEqual(evs_cfg[0]["type"], "error")
+
+            # 2. Transient startup errors must return 1 WITHOUT emitting fatal "error" event
+            transient_excs = [
+                urllib.error.URLError(ConnectionRefusedError("offline")),
+                c131.CoordinatorHTTPError(503, "GET", "/api/v1/status", "Service Unavailable"),
+                c131.CoordinatorHTTPError(403, "GET", "/api/v1/status", "<html>Cloudflare</html>"),
+                TimeoutError("timed out"),
+            ]
+            for exc in transient_excs:
+                err_t = io.StringIO()
+                with (
+                    mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"),
+                    mock.patch.object(c131, "gpu_device_count_for_backend", return_value=1),
+                    mock.patch.object(c131.DistributedLeaseWorker, "run", side_effect=exc),
+                    contextlib.redirect_stderr(err_t),
+                ):
+                    rc_t = c131.run_multi_gpu_supervisor(_make_args(td))
+                self.assertEqual(rc_t, 1, f"expected retryable exit 1 for {exc!r}")
+                self.assertEqual(_extract_events(err_t.getvalue()), [], f"unexpected fatal event for {exc!r}")
+
+            # 3. Permanent fatal errors (JSON coordinator 403, TLS SSLError) return 78 + "error"
+            fatal_excs = [
+                c131.CoordinatorHTTPError(403, "POST", "/api/v1/lease", '{"error":"worker banned"}'),
+                urllib.error.URLError(ssl.SSLError("certificate verify failed")),
+            ]
+            for exc in fatal_excs:
+                err_f = io.StringIO()
+                with (
+                    mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"),
+                    mock.patch.object(c131, "gpu_device_count_for_backend", return_value=1),
+                    mock.patch.object(c131.DistributedLeaseWorker, "run", side_effect=exc),
+                    contextlib.redirect_stderr(err_f),
+                ):
+                    rc_f = c131.run_multi_gpu_supervisor(_make_args(td))
+                self.assertEqual(rc_f, c131.EXIT_CODE_GPU_HEALTH_FAILED, f"expected fatal exit 78 for {exc!r}")
+                evs_f = _extract_events(err_f.getvalue())
+                self.assertEqual(len(evs_f), 1)
+                self.assertEqual(evs_f[0]["type"], "error")
+
+    def test_multi_gpu_rapid_crash_limit_and_no_duplicate_exit78_error_event(self):
+        class _ImmediateExitChild:
+            def __init__(self, exit_code: int | None):
+                self._rc = exit_code
+                self.stdin = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                return self._rc
+
+            def send_signal(self, _sig):
+                self._rc = 0
+
+            def terminate(self):
+                self._rc = 0
+
+            def kill(self):
+                self._rc = -9
+
+        with tempfile.TemporaryDirectory() as td:
+            def _make_args():
+                args = mock.MagicMock()
+                args.backend = "cuda"
+                args.auth_token = None
+                args.status_interval_sec = 0.0
+                args.spool_flush_dps = 256
+                args.spool_flush_interval_sec = 30.0
+                args.batch_per_thread = None
+                args.num_threads = None
+                args.steps_per_call = 4096
+                args.lease_seeds = None
+                args.checkpoint_interval_sec = 300.0
+                args.heartbeat_interval_sec = 60.0
+                args.min_power_limit_watts = None
+                args.min_raw_bps = None
+                args.throughput_probe_sec = 5.0
+                args.worker_id = "gui-test"
+                args.team = None
+                args.gpus = "0,1"
+                args.coordinator = "http://127.0.0.1:13100"
+                args.work_dir = td
+                args.release_on_stop = False
+                args.allow_insecure_http = False
+                args.events_json = True
+                args.control_stdin = False
+                return args
+
+            # 1. Rapid crash limit: GPU 0 exits with code 1 three times rapidly -> exit 78 + 1 error event
+            spawns_1 = []
+
+            def _popen_crash(cmd, **kwargs):
+                gid = int(cmd[cmd.index("--gpus") + 1])
+                spawns_1.append(gid)
+                return _ImmediateExitChild(1 if gid == 0 else None)
+
+            err_crash = io.StringIO()
+            with (
+                mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"),
+                mock.patch.object(c131, "gpu_device_count_for_backend", return_value=2),
+                mock.patch.object(c131.subprocess, "Popen", side_effect=_popen_crash),
+                mock.patch.object(c131.time, "sleep", return_value=None),
+                contextlib.redirect_stderr(err_crash),
+            ):
+                rc_crash = c131.run_multi_gpu_supervisor(_make_args())
+            self.assertEqual(rc_crash, c131.EXIT_CODE_GPU_HEALTH_FAILED)
+            self.assertEqual(spawns_1.count(0), 3)
+            evs_crash = [
+                json.loads(ln[len(c131.ECCP131_EVENT_PREFIX):])
+                for ln in err_crash.getvalue().splitlines()
+                if ln.startswith(c131.ECCP131_EVENT_PREFIX)
+            ]
+            self.assertEqual(len(evs_crash), 1)
+            self.assertEqual(evs_crash[0]["type"], "error")
+            self.assertEqual(evs_crash[0]["device_id"], 0)
+
+            # 2. Child exit 78: supervisor exits 78 without emitting a duplicate generic "error" event
+            def _popen_78(cmd, **kwargs):
+                gid = int(cmd[cmd.index("--gpus") + 1])
+                return _ImmediateExitChild(c131.EXIT_CODE_GPU_HEALTH_FAILED if gid == 0 else None)
+
+            err_78 = io.StringIO()
+            with (
+                mock.patch.object(c131, "resolve_gpu_backend", return_value="cuda"),
+                mock.patch.object(c131, "gpu_device_count_for_backend", return_value=2),
+                mock.patch.object(c131.subprocess, "Popen", side_effect=_popen_78),
+                mock.patch.object(c131.time, "sleep", return_value=None),
+                contextlib.redirect_stderr(err_78),
+            ):
+                rc_78 = c131.run_multi_gpu_supervisor(_make_args())
+            self.assertEqual(rc_78, c131.EXIT_CODE_GPU_HEALTH_FAILED)
+            evs_78 = [
+                json.loads(ln[len(c131.ECCP131_EVENT_PREFIX):])
+                for ln in err_78.getvalue().splitlines()
+                if ln.startswith(c131.ECCP131_EVENT_PREFIX)
+            ]
+            self.assertEqual(evs_78, [])
+
+    def test_package_msix_strip_priconfig_packaging(self):
+        import xml.etree.ElementTree as ET
+        import package_msix as pm
+
+        sample_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<resources targetOsVersion="10.0.0" majorVersion="1">\n'
+            '  <packaging>\n'
+            '    <autoResourcePackage qualifier="Language"/>\n'
+            '    <autoResourcePackage qualifier="Scale"/>\n'
+            '  </packaging>\n'
+            '  <index root="\\" startIndexAt="\\">\n'
+            '    <default><qualifier name="Scale" value="100"/></default>\n'
+            '  </index>\n'
+            '</resources>\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "priconfig.xml"
+            p.write_text(sample_xml, encoding="utf-8")
+            pm.strip_priconfig_packaging(p)
+            root = ET.fromstring(p.read_text(encoding="utf-8"))
+            tags = [c.tag.rsplit("}", 1)[-1] for c in root]
+            self.assertNotIn("packaging", tags)
+            self.assertIn("index", tags)
 
 
 if __name__ == "__main__":

@@ -12,9 +12,11 @@ Usage:
 """
 from __future__ import annotations
 
+import json
 import os
 import platform
 import sys
+import warnings
 from pathlib import Path
 
 # Ensure repo root is importable when invoked directly as a script
@@ -62,9 +64,13 @@ def _probe_runtime_info() -> dict[str, object]:
         "vulkan_devices": 0,
     }
     try:
-        cpu = s131.load_eccp131_cpu_replay_lib()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cpu = s131.load_eccp131_cpu_replay_lib()
         if cpu is not None:
             info["cpu_replay_abi"] = int(cpu.eccp131_cpu_replay_abi_version())
+        elif caught:
+            info["cpu_replay_error"] = "; ".join(str(w.message) for w in caught)
     except Exception as exc:
         info["cpu_replay_error"] = str(exc)
 
@@ -100,6 +106,130 @@ def _probe_runtime_info() -> dict[str, object]:
         except Exception as exc:
             info["vulkan_error"] = str(exc)
     return info
+
+
+def _probe_devices_json() -> dict[str, object]:
+    """Return structured JSON hardware/runtime probe for desktop GUI launchers."""
+    info = _probe_runtime_info()
+    devices: list[dict[str, object]] = []
+    errors: dict[str, str] = {}
+    for k in ("cpu_replay_error", "radix_store_error", "cuda_error", "metal_error", "vulkan_error"):
+        if k in info:
+            errors[k] = str(info[k])
+
+    cuda_n = int(info.get("cuda_devices") or 0)
+    if cuda_n > 0:
+        clib = None
+        try:
+            clib = s131.load_eccp131_cuda_lib()
+        except Exception as exc:
+            errors["cuda_load_error"] = str(exc)
+            clib = None
+        for gid in range(cuda_n):
+            name = f"CUDA GPU {gid}"
+            cc = None
+            is_ws = None
+            if clib is not None and hasattr(clib, "eccp131_cuda_device_compute_cap"):
+                try:
+                    cc_val = int(clib.eccp131_cuda_device_compute_cap(gid))
+                    if cc_val > 0:
+                        cc = cc_val
+                except Exception as exc:
+                    errors[f"cuda_device_{gid}_cc_error"] = str(exc)
+            if cc is not None:
+                is_ws = bool(cc >= 80)
+                if is_ws and clib is not None and hasattr(clib, "eccp131_cuda_recommended_threads_for_device"):
+                    try:
+                        rec_thr = int(clib.eccp131_cuda_recommended_threads_for_device(gid))
+                        if rec_thr > 0 and (rec_thr % 480) != 0:
+                            is_ws = False
+                    except Exception:
+                        pass
+            try:
+                with s131.EccP131CudaSolver(
+                    w=28, num_threads=64, batch_per_thread=1,
+                    init_walks=False, device_id=gid, max_events=1, track_collisions=False,
+                ) as s:
+                    if s.device_name:
+                        name = str(s.device_name)
+                    if is_ws is None:
+                        is_ws = bool(s.is_warpspec)
+            except Exception as exc:
+                errors[f"cuda_device_{gid}_error"] = str(exc)
+            devices.append({
+                "backend": "cuda",
+                "device_id": gid,
+                "name": name,
+                "compute_cap": cc,
+                "is_warpspec": is_ws,
+            })
+
+    metal_n = int(info.get("metal_devices") or 0)
+    if metal_n > 0:
+        for gid in range(metal_n):
+            name = f"Apple Metal GPU {gid}"
+            try:
+                with s131.EccP131MetalSolver(
+                    w=28, num_threads=64, batch_per_thread=1,
+                    init_walks=False, device_id=gid, max_events=1, track_collisions=False,
+                ) as s:
+                    if s.device_name:
+                        name = str(s.device_name)
+            except Exception as exc:
+                errors[f"metal_device_{gid}_error"] = str(exc)
+            devices.append({
+                "backend": "metal",
+                "device_id": gid,
+                "name": name,
+                "compute_cap": None,
+                "is_warpspec": False,
+            })
+
+    vulkan_n = int(info.get("vulkan_devices") or 0)
+    if vulkan_n > 0:
+        for gid in range(vulkan_n):
+            name = f"Vulkan GPU {gid}"
+            try:
+                with s131.EccP131VulkanSolver(
+                    w=28, num_threads=64, batch_per_thread=1,
+                    init_walks=False, device_id=gid, max_events=1, track_collisions=False,
+                ) as s:
+                    if s.device_name:
+                        name = str(s.device_name)
+            except Exception as exc:
+                errors[f"vulkan_device_{gid}_error"] = str(exc)
+            devices.append({
+                "backend": "vulkan",
+                "device_id": gid,
+                "name": name,
+                "compute_cap": None,
+                "is_warpspec": False,
+            })
+
+    rec_backend: str | None = None
+    if cuda_n > 0:
+        rec_backend = "cuda"
+    elif metal_n > 0:
+        rec_backend = "metal"
+    elif vulkan_n > 0:
+        rec_backend = "vulkan"
+
+    return {
+        "version": info["version"],
+        "platform": info["platform"],
+        "frozen": info["frozen"],
+        "native_dir": info["native_dir"],
+        "recommended_backend": rec_backend,
+        "abis": {
+            "cpu_replay": info["cpu_replay_abi"],
+            "radix_store": info["radix_store_abi"],
+            "cuda": info["cuda_abi"],
+            "metal": info["metal_abi"],
+            "vulkan": info["vulkan_abi"],
+        },
+        "devices": devices,
+        "errors": errors,
+    }
 
 
 def _print_help(prog: str) -> None:
@@ -145,6 +275,15 @@ def main(argv: list[str] | None = None) -> int:
         for k in ("cpu_replay_error", "radix_store_error", "cuda_error", "metal_error", "vulkan_error"):
             if k in info:
                 print(f"  warning: {k}: {info[k]}", file=sys.stderr)
+        return 0
+    if args[0] == "--probe-json":
+        if len(args) > 1:
+            print(
+                f"error: unexpected arguments for {args[0]}: {' '.join(args[1:])}",
+                file=sys.stderr,
+            )
+            return 2
+        print(json.dumps(_probe_devices_json(), sort_keys=True))
         return 0
     if args[0] == "--bench":
         return int(s131.main(args) or 0)

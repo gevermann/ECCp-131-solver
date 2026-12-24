@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capability for ECCp-131 main window (external URLs/paths are allowlist-gated in Rust commands)",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

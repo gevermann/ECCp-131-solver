@@ -43,3 +43,5 @@ private/
 nanoclimb/workspaces/
 site/node_modules/
 site/.astro/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
