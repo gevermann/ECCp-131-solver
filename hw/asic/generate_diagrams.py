@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -676,23 +677,182 @@ def generate_cost_crossover_svg(synth: dict[str, dict]) -> str:
     return "".join(parts)
 
 
+def generate_og_card_svg(synth: dict[str, dict]) -> str:
+    """1200x630 OpenGraph / X / Google Discover social preview card for the ASIC blog post."""
+    m5 = compute_arch_b_5nm(synth)
+    asic_cores = int(m5["n_cores"])
+    chips_1wk = int(m5["chips_1wk"])
+    speedup = m5["bsteps_s"] / pm.RTX5090_RATE_BS
+
+    # Miniature to-scale dies on the right side (scale 6.6 px/mm):
+    # RTX 5090 (31.25 x 24.0 mm) -> 206 x 158 px
+    # Custom 5 nm ASIC (20 x 20 mm) -> 132 x 132 px
+    gpu_x, gpu_y, gpu_w, gpu_h = 720, 128, 206, 158
+    asic_x, asic_y, asic_w, asic_h = 980, 141, 132, 132
+
+    parts: list[str] = []
+    parts.append(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <linearGradient id="ogBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1322"/>
+      <stop offset="55%" stop-color="#080d16"/>
+      <stop offset="100%" stop-color="#061214"/>
+    </linearGradient>
+    <radialGradient id="glowL" cx="15%" cy="15%" r="55%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" cx="85%" cy="40%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="ogDots" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#223047" opacity="0.55"/>
+    </pattern>
+  </defs>
+  <style>
+    .ey {{ font: 700 15px {FONT_MONO}; letter-spacing: 1.8px; fill: #38bdf8; text-transform: uppercase; }}
+    .h1 {{ font: 800 44px {FONT_SANS}; fill: #f1f5f9; letter-spacing: -0.8px; }}
+    .sub {{ font: 400 20px {FONT_SANS}; fill: #94a3b8; }}
+    .kv {{ font: 800 32px {FONT_SANS}; }}
+    .kl {{ font: 600 13px {FONT_MONO}; fill: #94a3b8; text-transform: uppercase; letter-spacing: 0.6px; }}
+    .dl {{ font: 700 14px {FONT_SANS}; fill: #e6edf7; }}
+    .ds {{ font: 600 12px {FONT_MONO}; fill: #8b9bb4; }}
+    .ft {{ font: 600 15px {FONT_MONO}; fill: #64748b; }}
+  </style>
+
+  <rect width="1200" height="630" fill="url(#ogBg)"/>
+  <rect width="1200" height="630" fill="url(#glowL)"/>
+  <rect width="1200" height="630" fill="url(#glowR)"/>
+  <rect width="1200" height="630" fill="url(#ogDots)"/>
+  <rect x="20" y="20" width="1160" height="590" rx="20" fill="none" stroke="#223047" stroke-width="1.5"/>
+
+  <!-- Brand pill top-left -->
+  <circle cx="64" cy="70" r="7" fill="#34d399"/>
+  <text x="82" y="76" class="ey">ECCP131.ORG · HARDWARE &amp; SILICON ECONOMICS</text>
+
+  <!-- Headline -->
+  <text x="58" y="156" class="h1">Could a Custom 5 nm Chip</text>
+  <text x="58" y="210" class="h1">Crack ECCp-131 in a Week?</text>
+  <text x="58" y="256" class="sub">An open-source elliptic-curve ASIC blueprint vs. rented GPUs</text>
+
+  <!-- 3 KPI Stat Cards -->
+  <rect x="58" y="304" width="182" height="114" rx="12" fill="#0f1829" stroke="#223047" stroke-width="1.4"/>
+  <text x="78" y="352" class="kv" fill="#34d399">{chips_1wk} chips</text>
+  <text x="78" y="382" class="kl">1-week 5 nm sprint</text>
+  <text x="78" y="401" class="kl" style="fill:#6ee7b7;">~$2.5k power</text>
+
+  <rect x="256" y="304" width="194" height="114" rx="12" fill="#0f1829" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.4"/>
+  <text x="276" y="352" class="kv" fill="#38bdf8">~260× less</text>
+  <text x="276" y="382" class="kl">Rented GPU cost</text>
+  <text x="276" y="401" class="kl" style="fill:#7dd3fc;">$96k vs. $25.4M</text>
+
+  <rect x="466" y="304" width="186" height="114" rx="12" fill="#0f1829" stroke="#fbbf24" stroke-opacity="0.55" stroke-width="1.4"/>
+  <text x="486" y="352" class="kv" fill="#fbbf24">~146 bits</text>
+  <text x="486" y="382" class="kl">ASIC crossover</text>
+  <text x="486" y="401" class="kl" style="fill:#fde68a;">5 nm takes over</text>
+
+  <!-- Right Panel: To-scale Silicon Die Showcase -->
+  <rect x="688" y="64" width="454" height="456" rx="16" fill="#09101c" stroke="#223047" stroke-width="1.4"/>
+  <text x="915" y="100" text-anchor="middle" class="ey" style="font-size:13px; fill:#6ee7b7;">TO-SCALE SILICON COMPARISON</text>
+
+  <!-- Miniature RTX 5090 Die -->
+  <rect x="{gpu_x}" y="{gpu_y}" width="{gpu_w}" height="{gpu_h}" rx="5" fill="#131c2c" stroke="#475569" stroke-width="1.4"/>
+  <rect x="{gpu_x + 14}" y="{gpu_y + 68}" width="{gpu_w - 28}" height="20" rx="2" fill="#0c3a54" stroke="#38bdf8" stroke-width="1"/>
+  <text x="{gpu_x + gpu_w / 2:.0f}" y="{gpu_y + 82}" text-anchor="middle" style="font:700 9.5px {FONT_MONO}; fill:#e0f2fe;">96 MB L2 (USED)</text>
+''')
+    # GPU miniature active strips
+    for row_y in (gpu_y + 44, gpu_y + 94):
+        for col in range(6):
+            if row_y > gpu_y + 80 and col == 5:
+                continue
+            bx = gpu_x + 16 + col * 29.5
+            parts.append(f'  <rect x="{bx:.1f}" y="{row_y}" width="24" height="18" rx="2" fill="#10b981" fill-opacity="0.78"/>\n')
+    parts.append(
+        f'  <text x="{gpu_x + gpu_w / 2:.0f}" y="{gpu_y + 28}" text-anchor="middle" style="font:600 9px {FONT_MONO}; fill:#64748b;">GAMING · AI · RT (IDLE)</text>\n'
+        f'  <text x="{gpu_x + gpu_w / 2:.0f}" y="{gpu_y + gpu_h - 14}" text-anchor="middle" style="font:600 9px {FONT_MONO}; fill:#64748b;">VIDEO &amp; MEMORY (IDLE)</text>\n'
+        f'  <text x="{gpu_x + gpu_w / 2:.0f}" y="{gpu_y + gpu_h + 26}" text-anchor="middle" class="dl">RTX 5090 (750 mm²)</text>\n'
+        f'  <text x="{gpu_x + gpu_w / 2:.0f}" y="{gpu_y + gpu_h + 46}" text-anchor="middle" class="ds">34.2B steps/s</text>\n'
+        # Arrow between dies
+        f'  <line x1="{gpu_x + gpu_w + 10}" y1="{gpu_y + gpu_h / 2:.0f}" x2="{asic_x - 16}" y2="{gpu_y + gpu_h / 2:.0f}" stroke="#34d399" stroke-width="2.5"/>\n'
+        f'  <polygon points="{asic_x - 10},{gpu_y + gpu_h / 2:.0f} {asic_x - 20},{gpu_y + gpu_h / 2 - 6:.0f} {asic_x - 20},{gpu_y + gpu_h / 2 + 6:.0f}" fill="#34d399"/>\n'
+        # Miniature 5 nm ASIC Die
+        f'  <rect x="{asic_x - 4}" y="{asic_y - 4}" width="{asic_w + 8}" height="{asic_h + 8}" rx="6" fill="#050d0c" stroke="#34d399" stroke-width="1.6"/>\n'
+        f'  <rect x="{asic_x}" y="{asic_y}" width="{asic_w}" height="{asic_h}" rx="3" fill="#071918"/>\n'
+    )
+    # 8x8 crisp glowing emerald/cyan micro-tiles inside miniature ASIC die
+    for r in range(8):
+        for c in range(8):
+            tx = asic_x + 6 + c * 15.2
+            ty = asic_y + 6 + r * 15.2
+            fill = "#38bdf8" if c in (2, 5) else "#34d399"
+            op = 0.85 if (r + c) % 2 == 0 else 0.60
+            parts.append(f'  <rect x="{tx:.1f}" y="{ty:.1f}" width="12.5" height="12.5" rx="1.5" fill="{fill}" fill-opacity="{op:.2f}"/>\n')
+
+    parts.append(f'''  <text x="{asic_x + asic_w / 2:.0f}" y="{gpu_y + gpu_h + 26}" text-anchor="middle" class="dl" style="fill:#6ee7b7;">5 nm ASIC (400 mm²)</text>
+  <text x="{asic_x + asic_w / 2:.0f}" y="{gpu_y + gpu_h + 46}" text-anchor="middle" class="ds" style="fill:#a7f3d0;">192B steps/s</text>
+
+  <!-- Summary pill inside right card -->
+  <rect x="720" y="384" width="390" height="106" rx="12" fill="#071d18" stroke="#34d399" stroke-opacity="0.55" stroke-width="1.3"/>
+  <text x="915" y="424" text-anchor="middle" style="font:800 24px {FONT_SANS}; fill:#34d399;">47% Smaller · {speedup:.1f}× Faster</text>
+  <text x="915" y="454" text-anchor="middle" style="font:600 15px {FONT_MONO}; fill:#cbd5e1;">{asic_cores:,d} math cores · 0.40 V low-voltage</text>
+  <text x="915" y="476" text-anchor="middle" style="font:500 13px {FONT_SANS}; fill:#94a3b8;">Yet $25M upfront mask costs make GPUs win at 131 bits</text>
+
+  <!-- Bottom footer strip -->
+  <line x1="58" y1="548" x2="1142" y2="548" stroke="#1e2d44" stroke-width="1"/>
+  <text x="58" y="582" class="ft">Open-source SystemVerilog (MIT) · Formal Proofs · Yosys Synthesis · Silicon Math</text>
+  <text x="1142" y="582" text-anchor="end" class="ft" style="fill:#34d399;">eccp131.org/blog</text>
+</svg>
+''')
+    return "".join(parts)
+
+
 def main() -> None:
     synth = pm.load_synth()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     die_str = generate_die_layout_svg(synth)
     cost_str = generate_cost_crossover_svg(synth)
+    og_str = generate_og_card_svg(synth)
     ET.fromstring(die_str)
     ET.fromstring(cost_str)
+    ET.fromstring(og_str)
 
     die_svg = OUT_DIR / "asic-vs-gpu-die-layout.svg"
     cost_svg = OUT_DIR / "asic-vs-gpu-cost-crossover.svg"
+    og_png = OUT_DIR / "og-asic-eccp131.png"
 
     die_svg.write_text(die_str, encoding="utf-8")
     cost_svg.write_text(cost_str, encoding="utf-8")
 
+    # Render 1200x630 PNG social card using site's bundled sharp (X/LinkedIn require PNG, not SVG)
+    sharp_mod = REPO_ROOT / "site" / "node_modules" / "sharp"
+    if sharp_mod.exists():
+        tmp_og_svg = OUT_DIR / ".og-asic-eccp131.tmp.svg"
+        tmp_og_svg.write_text(og_str, encoding="utf-8")
+        try:
+            subprocess.run(
+                [
+                    "node",
+                    "-e",
+                    (
+                        "const s = require(process.argv[1]);"
+                        "s(process.argv[2], {density: 144}).resize(1200, 630).png({compressionLevel: 9})"
+                        ".toFile(process.argv[3]).then(() => process.exit(0));"
+                    ),
+                    str(sharp_mod),
+                    str(tmp_og_svg),
+                    str(og_png),
+                ],
+                check=True,
+            )
+        finally:
+            tmp_og_svg.unlink(missing_ok=True)
+
     print(f"Wrote {die_svg.relative_to(REPO_ROOT)} ({die_svg.stat().st_size:,d} bytes)")
     print(f"Wrote {cost_svg.relative_to(REPO_ROOT)} ({cost_svg.stat().st_size:,d} bytes)")
+    if og_png.exists():
+        print(f"Wrote {og_png.relative_to(REPO_ROOT)} ({og_png.stat().st_size:,d} bytes)")
 
 
 if __name__ == "__main__":

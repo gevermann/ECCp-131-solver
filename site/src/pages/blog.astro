@@ -20,7 +20,7 @@ const blogIndexLd = {
   '@type': 'Blog',
   name: `${SITE_NAME} Blog`,
   description:
-    'Engineering notes on elliptic curve GPU solvers, CUDA/Metal/Vulkan optimization, ecdlp.live, and AI-assisted systems programming.',
+    'Engineering notes on elliptic curve GPU solvers, custom 5 nm ASIC silicon economics, CUDA/Metal/Vulkan optimization, ecdlp.live, and AI-assisted systems programming.',
   url: `${SITE_URL}/blog`,
   author: PERSON_LD,
   blogPost: posts.map((post) => ({
@@ -29,6 +29,9 @@ const blogIndexLd = {
     description: post.data.description,
     url: `${SITE_URL}/blog/${post.id}`,
     datePublished: isoDateOnly(post.data.pubDate),
+    ...(post.data.ogImage
+      ? { image: `${SITE_URL}${post.data.ogImage.startsWith('/') ? post.data.ogImage : `/${post.data.ogImage}`}` }
+      : {}),
     author: PERSON_LD,
   })),
 };
@@ -36,7 +39,7 @@ const blogIndexLd = {
 
 <BaseLayout
   title={`Blog — ${SITE_NAME} Engineering Notes`}
-  description="Engineering notes on ECCp-131 GPU optimization, CUDA/Metal/Vulkan kernels, ecdlp.live drand racing, and building cryptographic systems with AI."
+  description="Engineering notes on ECCp-131 GPU optimization, custom 5 nm ASIC vs. GPU silicon economics, ecdlp.live drand racing, and building cryptographic systems with AI."
   canonicalPath="/blog"
   activeNav="blog"
   jsonLd={blogIndexLd}

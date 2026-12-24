@@ -1,18 +1,21 @@
 ---
 title: "Could You Build a Custom Chip (ASIC) to Crack ECCp-131 in a Week?"
-description: "I built an open-source elliptic-curve ASIC blueprint and ran the silicon math: rented GPUs win by ~260× at 131 bits, while 5 nm chips take over around 146 bits."
+seoTitle: "Can a 5 nm ASIC Crack ECCp-131? Custom Chip vs. GPU Cost"
+description: "I built an open-source elliptic-curve ASIC blueprint to test if 5 nm chips beat GPUs on ECCp-131: 304 chips take 1 week, yet rented GPUs win by ~260×."
 pubDate: 2026-12-24
 eyebrow: "Hardware & Silicon Economics"
-tags: ["asic", "silicon", "hardware", "eccp-131", "gpu"]
-ogTitle: "Could You Build a Custom Chip (ASIC) to Crack ECCp-131 in a Week?"
-ogDescription: "I designed and tested an open-source elliptic-curve ASIC blueprint to find out where rented gaming GPUs beat custom silicon — and where 5 nm chips take over."
+tags: ["asic", "eccp-131", "elliptic-curve", "gpu-vs-asic", "silicon", "hardware"]
+ogTitle: "Could You Build a Custom 5 nm Chip to Crack ECCp-131 in a Week?"
+ogDescription: "304 custom 5 nm chips could crack ECCp-131 in a week for ~$2,500 of power — yet rented gaming GPUs still win by ~260×. Inside the open-source blueprint and silicon math."
+ogImage: "/images/og-asic-eccp131.png"
+ogImageAlt: "NVIDIA RTX 5090 GPU vs. custom 5 nm elliptic-curve ASIC comparison: 304 chips for 1 week, ~260× cheaper on rented GPUs at ECCp-131, crossover around 146 bits."
 ---
 
 Whenever people hear that we are running hundreds of thousands of GPU-hours to break the 29-year-old **Certicom ECCp-131** cryptography puzzle, the very first question is always the same:
 
 > *"Bitcoin mining moved from graphics cards to custom ASICs over a decade ago. Couldn't you just build a custom chip and crack ECCp-131 in a week?"*
 
-It's a great question. I'm not a hardware engineer, so instead of guessing on the back of a napkin, I used the same AI-assisted workflow behind the GPU solver to **design, simulate, verify, and compile a real open-source elliptic-curve chip blueprint** right inside the repository ([`hw/` on GitHub](https://github.com/gevermann/ECCp-131-solver/tree/main/hw)) — then ran the silicon and factory math on actual gate counts.
+It's a great question. I'm not a hardware engineer, so instead of guessing on the back of a napkin, I used the same [AI-assisted workflow behind the GPU solver](/blog/dabbling-in-cryptography) to **design, simulate, verify, and compile a real open-source elliptic-curve chip blueprint** right inside the repository ([`hw/` on GitHub](https://github.com/gevermann/ECCp-131-solver/tree/main/hw)) — then ran the silicon and factory math on actual gate counts.
 
 The short answer is a funny split: **technically yes** — roughly 300 modern 5-nanometer chips (5 nm, the tiny transistor scale inside flagship phones and AI GPUs) could crack ECCp-131 in seven days for about **$2,500–$2,800 of electricity**. **Economically, not even close** — renting spare gaming GPUs beats building a custom 5 nm chip by **~260×**.
 
@@ -41,7 +44,7 @@ An **ASIC** (*Application-Specific Integrated Circuit*) throws away every gaming
 
 ---
 
-## So I Actually Built a Real Chip Blueprint
+## Designing an Open-Source Elliptic-Curve ASIC Blueprint
 
 To anchor the numbers in real logic gates rather than hand-waving, I wrote a complete, open-source chip blueprint in [`hw/`](https://github.com/gevermann/ECCp-131-solver/tree/main/hw) using SystemVerilog (the standard language engineers use to design silicon). Rather than hardwiring it to one puzzle, it is a programmable elliptic-curve engine that handles any curve from 64 bits up to 256 bits (including ECCp-131, `ecdlp.live` puzzles, and Bitcoin's `secp256k1`):
 
@@ -51,7 +54,7 @@ To anchor the numbers in real logic gates rather than hand-waving, I wrote a com
 
 ---
 
-## How Many Custom Chips Break ECCp-131 in One Week?
+## How Many Custom 5 nm Chips Break ECCp-131 in One Week?
 
 Breaking ECCp-131 in **7 days** requires **58.3 trillion steps per second** — **1,704 RTX 5090s** pulling a full megawatt of power (~$21,500 in datacenter electricity for the week).
 
@@ -99,9 +102,9 @@ There *are* ways to cut upfront chip costs dramatically, and every one of them r
 
 ---
 
-## Where Custom Silicon *Does* Beat GPUs
+## Where Custom 5 nm Silicon Beats GPUs (The ECCp-146 Crossover)
 
-Here's where the math gets really interesting. Because Pollard's rho scales with the square root of the curve size, **every +2 bits of key length doubles the total work** (and every +10 bits multiplies the work by **32×**).
+Here's where the math gets really interesting. Because [Pollard's rho](/math) scales with the square root of the curve size, **every +2 bits of key length doubles the total work** (and every +10 bits multiplies the work by **32×**).
 
 Upfront design and mask costs stay fixed around ~$25M, while GPU rental cost explodes exponentially. That creates a sharp crossover right around **145–146 bits**:
 
@@ -126,7 +129,7 @@ Upfront design and mask costs stay fixed around ~$25M, while GPU rental cost exp
 
 *(Model notes already factored into the table and chart above: ECCp-131 uses Certicom's exact 130.2-bit prime order while 140–160 assume full 2<sup>k</sup> orders; curves above 138 bits lose ~28% GPU speed when numbers outgrow our 5-word CUDA math layout into a 6th word; and ASIC totals size a ≤1-year fleet with a 25-wafer minimum factory order plus conservative >144-bit sizing.)*
 
-And just to keep perspective on real-world security: **255–256-bit elliptic curves** (used by HTTPS, Signal, and Bitcoin) are **roughly 2–9 billion billion times harder than ECCp-131** (`~2–9 × 10¹⁸×`, and still tens to hundreds of trillions of times harder than ECCp-160) — completely safe from both GPUs and custom ASICs alike.
+And just to keep perspective on real-world security: **255–256-bit elliptic curves** (used by HTTPS, Signal, and Bitcoin) are **roughly 2–9 billion billion times harder than ECCp-131** (`~2–9 × 10¹⁸×`, and still tens to hundreds of trillions of times harder than ECCp-160 — see [the full math breakdown](/math)) — completely safe from both GPUs and custom ASICs alike.
 
 ---
 
