@@ -28,6 +28,17 @@ Our elliptic-curve solver barely touches any of that. All it does — trillions 
 
 An **ASIC** (*Application-Specific Integrated Circuit*) throws away every gaming and AI feature, keeps **only** the tiny math calculator needed for elliptic-curve steps, and stamps **tens of thousands of copies** side-by-side onto a single piece of silicon.
 
+<figure>
+  <img
+    src="/images/asic-vs-gpu-die-layout.svg"
+    alt="To-scale silicon floorplan comparing a 750 mm² NVIDIA RTX 5090 GPU die against a 400 mm² custom 5 nm ECC ASIC packed with 29,616 math cores, plus a gate-level breakdown of our open-source ecc_rho_core RTL."
+    width="960"
+    height="776"
+    loading="eager"
+  />
+  <figcaption><strong>Silicon floorplan drawn to physical millimeter scale:</strong> throwing away gaming, AI, display, and GDDR7 circuits shrinks the chip by 47% while packing 29,616 dedicated ECC math cores onto a 20 × 20 mm 5 nm die. Below: the measured Yosys gate breakdown of one open-source <code>ecc_rho_core</code>.</figcaption>
+</figure>
+
 ---
 
 ## So We Actually Built the Chip Blueprint
@@ -90,6 +101,17 @@ There *are* ways to cut upfront chip costs dramatically, and every one of them r
 Here is the coolest insight from the study. Because Pollard's rho scales as the square root of the curve size, **every +2 bits of key length doubles the total work** (and every +10 bits multiplies the work by **32×**).
 
 Upfront mask cost stays fixed at ~$25M, while GPU rental cost explodes exponentially. That creates a sharp crossover right around **145–146 bits**:
+
+<figure>
+  <img
+    src="/images/asic-vs-gpu-cost-crossover.svg"
+    alt="Log-scale total cost chart from ECCp-131 to ECCp-160 comparing rented RTX 5070 Ti GPUs against a custom 5 nm ASIC with $25M upfront NRE. GPUs are ~264x cheaper at ECCp-131, crossover occurs near ECCp-146, and the ASIC is ~14x cheaper at ECCp-160."
+    width="960"
+    height="496"
+    loading="lazy"
+  />
+  <figcaption><strong>The $25 million printing press:</strong> GPU rental cost doubles every +2 bits of key length, while the 5 nm ASIC starts on a flat ~$25M mask/NRE floor and crosses underneath GPUs around <strong>ECCp-146</strong>.</figcaption>
+</figure>
 
 | Puzzle Size | Expected Steps | Rented GPUs (RTX 5070 Ti Spot) | Custom 5 nm ASIC (NRE + Chips + Power) | Cheaper Option |
 |---|---:|---:|---:|---|
