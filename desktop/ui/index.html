@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ECCp-131 Distributed GPU Search</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-dot" id="status-orb" aria-hidden="true"></div>
+        <div>
+          <h1>ECCp-131 Open Distributed Search</h1>
+          <p class="subtitle">1997 Certicom Elliptic Curve Research &middot; NVIDIA CUDA &amp; AMD/Intel Vulkan</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="pill" id="phase-pill">Stopped</span>
+        <button class="btn btn-ghost" id="btn-leaderboard" type="button">Live Leaderboard</button>
+      </div>
+    </header>
+
+    <div class="banner error" id="error-banner" hidden></div>
+    <div class="banner info" id="bench-banner" hidden></div>
+
+    <section class="hero-card">
+      <div class="hero-left">
+        <div class="hero-label">YOUR GPU SEARCH RATE</div>
+        <div class="hero-value" id="val-rate">0 /s</div>
+        <div class="hero-sub" id="val-rate-sub">Press Start to verify your GPU and join coord.eccp131.org</div>
+      </div>
+      <div class="hero-controls">
+        <button class="btn btn-primary btn-lg" id="btn-toggle" type="button">Start Searching</button>
+        <button class="btn btn-secondary" id="btn-bench" type="button">Quick Benchmark</button>
+      </div>
+    </section>
+
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="k-label">Verified Checkpoints (Session)</div>
+        <div class="k-val" id="val-dps">0</div>
+        <div class="k-sub" id="val-dps-sub">0 queued locally</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Steps Computed (Session)</div>
+        <div class="k-val" id="val-steps">0</div>
+        <div class="k-sub" id="val-net">Coordinator: Standby</div>
+      </div>
+      <div class="kpi">
+        <div class="k-label">Global Fleet Progress</div>
+        <div class="k-val" id="val-global-rate">&mdash;</div>
+        <div class="k-sub" id="val-global-sub">Loading eccp131.org stats&hellip;</div>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h2>Contributor &amp; Hardware</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-probe" type="button">Re-scan GPUs</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>Public Handle (Leaderboard)</span>
+            <input id="in-handle" type="text" maxlength="48" placeholder="eccp131-gpu" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>Team (Optional)</span>
+            <input id="in-team" type="text" maxlength="64" placeholder="TeamECCp131" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+
+        <div class="gpu-section">
+          <div class="field-label">Detected GPUs</div>
+          <div class="gpu-list" id="gpu-list">
+            <div class="muted-note">Scanning for NVIDIA CUDA and AMD / Intel Vulkan GPUs&hellip;</div>
+          </div>
+        </div>
+
+        <details class="advanced">
+          <summary>Advanced Settings</summary>
+          <div class="form-grid adv-grid">
+            <label class="field">
+              <span>GPU Backend</span>
+              <select id="in-backend">
+                <option value="auto">Auto (CUDA &gt; Metal &gt; Vulkan)</option>
+                <option value="cuda">NVIDIA CUDA</option>
+                <option value="vulkan">AMD / Intel Vulkan 1.1</option>
+                <option value="metal">Apple Silicon Metal</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Coordinator URL</span>
+              <input id="in-coord" type="text" maxlength="200" placeholder="https://coord.eccp131.org" spellcheck="false">
+            </label>
+          </div>
+        </details>
+
+        <div class="card-foot">
+          <span class="save-msg" id="save-msg"></span>
+          <button class="btn btn-secondary btn-sm" id="btn-save" type="button">Save Settings</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Polite Desktop Controls</h2>
+          <span class="tiny-badge" id="activity-badge">Idle monitor active</span>
+        </div>
+
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <div>
+              <strong>Pause automatically during fullscreen games</strong>
+              <span>Saves GPU walk checkpoints in ~80 ms when a Direct3D / fullscreen app starts, with a 10 s alt-tab cooldown.</span>
+            </div>
+            <input id="chk-fullscreen" type="checkbox">
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Idle-only mode</strong>
+              <span>Pause immediately on mouse/keyboard activity; resume automatically after the idle timer below.</span>
+            </div>
+            <input id="chk-idle" type="checkbox">
+          </label>
+
+          <div class="idle-slider-row" id="idle-minutes-wrap">
+            <label for="in-idle-min">Wait before resuming on idle:</label>
+            <div class="idle-ctrl">
+              <input id="in-idle-min" type="number" min="1" max="120" value="5">
+              <span>minutes</span>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <div>
+              <strong>Minimize to system tray on close</strong>
+              <span>Keep searching quietly in the background; quit from the tray menu to checkpoint and exit.</span>
+            </div>
+            <input id="chk-tray" type="checkbox">
+          </label>
+        </div>
+
+        <div class="research-note">
+          <strong>Open Non-Monetary Math Research:</strong> Solves the 1997 Certicom ECCp-131 discrete-log challenge
+          (MIT licensed, zero cryptocurrency/mining). Any Certicom prize is pledged 100% to the
+          <a href="#" class="ext-link" data-url="https://www.eff.org">EFF</a>.
+          <a href="#" class="ext-link" data-url="https://eccp131.org/privacy">Privacy Policy</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="card log-card">
+      <div class="card-head">
+        <h2>Worker Log</h2>
+        <div class="log-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-datadir" type="button">Data Folder</button>
+          <button class="btn btn-ghost btn-sm" id="btn-clear-logs" type="button">Clear</button>
+        </div>
+      </div>
+      <pre class="log-box" id="log-box">Ready.</pre>
+    </section>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

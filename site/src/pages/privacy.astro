@@ -1,0 +1,138 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import { AUTHOR, SITE_NAME, SITE_URL } from '../data/site';
+
+const privacyLd = {
+  '@context': 'https://schema.org',
+  '@type': 'WebPage',
+  url: `${SITE_URL}/privacy`,
+  name: `Privacy Policy — ${SITE_NAME}`,
+  description:
+    'Privacy policy for ECCp-131 Solver (Windows desktop app, CLI worker, and eccp131.org website).',
+};
+---
+
+<BaseLayout
+  title="Privacy Policy — ECCp-131 Solver & Open Distributed Search"
+  description="Privacy policy for the ECCp-131 Solver desktop app, CLI worker, and eccp131.org website: minimal volunteer telemetry, zero tracking, zero ads."
+  canonicalPath="/privacy"
+  ogType="website"
+  jsonLd={privacyLd}
+  maxWidth="960px"
+>
+  <header class="hero">
+    <div class="eyebrow">Privacy &amp; Transparency</div>
+    <h1>Privacy Policy</h1>
+    <p class="lead">
+      Effective December 23, 2026 &mdash; applies to the <strong>ECCp-131 Solver</strong> desktop application
+      (Microsoft Store / Windows), standalone CLI workers, and the <code>eccp131.org</code> website.
+    </p>
+  </header>
+
+  <section class="card">
+    <h2>1. Summary</h2>
+    <p>
+      ECCp-131 Open Search is an open-source (MIT-licensed), non-commercial mathematical research project.
+      We collect only the minimum technical information needed to coordinate distributed Pollard&rsquo;s rho
+      elliptic-curve work and prevent forged submissions. We do <strong>not</strong> sell data, display ads,
+      use third-party ad trackers, or collect personal files, browsing history, or payment details.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>2. Data Sent by the Desktop App &amp; CLI Worker</h2>
+    <p>When you click <strong>Start Searching</strong> and connect to <code>https://coord.eccp131.org</code>, the worker sends:</p>
+    <ul>
+      <li><strong>Contributor Handle &amp; Optional Team Name:</strong> The public display name (defaulting to a generic pseudonym <code>eccp131-gpu</code> in the desktop app, which you can customize) and optional team shown on the public leaderboard at <code>eccp131.org</code>.</li>
+      <li><strong>Mathematical Work &amp; Lease Metadata:</strong> Distinguished-point checkpoints (52-byte curve coordinates, walk seeds, and step counts) needed to verify work and detect collisions.</li>
+      <li><strong>Basic Hardware Telemetry:</strong> GPU model name (e.g., <code>NVIDIA GeForce RTX 5070 Ti</code>), compute backend (<code>cuda</code> / <code>vulkan</code> / <code>metal</code>), OS/architecture string (e.g., <code>win32/AMD64</code>), and worker build version, aggregated anonymously on the public status summary.</li>
+      <li><strong>Network IP Address:</strong> Recorded on active leases and recent lease history in coordinator state (full IPv4 or IPv6 <code>/64</code> prefix, evicted after inactive leases rotate out) strictly for per-IP rate limiting and abuse/Sybil protection; IP addresses are never published on the leaderboard or public APIs.</li>
+    </ul>
+    <p>
+      <strong>Local-Only Data:</strong> Your desktop app settings (<code>settings.json</code>), local DP upload spool,
+      and GPU walk-slot checkpoints are stored solely on your device in the Windows local app-data folder
+      (<code>%LOCALAPPDATA%\org.eccp131.solver</code>, virtualized inside the MSIX package cache for Microsoft Store
+      installs and automatically removed on uninstall; standalone CLI workers default to <code>%USERPROFILE%\.eccp131_worker</code>).
+      Windows idle-time (<code>GetLastInputInfo</code>) and fullscreen-app state (<code>SHQueryUserNotificationState</code>)
+      checks happen 100% locally in memory and are <strong>never transmitted</strong> off your device.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>3. Website Analytics (eccp131.org)</h2>
+    <p>
+      The <code>eccp131.org</code> website uses privacy-first, cookieless Cloudflare Web Analytics to measure
+      aggregate page views and site performance without cross-site tracking cookies or personal profiling.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>4. Open Source &amp; Data Deletion Requests</h2>
+    <p>
+      Every line of client and coordinator code is auditable at{" "}
+      <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">github.com/gevermann/ECCp-131-solver</a>.
+      Uninstalling the Microsoft Store app automatically removes its MSIX local data; standalone users can delete
+      their local data folder at any time. If you have privacy questions or want a public contributor handle
+      anonymized, contact <a class="inline-link" href={`mailto:${AUTHOR.contactEmail}`}>{AUTHOR.contactEmail}</a>.
+    </p>
+  </section>
+
+  <footer slot="footer">
+    <a class="inline-link" href="/">Live Dashboard</a> &middot;{" "}
+    <a class="inline-link" href="/math">The Math</a> &middot;{" "}
+    <a class="inline-link" href="/gpu">GPU Architecture</a> &middot;{" "}
+    <a class="inline-link" href="/blog">Blog</a> &middot;{" "}
+    <a class="inline-link" href="/about">About</a> &middot;{" "}
+    <a class="inline-link" href={AUTHOR.repoUrl} target="_blank" rel="noopener noreferrer">GitHub (MIT)</a>
+  </footer>
+</BaseLayout>
+
+<style>
+  .hero {
+    margin-bottom: 22px;
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 6px;
+  }
+  .hero h1 {
+    margin: 0 0 8px;
+    font-size: 1.9rem;
+    letter-spacing: -0.02em;
+  }
+  .lead {
+    margin: 0;
+    color: var(--muted);
+    max-width: 740px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px 22px;
+    margin-bottom: 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px;
+    font-size: 1.12rem;
+  }
+  .card p, .card li {
+    color: var(--muted);
+    font-size: 0.94rem;
+    line-height: 1.62;
+  }
+  .card strong {
+    color: var(--text);
+  }
+  .card ul {
+    margin: 8px 0 12px 18px;
+    padding: 0;
+  }
+  .card li {
+    margin-bottom: 6px;
+  }
+</style>
