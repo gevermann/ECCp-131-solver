@@ -1,18 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 496" width="960" height="496" role="img" aria-labelledby="costTitle costDesc">
-  <title id="costTitle">Total Cost Crossover: Rented GPUs vs. Custom 5 nm ASIC</title>
-  <desc id="costDesc">Log-scale comparison of total project cost from ECCp-131 to ECCp-160. Rented RTX 5070 Ti GPUs are 264 times cheaper at ECCp-131 ($96.4k vs $25.4M), while a custom 5 nm ASIC crosses over around ECCp-146 and is 14 times cheaper at ECCp-160.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 446" width="960" height="446" role="img" aria-labelledby="costTitle costDesc">
+  <title id="costTitle">The $25 Million Printing Press: Rented GPUs vs. Custom 5 nm Chip</title>
+  <desc id="costDesc">Simplified log-scale cost chart from ECCp-131 to ECCp-160. Rented RTX 5070 Ti GPUs cost $96k at ECCp-131 (~260× cheaper than a $25M custom 5 nm chip), cross over around ECCp-146, and become ~14× more expensive than custom silicon by ECCp-160.</desc>
   <defs>
     <linearGradient id="cBg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0a101b"/>
       <stop offset="100%" stop-color="#070b12"/>
     </linearGradient>
     <linearGradient id="gpuZone" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.09"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02"/>
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01"/>
     </linearGradient>
     <linearGradient id="asicZone" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#34d399" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0.02"/>
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.01"/>
     </linearGradient>
     <filter id="ptGlow" x="-40%" y="-40%" width="180%" height="180%">
       <feGaussianBlur stdDeviation="3" result="blur"/>
@@ -25,110 +25,91 @@
 
   <style>
     .eyebrow { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace; letter-spacing: 1.2px; fill: #38bdf8; text-transform: uppercase; }
-    .title { font: 700 19.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #e6edf7; }
+    .title { font: 700 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #e6edf7; }
     .axis-lbl { font: 600 10.8px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace; fill: #8b9bb4; }
-    .zone-lbl { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace; letter-spacing: 0.6px; text-transform: uppercase; }
-    .pt-val { font: 700 10.8px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace; }
-    .badge-t { font: 700 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #e6edf7; }
-    .badge-s { font: 500 10.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #cbd5e1; }
-    .foot { font: 400 9.8px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .zone-lbl { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace; letter-spacing: 0.7px; text-transform: uppercase; }
+    .pt-val { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace; }
+    .call-h { font: 700 12.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #e6edf7; }
+    .call-s { font: 500 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #cbd5e1; }
+    .leg-txt { font: 600 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; }
+    .foot { font: 400 10px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif; fill: #64748b; }
   </style>
 
-  <!-- Frame -->
-  <rect x="1" y="1" width="958" height="494" rx="14" fill="url(#cBg)" stroke="#223047" stroke-width="1.5"/>
+  <!-- Card frame -->
+  <rect x="1" y="1" width="958" height="444" rx="14" fill="url(#cBg)" stroke="#223047" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="32" y="34" class="eyebrow">Total Project Economics · Log-Scale Cost</text>
-  <text x="32" y="58" class="title">The $25M Printing Press: Rented GPUs vs. Custom 5 nm ASIC</text>
+  <text x="32" y="34" class="eyebrow">Total Project Cost · Log Scale</text>
+  <text x="32" y="59" class="title">The $25M Printing Press: Rented GPUs vs. Custom 5 nm Chip</text>
 
-  <!-- Dedicated Legend Row (cleanly separated from title!) -->
-  <line x1="32" y1="84" x2="58" y2="84" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
-  <circle cx="45" cy="84" r="4" fill="#38bdf8"/>
-  <text x="66" y="88" class="badge-s" style="font-weight:600; fill:#e0f2fe;">Rented GPUs (RTX 5070 Ti · $0.136/hr Vast.ai spot)</text>
+  <!-- Clean plain-English legend -->
+  <line x1="32" y1="83" x2="58" y2="83" stroke="#38bdf8" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="45" cy="83" r="4" fill="#38bdf8"/>
+  <text x="66" y="87" class="leg-txt" fill="#bae6fd">Rented GPUs (RTX 5070 Ti spot)</text>
 
-  <line x1="414" y1="84" x2="440" y2="84" stroke="#34d399" stroke-width="3" stroke-linecap="round"/>
-  <circle cx="427" cy="84" r="4" fill="#34d399"/>
-  <text x="448" y="88" class="badge-s" style="font-weight:600; fill:#d1fae5;">Custom 5 nm DVFS ASIC ($25M NRE + chips + 1.25× PUE power)</text>
+  <line x1="306" y1="83" x2="332" y2="83" stroke="#34d399" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="319" cy="83" r="4" fill="#34d399"/>
+  <text x="340" y="87" class="leg-txt" fill="#a7f3d0">Custom 5 nm Chip ($25M upfront + chips + power)</text>
 
   <!-- Shaded Winner Regions -->
-  <rect x="96.0" y="112.0" width="398.9" height="302.0" fill="url(#gpuZone)"/>
-  <rect x="494.9" y="112.0" width="411.1" height="302.0" fill="url(#asicZone)"/>
+  <rect x="92.0" y="104.0" width="400.3" height="264.0" fill="url(#gpuZone)"/>
+  <rect x="492.3" y="104.0" width="407.7" height="264.0" fill="url(#asicZone)"/>
 
-  <!-- Zone Headers -->
-  <text x="295.4" y="132.0" text-anchor="middle" class="zone-lbl" fill="#38bdf8">GPUs Win (No $25M Mask Tax)</text>
-  <text x="675.8" y="132.0" text-anchor="middle" class="zone-lbl" fill="#34d399">5 nm ASIC Wins (Efficiency Dominates)</text>
+  <!-- Zone Headers (cleanly above the $10B gridline) -->
+  <text x="292.2" y="124.0" text-anchor="middle" class="zone-lbl" fill="#38bdf8">GPUs Win</text>
+  <text x="696.2" y="124.0" text-anchor="middle" class="zone-lbl" fill="#34d399">Custom 5 nm Chip Wins</text>
 
-  <!-- Horizontal Log Gridlines -->
-  <line x1="96.0" y1="386.3" x2="906.0" y2="386.3" stroke="#1e2d44" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="84.0" y="390.3" text-anchor="end" class="axis-lbl">$100k</text>
-  <line x1="96.0" y1="336.0" x2="906.0" y2="336.0" stroke="#1e2d44" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="84.0" y="340.0" text-anchor="end" class="axis-lbl">$1M</text>
-  <line x1="96.0" y1="285.6" x2="906.0" y2="285.6" stroke="#1e2d44" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="84.0" y="289.6" text-anchor="end" class="axis-lbl">$10M</text>
-  <line x1="96.0" y1="235.3" x2="906.0" y2="235.3" stroke="#1e2d44" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="84.0" y="239.3" text-anchor="end" class="axis-lbl">$100M</text>
-  <line x1="96.0" y1="185.0" x2="906.0" y2="185.0" stroke="#1e2d44" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="84.0" y="189.0" text-anchor="end" class="axis-lbl">$1B</text>
-  <line x1="96.0" y1="134.6" x2="906.0" y2="134.6" stroke="#1e2d44" stroke-width="1" stroke-dasharray="3,4"/>
-  <text x="84.0" y="138.6" text-anchor="end" class="axis-lbl">$10B</text>
-  <line x1="96.0" y1="265.6" x2="486.9" y2="265.6" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="5,4"/>
-  <text x="145.4" y="282.6" text-anchor="start" class="axis-lbl" style="fill:#6ee7b7; font-size:10px;">~$25M upfront 5 nm masks + NRE</text>
-  <line x1="494.9" y1="112.0" x2="494.9" y2="414.0" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.8"/>
-  <line x1="133.4" y1="112.0" x2="133.4" y2="414.0" stroke="#1a263a" stroke-width="1"/>
-  <line x1="133.4" y1="414.0" x2="133.4" y2="420.0" stroke="#475569" stroke-width="1.2"/>
-  <text x="133.4" y="436.0" text-anchor="middle" class="axis-lbl" style="fill:#e6edf7; font-weight:700;">ECCp-131</text>
-  <line x1="357.7" y1="112.0" x2="357.7" y2="414.0" stroke="#1a263a" stroke-width="1"/>
-  <line x1="357.7" y1="414.0" x2="357.7" y2="420.0" stroke="#475569" stroke-width="1.2"/>
-  <text x="357.7" y="436.0" text-anchor="middle" class="axis-lbl" style="fill:#8b9bb4; font-weight:600;">ECCp-140</text>
-  <line x1="507.2" y1="112.0" x2="507.2" y2="414.0" stroke="#1a263a" stroke-width="1"/>
-  <line x1="507.2" y1="414.0" x2="507.2" y2="420.0" stroke="#475569" stroke-width="1.2"/>
-  <text x="507.2" y="436.0" text-anchor="middle" class="axis-lbl" style="fill:#e6edf7; font-weight:700;">ECCp-146</text>
-  <line x1="606.9" y1="112.0" x2="606.9" y2="414.0" stroke="#1a263a" stroke-width="1"/>
-  <line x1="606.9" y1="414.0" x2="606.9" y2="420.0" stroke="#475569" stroke-width="1.2"/>
-  <text x="606.9" y="436.0" text-anchor="middle" class="axis-lbl" style="fill:#8b9bb4; font-weight:600;">ECCp-150</text>
-  <line x1="856.2" y1="112.0" x2="856.2" y2="414.0" stroke="#1a263a" stroke-width="1"/>
-  <line x1="856.2" y1="414.0" x2="856.2" y2="420.0" stroke="#475569" stroke-width="1.2"/>
-  <text x="856.2" y="436.0" text-anchor="middle" class="axis-lbl" style="fill:#e6edf7; font-weight:700;">ECCp-160</text>
-  <line x1="96.0" y1="112.0" x2="96.0" y2="414.0" stroke="#334155" stroke-width="1.4"/>
-  <line x1="96.0" y1="414.0" x2="906.0" y2="414.0" stroke="#334155" stroke-width="1.4"/>
-  <text x="26" y="263.0" text-anchor="middle" class="axis-lbl" transform="rotate(-90 26 263.0)">TOTAL COST (USD · LOG SCALE)</text>
-  <polyline points="133.4,387.1 357.7,305.6 507.2,260.1 606.9,229.8 856.2,154.1" fill="none" stroke="#38bdf8" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
-  <polyline points="133.4,265.2 357.7,265.1 507.2,263.8 606.9,259.3 856.2,211.7" fill="none" stroke="#34d399" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
-  <circle cx="133.4" cy="387.1" r="5" fill="#09101a" stroke="#38bdf8" stroke-width="2.5"/>
-  <text x="143.4" y="402.1" text-anchor="start" class="pt-val" fill="#7dd3fc">$96.4k</text>
-  <circle cx="133.4" cy="265.2" r="5" fill="#09101a" stroke="#34d399" stroke-width="2.5"/>
-  <text x="143.4" y="254.2" text-anchor="start" class="pt-val" fill="#6ee7b7">$25.4M</text>
-  <circle cx="357.7" cy="305.6" r="5" fill="#09101a" stroke="#38bdf8" stroke-width="2.5"/>
-  <text x="367.7" y="321.6" text-anchor="start" class="pt-val" fill="#7dd3fc">$4.0M</text>
-  <circle cx="357.7" cy="265.1" r="5" fill="#09101a" stroke="#34d399" stroke-width="2.5"/>
-  <text x="347.7" y="254.1" text-anchor="end" class="pt-val" fill="#6ee7b7">$25.6M</text>
-  <circle cx="507.2" cy="260.1" r="5" fill="#09101a" stroke="#38bdf8" stroke-width="2.5"/>
-  <text x="495.2" y="248.1" text-anchor="end" class="pt-val" fill="#7dd3fc">$32.1M</text>
-  <circle cx="507.2" cy="263.8" r="5" fill="#09101a" stroke="#34d399" stroke-width="2.5"/>
-  <text x="517.2" y="280.8" text-anchor="start" class="pt-val" fill="#6ee7b7">$27.2M</text>
-  <circle cx="606.9" cy="229.8" r="5" fill="#09101a" stroke="#38bdf8" stroke-width="2.5"/>
-  <text x="596.9" y="217.8" text-anchor="end" class="pt-val" fill="#7dd3fc">$128M</text>
-  <circle cx="606.9" cy="259.3" r="5" fill="#09101a" stroke="#34d399" stroke-width="2.5"/>
-  <text x="616.9" y="276.3" text-anchor="start" class="pt-val" fill="#6ee7b7">$33.4M</text>
-  <circle cx="856.2" cy="154.1" r="5" fill="#09101a" stroke="#38bdf8" stroke-width="2.5"/>
-  <text x="842.2" y="158.1" text-anchor="end" class="pt-val" fill="#7dd3fc">$4.11B</text>
-  <circle cx="856.2" cy="211.7" r="5" fill="#09101a" stroke="#34d399" stroke-width="2.5"/>
-  <text x="844.2" y="229.7" text-anchor="end" class="pt-val" fill="#6ee7b7">$294M</text>
-  <line x1="133.4" y1="275.2" x2="133.4" y2="377.1" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="3,3" opacity="0.85"/>
-  <path d="M 133.4 255.2 L 133.4 181.0 L 157.4 181.0" fill="none" stroke="#38bdf8" stroke-width="1.2" opacity="0.8"/>
-  <rect x="157.4" y="158.0" width="186" height="46" rx="8" fill="#0c1c2e" stroke="#38bdf8" stroke-width="1.2"/>
-  <text x="169.4" y="176.0" class="badge-t" style="fill:#7dd3fc;">We Are Here (ECCp-131)</text>
-  <text x="169.4" y="193.0" class="badge-s">GPUs are <tspan style="fill:#e6edf7; font-weight:700;">~264× cheaper</tspan></text>
-  <circle cx="494.9" cy="263.9" r="7.5" fill="#fbbf24" fill-opacity="0.25" stroke="#fbbf24" stroke-width="2" filter="url(#ptGlow)"/>
-  <circle cx="494.9" cy="263.9" r="3" fill="#fbbf24"/>
-  <line x1="494.9" y1="273.9" x2="494.9" y2="319.9" stroke="#fbbf24" stroke-width="1.2"/>
-  <rect x="400.9" y="319.9" width="188" height="44" rx="8" fill="#1c180a" stroke="#fbbf24" stroke-width="1.2"/>
-  <text x="494.9" y="337.9" text-anchor="middle" class="badge-t" style="fill:#fde68a;">Crossover (~146 bits)</text>
-  <text x="494.9" y="353.9" text-anchor="middle" class="badge-s">5 nm ASIC overtakes GPUs</text>
-  <line x1="856.2" y1="164.1" x2="856.2" y2="201.7" stroke="#34d399" stroke-width="1.5" stroke-dasharray="3,3" opacity="0.85"/>
-  <path d="M 856.2 221.7 L 856.2 277.7 L 832.2 277.7" fill="none" stroke="#34d399" stroke-width="1.2" opacity="0.8"/>
-  <rect x="660.2" y="255.7" width="172" height="44" rx="8" fill="#07211a" stroke="#34d399" stroke-width="1.2"/>
-  <text x="746.2" y="273.7" text-anchor="middle" class="badge-t" style="fill:#6ee7b7;">At ECCp-160</text>
-  <text x="746.2" y="289.7" text-anchor="middle" class="badge-s">5 nm ASIC <tspan style="fill:#e6edf7; font-weight:700;">~14× cheaper</tspan></text>
-  <text x="32" y="472" class="foot">Source: hw/asic/perf_model.py · Every +2 bits doubles Pollard rho steps (×32 per +10 bits). 256-bit curves (HTTPS, Bitcoin) lie far off-chart to the right (10¹⁸× harder than ECCp-131).</text>
+  <!-- Clean Horizontal Log Gridlines Only (NO noisy vertical grid!) -->
+  <line x1="92.0" y1="346.9" x2="900.0" y2="346.9" stroke="#1a273b" stroke-width="1"/>
+  <text x="80.0" y="350.9" text-anchor="end" class="axis-lbl">$100k</text>
+  <line x1="92.0" y1="304.6" x2="900.0" y2="304.6" stroke="#1a273b" stroke-width="1"/>
+  <text x="80.0" y="308.6" text-anchor="end" class="axis-lbl">$1M</text>
+  <line x1="92.0" y1="262.4" x2="900.0" y2="262.4" stroke="#1a273b" stroke-width="1"/>
+  <text x="80.0" y="266.4" text-anchor="end" class="axis-lbl">$10M</text>
+  <line x1="92.0" y1="220.2" x2="900.0" y2="220.2" stroke="#1a273b" stroke-width="1"/>
+  <text x="80.0" y="224.2" text-anchor="end" class="axis-lbl">$100M</text>
+  <line x1="92.0" y1="177.9" x2="900.0" y2="177.9" stroke="#1a273b" stroke-width="1"/>
+  <text x="80.0" y="181.9" text-anchor="end" class="axis-lbl">$1B</text>
+  <line x1="92.0" y1="135.7" x2="900.0" y2="135.7" stroke="#1a273b" stroke-width="1"/>
+  <text x="80.0" y="139.7" text-anchor="end" class="axis-lbl">$10B</text>
+  <line x1="492.3" y1="104.0" x2="492.3" y2="368.0" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5,5" opacity="0.75"/>
+  <line x1="129.5" y1="368.0" x2="129.5" y2="374.0" stroke="#475569" stroke-width="1.2"/>
+  <text x="129.5" y="390.0" text-anchor="middle" class="axis-lbl" style="fill:#e6edf7; font-weight:700;">ECCp-131</text>
+  <line x1="354.7" y1="368.0" x2="354.7" y2="374.0" stroke="#475569" stroke-width="1.2"/>
+  <text x="354.7" y="390.0" text-anchor="middle" class="axis-lbl" style="fill:#64748b; font-weight:500;">140-bit</text>
+  <line x1="504.8" y1="368.0" x2="504.8" y2="374.0" stroke="#475569" stroke-width="1.2"/>
+  <text x="504.8" y="390.0" text-anchor="middle" class="axis-lbl" style="fill:#e6edf7; font-weight:700;">ECCp-146</text>
+  <line x1="604.8" y1="368.0" x2="604.8" y2="374.0" stroke="#475569" stroke-width="1.2"/>
+  <text x="604.8" y="390.0" text-anchor="middle" class="axis-lbl" style="fill:#64748b; font-weight:500;">150-bit</text>
+  <line x1="855.0" y1="368.0" x2="855.0" y2="374.0" stroke="#475569" stroke-width="1.2"/>
+  <text x="855.0" y="390.0" text-anchor="middle" class="axis-lbl" style="fill:#e6edf7; font-weight:700;">ECCp-160</text>
+  <line x1="92.0" y1="104.0" x2="92.0" y2="368.0" stroke="#334155" stroke-width="1.4"/>
+  <line x1="92.0" y1="368.0" x2="900.0" y2="368.0" stroke="#334155" stroke-width="1.4"/>
+  <text x="26" y="236.0" text-anchor="middle" class="axis-lbl" transform="rotate(-90 26 236.0)">TOTAL COST (USD)</text>
+  <polyline points="129.5,347.6 354.7,279.1 504.8,241.0 604.8,215.6 855.0,152.0" fill="none" stroke="#38bdf8" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <polyline points="129.5,245.3 354.7,245.2 504.8,244.1 604.8,240.3 855.0,200.4" fill="none" stroke="#34d399" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <text x="309.6" y="234.3" text-anchor="middle" class="call-s" style="fill:#6ee7b7; font-weight:600;">~$25M upfront design &amp; mask wall</text>
+  <line x1="129.5" y1="255.3" x2="129.5" y2="337.6" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="3,3" opacity="0.85"/>
+  <circle cx="129.5" cy="245.3" r="5.5" fill="#09101a" stroke="#34d399" stroke-width="2.6"/>
+  <text x="140.5" y="235.3" class="pt-val" fill="#6ee7b7">$25.4M</text>
+  <circle cx="129.5" cy="347.6" r="5.5" fill="#09101a" stroke="#38bdf8" stroke-width="2.6"/>
+  <text x="141.5" y="352.6" class="pt-val" fill="#7dd3fc">$96k</text>
+  <line x1="132.5" y1="268.4" x2="151.5" y2="268.4" stroke="#38bdf8" stroke-width="1.4"/>
+  <text x="157.5" y="266.4" class="call-h" style="fill:#7dd3fc;">We are here (ECCp-131)</text>
+  <text x="157.5" y="284.4" class="call-s">GPUs are <tspan style="fill:#e6edf7; font-weight:700;">~260× cheaper</tspan></text>
+  <circle cx="492.3" cy="244.2" r="8" fill="#fbbf24" fill-opacity="0.22" stroke="#fbbf24" stroke-width="2.2" filter="url(#ptGlow)"/>
+  <circle cx="492.3" cy="244.2" r="3.2" fill="#fbbf24"/>
+  <rect x="394.3" y="286.2" width="196" height="44" rx="8" fill="#19150a" stroke="#fbbf24" stroke-opacity="0.85" stroke-width="1.2"/>
+  <line x1="492.3" y1="254.2" x2="492.3" y2="286.2" stroke="#fbbf24" stroke-width="1.3"/>
+  <text x="492.3" y="304.2" text-anchor="middle" class="call-h" style="fill:#fde68a; font-size:12px;">Crossover (~146 bits)</text>
+  <text x="492.3" y="320.2" text-anchor="middle" class="call-s" style="font-size:10.5px;">Custom 5 nm chip takes over</text>
+  <line x1="855.0" y1="162.0" x2="855.0" y2="190.4" stroke="#34d399" stroke-width="1.8" stroke-dasharray="3,3" opacity="0.85"/>
+  <circle cx="855.0" cy="152.0" r="5.5" fill="#09101a" stroke="#38bdf8" stroke-width="2.6"/>
+  <text x="867.0" y="156.0" text-anchor="start" class="pt-val" fill="#7dd3fc">$4.1B</text>
+  <circle cx="855.0" cy="200.4" r="5.5" fill="#09101a" stroke="#34d399" stroke-width="2.6"/>
+  <text x="867.0" y="204.4" text-anchor="start" class="pt-val" fill="#6ee7b7">$294M</text>
+  <path d="M 855.0 210.4 L 855.0 260.4 L 837.0 260.4" fill="none" stroke="#34d399" stroke-width="1.3" opacity="0.85"/>
+  <text x="831.0" y="256.4" text-anchor="end" class="call-h" style="fill:#6ee7b7;">At ECCp-160</text>
+  <text x="831.0" y="274.4" text-anchor="end" class="call-s">Custom chip <tspan style="fill:#e6edf7; font-weight:700;">~14× cheaper</tspan></text>
+  <text x="32" y="424" class="foot">Every +2 bits doubles the work (×32 per +10 bits). 255–256-bit curves (HTTPS, Signal, Bitcoin) are ~2–9 × 10¹⁸× harder — far off-chart to the right.</text>
 </svg>
