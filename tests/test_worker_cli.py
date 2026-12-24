@@ -1305,6 +1305,7 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
                 self.rc = None
                 self.waited = False
                 self.killed = False
+                self.signaled = False
                 self.stdin = _FakeStdin(self._mark_stopping)
 
             def _mark_stopping(self):
@@ -1318,6 +1319,12 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
                 self.waited = True
                 self.rc = 0
                 return 0
+
+            def send_signal(self, _sig):
+                self.signaled = True
+
+            def terminate(self):
+                self.signaled = True
 
             def kill(self):
                 self.killed = True
@@ -1383,6 +1390,7 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
                 for c in spawned:
                     self.assertTrue(c.waited)
                     self.assertFalse(c.killed)
+                    self.assertFalse(c.signaled)
                     self.assertTrue(c.stdin.closed)
                     self.assertEqual(c.stdin.writes, [b'{"cmd":"stop"}\n'])
         except Exception:
@@ -1699,7 +1707,7 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
 
     def test_multi_gpu_rapid_crash_limit_and_no_duplicate_exit78_error_event(self):
         class _ImmediateExitChild:
-            def __init__(self, exit_code: int):
+            def __init__(self, exit_code: int | None):
                 self._rc = exit_code
                 self.stdin = None
 
@@ -1709,11 +1717,14 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
             def wait(self, timeout=None):
                 return self._rc
 
+            def send_signal(self, _sig):
+                self._rc = 0
+
             def terminate(self):
-                pass
+                self._rc = 0
 
             def kill(self):
-                pass
+                self._rc = -9
 
         with tempfile.TemporaryDirectory() as td:
             def _make_args():
