@@ -1,0 +1,101 @@
+/* Standard-cell Gate Equivalent (GE) Liberty model (1.0 GE = 1 NAND2).
+ * Used with Yosys dfflibmap + abc + stat -liberty for exact IACR-standard kGE extraction.
+ */
+library(cmos_ge) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit(1, pf);
+
+  cell(INV) {
+    area : 0.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "A'"; }
+  }
+  cell(BUF) {
+    area : 1.0;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "A"; }
+  }
+  cell(NAND2) {
+    area : 1.0;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "(A * B)'"; }
+  }
+  cell(NOR2) {
+    area : 1.0;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "(A + B)'"; }
+  }
+  cell(AND2) {
+    area : 1.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "(A * B)"; }
+  }
+  cell(OR2) {
+    area : 1.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "(A + B)"; }
+  }
+  cell(XOR2) {
+    area : 2.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "(A ^ B)"; }
+  }
+  cell(XNOR2) {
+    area : 2.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "(A ^ B)'"; }
+  }
+  cell(AOI21) {
+    area : 1.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(C) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "((A * B) + C)'"; }
+  }
+  cell(OAI21) {
+    area : 1.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(C) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "((A + B) * C)'"; }
+  }
+  cell(MUX2) {
+    area : 2.5;
+    pin(A) { direction : input; capacitance : 1.0; }
+    pin(B) { direction : input; capacitance : 1.0; }
+    pin(S) { direction : input; capacitance : 1.0; }
+    pin(Y) { direction : output; function : "((A * S') + (B * S))"; }
+  }
+  cell(DFF) {
+    area : 4.5;
+    ff(IQ, IQN) { clocked_on : C; next_state : D; }
+    pin(C) { direction : input; clock : true; }
+    pin(D) { direction : input; }
+    pin(Q) { direction : output; function : "IQ"; }
+  }
+  cell(DFFR) {
+    area : 5.0;
+    ff(IQ, IQN) { clocked_on : C; next_state : D; clear : "RN'"; }
+    pin(C)  { direction : input; clock : true; }
+    pin(RN) { direction : input; }
+    pin(D)  { direction : input; }
+    pin(Q)  { direction : output; function : "IQ"; }
+  }
+  cell(DFFS) {
+    area : 5.0;
+    ff(IQ, IQN) { clocked_on : C; next_state : D; preset : "SN'"; }
+    pin(C)  { direction : input; clock : true; }
+    pin(SN) { direction : input; }
+    pin(D)  { direction : input; }
+    pin(Q)  { direction : output; function : "IQ"; }
+  }
+}

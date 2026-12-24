@@ -1,0 +1,113 @@
+/* ASAP7 7.5-track FinFET (asap7sc7p5t) area-only calibrated proxy library.
+ *
+ * Calibrated to published ASAP7 7.5-track CPP site multiples (1 site = 0.054 um x 0.270 um = 0.01458 um^2):
+ *   INV       :  3 sites = 0.04374 um^2
+ *   BUF/NAND2/NOR2: 4 sites = 0.05832 um^2
+ *   AND2/OR2/AOI21/OAI21: 5 sites = 0.07290 um^2
+ *   MUX2      :  8 sites = 0.11664 um^2
+ *   XOR2/XNOR2:  9 sites = 0.13122 um^2
+ *   DFF (Q)   : 20 sites = 0.29160 um^2
+ *   DFFR/DFFS : 24 sites = 0.34992 um^2
+ *
+ * NOTE: Area-only proxy library (non-inverting Q flops to avoid QN-only inverter bloat,
+ * zero timing arcs). NOT a drop-in PDK timing library; real ASAP7 P&R/STA uses the full
+ * official asap7sc7p5t PDK libraries via OpenROAD-flow-scripts (hw/asic/asap7_7nm/config.mk).
+ */
+library(asap7_7p5t_area_proxy) {
+  delay_model : table_lookup;
+  time_unit : "1ps";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit(1, ff);
+
+  cell(ASAP7_PROXY_INV) {
+    area : 0.04374;
+    pin(A) { direction : input; capacitance : 0.5; }
+    pin(Y) { direction : output; function : "A'"; }
+  }
+  cell(ASAP7_PROXY_BUF) {
+    area : 0.05832;
+    pin(A) { direction : input; capacitance : 0.5; }
+    pin(Y) { direction : output; function : "A"; }
+  }
+  cell(ASAP7_PROXY_NAND2) {
+    area : 0.05832;
+    pin(A) { direction : input; capacitance : 0.6; }
+    pin(B) { direction : input; capacitance : 0.6; }
+    pin(Y) { direction : output; function : "(A * B)'"; }
+  }
+  cell(ASAP7_PROXY_NOR2) {
+    area : 0.05832;
+    pin(A) { direction : input; capacitance : 0.6; }
+    pin(B) { direction : input; capacitance : 0.6; }
+    pin(Y) { direction : output; function : "(A + B)'"; }
+  }
+  cell(ASAP7_PROXY_AND2) {
+    area : 0.07290;
+    pin(A) { direction : input; capacitance : 0.6; }
+    pin(B) { direction : input; capacitance : 0.6; }
+    pin(Y) { direction : output; function : "(A * B)"; }
+  }
+  cell(ASAP7_PROXY_OR2) {
+    area : 0.07290;
+    pin(A) { direction : input; capacitance : 0.6; }
+    pin(B) { direction : input; capacitance : 0.6; }
+    pin(Y) { direction : output; function : "(A + B)"; }
+  }
+  cell(ASAP7_PROXY_XOR2) {
+    area : 0.13122;
+    pin(A) { direction : input; capacitance : 0.8; }
+    pin(B) { direction : input; capacitance : 0.8; }
+    pin(Y) { direction : output; function : "(A ^ B)"; }
+  }
+  cell(ASAP7_PROXY_XNOR2) {
+    area : 0.13122;
+    pin(A) { direction : input; capacitance : 0.8; }
+    pin(B) { direction : input; capacitance : 0.8; }
+    pin(Y) { direction : output; function : "(A ^ B)'"; }
+  }
+  cell(ASAP7_PROXY_AOI21) {
+    area : 0.07290;
+    pin(A1) { direction : input; capacitance : 0.6; }
+    pin(A2) { direction : input; capacitance : 0.6; }
+    pin(B)  { direction : input; capacitance : 0.6; }
+    pin(Y)  { direction : output; function : "((A1 * A2) + B)'"; }
+  }
+  cell(ASAP7_PROXY_OAI21) {
+    area : 0.07290;
+    pin(A1) { direction : input; capacitance : 0.6; }
+    pin(A2) { direction : input; capacitance : 0.6; }
+    pin(B)  { direction : input; capacitance : 0.6; }
+    pin(Y)  { direction : output; function : "((A1 + A2) * B)'"; }
+  }
+  cell(ASAP7_PROXY_MUX2) {
+    area : 0.11664;
+    pin(A) { direction : input; capacitance : 0.6; }
+    pin(B) { direction : input; capacitance : 0.6; }
+    pin(S) { direction : input; capacitance : 0.8; }
+    pin(Y) { direction : output; function : "((A * S') + (B * S))"; }
+  }
+  cell(ASAP7_PROXY_DFF) {
+    area : 0.29160;
+    ff(IQ, IQN) { clocked_on : CLK; next_state : D; }
+    pin(CLK) { direction : input; clock : true; }
+    pin(D)   { direction : input; }
+    pin(Q)   { direction : output; function : "IQ"; }
+  }
+  cell(ASAP7_PROXY_DFFR) {
+    area : 0.34992;
+    ff(IQ, IQN) { clocked_on : CLK; next_state : D; clear : "RESET_N'"; }
+    pin(CLK)     { direction : input; clock : true; }
+    pin(RESET_N) { direction : input; }
+    pin(D)       { direction : input; }
+    pin(Q)       { direction : output; function : "IQ"; }
+  }
+  cell(ASAP7_PROXY_DFFS) {
+    area : 0.34992;
+    ff(IQ, IQN) { clocked_on : CLK; next_state : D; preset : "SET_N'"; }
+    pin(CLK)   { direction : input; clock : true; }
+    pin(SET_N) { direction : input; }
+    pin(D)     { direction : input; }
+    pin(Q)     { direction : output; function : "IQ"; }
+  }
+}

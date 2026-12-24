@@ -328,6 +328,39 @@ a.inline-link:hover { text-decoration: underline; }
   margin: 24px 0;
 }
 
+.prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 18px 0;
+  font-size: 0.88rem;
+  display: block;
+  overflow-x: auto;
+}
+
+.prose th,
+.prose td {
+  text-align: left;
+  padding: 9px 12px;
+  border-bottom: 1px solid rgba(34, 48, 71, 0.75);
+  white-space: nowrap;
+}
+
+.prose th {
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.prose td {
+  color: var(--muted);
+}
+
+.prose td strong {
+  color: var(--text);
+}
+
 footer {
   margin-top: 28px;
   padding-top: 18px;

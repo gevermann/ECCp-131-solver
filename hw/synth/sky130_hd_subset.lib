@@ -1,0 +1,111 @@
+/* SkyWater SKY130 High-Density (sky130_fd_sc_hd) area-only calibrated subset.
+ *
+ * Exact published sky130_fd_sc_hd site multiples (1 site = 0.46 um x 2.72 um = 1.2512 um^2):
+ *   inv_1 / buf_1 / nand2_1 / nor2_1 : 3 sites = 3.7536 um^2
+ *   and2_1 / or2_1 / a21oi_1 / o21ai_1: 4-5 sites (a21oi/o21ai = 4 sites = 5.0048, and2/or2 = 5 sites = 6.2560)
+ *   xor2_1 / xnor2_1                 : 7 sites = 8.7584 um^2
+ *   mux2_1                           : 9 sites = 11.2608 um^2
+ *   dfxtp_1                          : 16 sites = 20.0192 um^2
+ *   dfrtp_1 / dfstp_1                : 20 sites = 25.0240 um^2
+ *
+ * NOTE: Area-only subset (no timing arcs, no FA/HA/multi-input cells). Used for Yosys
+ * post-synthesis area telemetry; full STA/P&R runs against the complete sky130A PDK in LibreLane.
+ */
+library(sky130_fd_sc_hd_area_subset) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  capacitive_load_unit(1, pf);
+
+  cell(sky130_fd_sc_hd__inv_1) {
+    area : 3.7536;
+    pin(A) { direction : input; capacitance : 0.003; }
+    pin(Y) { direction : output; function : "A'"; }
+  }
+  cell(sky130_fd_sc_hd__buf_1) {
+    area : 3.7536;
+    pin(A) { direction : input; capacitance : 0.003; }
+    pin(X) { direction : output; function : "A"; }
+  }
+  cell(sky130_fd_sc_hd__nand2_1) {
+    area : 3.7536;
+    pin(A) { direction : input; capacitance : 0.003; }
+    pin(B) { direction : input; capacitance : 0.003; }
+    pin(Y) { direction : output; function : "(A * B)'"; }
+  }
+  cell(sky130_fd_sc_hd__nor2_1) {
+    area : 3.7536;
+    pin(A) { direction : input; capacitance : 0.003; }
+    pin(B) { direction : input; capacitance : 0.003; }
+    pin(Y) { direction : output; function : "(A + B)'"; }
+  }
+  cell(sky130_fd_sc_hd__and2_1) {
+    area : 6.2560;
+    pin(A) { direction : input; capacitance : 0.003; }
+    pin(B) { direction : input; capacitance : 0.003; }
+    pin(X) { direction : output; function : "(A * B)"; }
+  }
+  cell(sky130_fd_sc_hd__or2_1) {
+    area : 6.2560;
+    pin(A) { direction : input; capacitance : 0.003; }
+    pin(B) { direction : input; capacitance : 0.003; }
+    pin(X) { direction : output; function : "(A + B)"; }
+  }
+  cell(sky130_fd_sc_hd__xor2_1) {
+    area : 8.7584;
+    pin(A) { direction : input; capacitance : 0.004; }
+    pin(B) { direction : input; capacitance : 0.004; }
+    pin(X) { direction : output; function : "(A ^ B)"; }
+  }
+  cell(sky130_fd_sc_hd__xnor2_1) {
+    area : 8.7584;
+    pin(A) { direction : input; capacitance : 0.004; }
+    pin(B) { direction : input; capacitance : 0.004; }
+    pin(Y) { direction : output; function : "(A ^ B)'"; }
+  }
+  cell(sky130_fd_sc_hd__a21oi_1) {
+    area : 5.0048;
+    pin(A1) { direction : input; capacitance : 0.003; }
+    pin(A2) { direction : input; capacitance : 0.003; }
+    pin(B1) { direction : input; capacitance : 0.003; }
+    pin(Y)  { direction : output; function : "((A1 * A2) + B1)'"; }
+  }
+  cell(sky130_fd_sc_hd__o21ai_1) {
+    area : 5.0048;
+    pin(A1) { direction : input; capacitance : 0.003; }
+    pin(A2) { direction : input; capacitance : 0.003; }
+    pin(B1) { direction : input; capacitance : 0.003; }
+    pin(Y)  { direction : output; function : "((A1 + A2) * B1)'"; }
+  }
+  cell(sky130_fd_sc_hd__mux2_1) {
+    area : 11.2608;
+    pin(A0) { direction : input; capacitance : 0.003; }
+    pin(A1) { direction : input; capacitance : 0.003; }
+    pin(S)  { direction : input; capacitance : 0.004; }
+    pin(X)  { direction : output; function : "((A0 * S') + (A1 * S))"; }
+  }
+  cell(sky130_fd_sc_hd__dfxtp_1) {
+    area : 20.0192;
+    ff(IQ, IQN) { clocked_on : CLK; next_state : D; }
+    pin(CLK) { direction : input; clock : true; }
+    pin(D)   { direction : input; }
+    pin(Q)   { direction : output; function : "IQ"; }
+  }
+  cell(sky130_fd_sc_hd__dfrtp_1) {
+    area : 25.0240;
+    ff(IQ, IQN) { clocked_on : CLK; next_state : D; clear : "RESET_B'"; }
+    pin(CLK)     { direction : input; clock : true; }
+    pin(RESET_B) { direction : input; }
+    pin(D)       { direction : input; }
+    pin(Q)       { direction : output; function : "IQ"; }
+  }
+  cell(sky130_fd_sc_hd__dfstp_1) {
+    area : 25.0240;
+    ff(IQ, IQN) { clocked_on : CLK; next_state : D; preset : "SET_B'"; }
+    pin(CLK)   { direction : input; clock : true; }
+    pin(SET_B) { direction : input; }
+    pin(D)     { direction : input; }
+    pin(Q)     { direction : output; function : "IQ"; }
+  }
+}
