@@ -12,8 +12,11 @@ const blog = defineCollection({
     eyebrow: z.string().default('Engineering Notes'),
     tags: z.array(z.string()).default([]),
     draft: z.boolean().default(false),
+    seoTitle: z.string().max(65).optional(),
     ogTitle: z.string().optional(),
     ogDescription: z.string().optional(),
+    ogImage: z.string().optional(),
+    ogImageAlt: z.string().optional(),
   }),
 });
 

@@ -58,7 +58,21 @@ export function isoDateOnly(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
+export function countMarkdownWords(markdownBody: string | undefined): number {
+  const cleaned = (markdownBody ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\|[-:\s|]+\|/g, ' ')
+    .replace(/[|*_`#>~]/g, ' ');
+  return cleaned
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => /[A-Za-z0-9]/.test(tok)).length;
+}
+
 export function estimateReadingMinutes(markdownBody: string | undefined): number {
-  const words = (markdownBody ?? '').trim().split(/\s+/).filter(Boolean).length;
+  const words = countMarkdownWords(markdownBody);
   return Math.max(1, Math.round(words / 220));
 }

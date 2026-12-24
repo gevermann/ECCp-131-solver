@@ -3,6 +3,7 @@ import BaseLayout from './BaseLayout.astro';
 import {
   AUTHOR,
   OG_IMAGE,
+  OG_IMAGE_ALT,
   PERSON_LD,
   SITE_NAME,
   SITE_URL,
@@ -13,66 +14,136 @@ import {
 export interface Props {
   slug: string;
   title: string;
+  seoTitle?: string;
   description: string;
   pubDate: Date;
   updatedDate?: Date;
   eyebrow: string;
   tags: string[];
   readingMinutes: number;
+  wordCount: number;
   ogTitle?: string;
   ogDescription?: string;
+  ogImage?: string;
+  ogImageAlt?: string;
 }
 
 const {
   slug,
   title,
+  seoTitle,
   description,
   pubDate,
   updatedDate,
   eyebrow,
   tags,
   readingMinutes,
+  wordCount,
   ogTitle,
   ogDescription,
+  ogImage,
+  ogImageAlt,
 } = Astro.props;
 
 const canonicalPath = `/blog/${slug}`;
 const canonicalUrl = `${SITE_URL}${canonicalPath}`;
+const resolvedImage = ogImage
+  ? ogImage.startsWith('http')
+    ? ogImage
+    : `${SITE_URL}${ogImage.startsWith('/') ? ogImage : `/${ogImage}`}`
+  : OG_IMAGE;
+const resolvedImageAlt = ogImageAlt ?? OG_IMAGE_ALT;
+const publishedIso = isoDateOnly(pubDate);
+const modifiedIso = isoDateOnly(updatedDate ?? pubDate);
 
-const blogPostingLd = {
+const graphLd = {
   '@context': 'https://schema.org',
-  '@type': 'BlogPosting',
-  headline: title,
-  description,
-  url: canonicalUrl,
-  mainEntityOfPage: {
-    '@type': 'WebPage',
-    '@id': canonicalUrl,
-  },
-  image: OG_IMAGE,
-  datePublished: isoDateOnly(pubDate),
-  dateModified: isoDateOnly(updatedDate ?? pubDate),
-  keywords: tags.join(', '),
-  author: PERSON_LD,
-  publisher: {
-    '@type': 'Organization',
-    name: SITE_NAME,
-    url: `${SITE_URL}/`,
-  },
+  '@graph': [
+    {
+      '@type': 'BlogPosting',
+      '@id': `${canonicalUrl}#article`,
+      headline: title,
+      description,
+      url: canonicalUrl,
+      mainEntityOfPage: {
+        '@type': 'WebPage',
+        '@id': canonicalUrl,
+      },
+      image: {
+        '@type': 'ImageObject',
+        url: resolvedImage,
+        width: 1200,
+        height: 630,
+      },
+      datePublished: publishedIso,
+      dateModified: modifiedIso,
+      inLanguage: 'en-US',
+      articleSection: eyebrow,
+      wordCount,
+      timeRequired: `PT${readingMinutes}M`,
+      isAccessibleForFree: true,
+      keywords: tags.join(', '),
+      author: PERSON_LD,
+      publisher: {
+        '@type': 'Organization',
+        name: SITE_NAME,
+        url: `${SITE_URL}/`,
+        logo: {
+          '@type': 'ImageObject',
+          url: `${SITE_URL}/favicon-96x96.png`,
+          width: 96,
+          height: 96,
+        },
+      },
+    },
+    {
+      '@type': 'BreadcrumbList',
+      '@id': `${canonicalUrl}#breadcrumb`,
+      itemListElement: [
+        {
+          '@type': 'ListItem',
+          position: 1,
+          name: 'Home',
+          item: `${SITE_URL}/`,
+        },
+        {
+          '@type': 'ListItem',
+          position: 2,
+          name: 'Blog',
+          item: `${SITE_URL}/blog`,
+        },
+        {
+          '@type': 'ListItem',
+          position: 3,
+          name: title,
+          item: canonicalUrl,
+        },
+      ],
+    },
+  ],
 };
 ---
 
 <BaseLayout
-  title={`${title} — ${SITE_NAME} Blog`}
+  title={seoTitle ?? `${title} — ${SITE_NAME} Blog`}
   description={description}
   canonicalPath={canonicalPath}
   activeNav="blog"
   ogType="article"
   ogTitle={ogTitle ?? title}
   ogDescription={ogDescription ?? description}
-  jsonLd={blogPostingLd}
+  ogImage={resolvedImage}
+  ogImageAlt={resolvedImageAlt}
+  jsonLd={graphLd}
   maxWidth="920px"
 >
+  <Fragment slot="head">
+    <meta property="article:published_time" content={`${publishedIso}T00:00:00Z`} />
+    <meta property="article:modified_time" content={`${modifiedIso}T00:00:00Z`} />
+    <meta property="article:author" content={AUTHOR.aboutUrl} />
+    <meta property="article:section" content={eyebrow} />
+    {tags.map((tag) => <meta property="article:tag" content={tag} />)}
+  </Fragment>
   <article>
     <header class="hero post-header">
       <div class="eyebrow">{eyebrow}</div>
