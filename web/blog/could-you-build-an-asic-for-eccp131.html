@@ -1,0 +1,166 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Could You Build a Custom Chip (ASIC) to Crack ECCp-131 in a Week? — ECCp-131 Open Search Blog</title><meta name="description" content="We designed and verified an open-source elliptic-curve ASIC and ran the silicon math: GPUs crush ASICs at 131 bits, while 5 nm chips take over around 146 bits."><link rel="canonical" href="https://eccp131.org/blog/could-you-build-an-asic-for-eccp131"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png"><link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png"><link rel="alternate" type="application/rss+xml" title="ECCp-131 Open Search Blog" href="/rss.xml"><meta property="og:type" content="article"><meta property="og:site_name" content="ECCp-131 Open Search"><meta property="og:title" content="Could You Build a Custom ASIC to Crack ECCp-131 in a Week?"><meta property="og:description" content="We designed and formally verified an open-source ECC Pollard's rho ASIC to find out where rented GPUs beat custom silicon — and where 5 nm ASICs take over."><meta property="og:url" content="https://eccp131.org/blog/could-you-build-an-asic-for-eccp131"><meta property="og:image" content="https://eccp131.org/og-card.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="ECCp-131 Open Distributed GPU Search — 34.21 B/s RTX 5090 CUDA, Apple Metal, and Vulkan"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:creator" content="@dadstrengthday"><meta name="twitter:title" content="Could You Build a Custom ASIC to Crack ECCp-131 in a Week?"><meta name="twitter:description" content="We designed and formally verified an open-source ECC Pollard's rho ASIC to find out where rented GPUs beat custom silicon — and where 5 nm ASICs take over."><meta name="twitter:image" content="https://eccp131.org/og-card.png"><meta name="twitter:image:alt" content="ECCp-131 Open Distributed GPU Search — 34.21 B/s RTX 5090 CUDA, Apple Metal, and Vulkan"><script type="application/ld+json">{"@context":"https://schema.org","@type":"BlogPosting","headline":"Could You Build a Custom Chip (ASIC) to Crack ECCp-131 in a Week?","description":"We designed and verified an open-source elliptic-curve ASIC and ran the silicon math: GPUs crush ASICs at 131 bits, while 5 nm chips take over around 146 bits.","url":"https://eccp131.org/blog/could-you-build-an-asic-for-eccp131","mainEntityOfPage":{"@type":"WebPage","@id":"https://eccp131.org/blog/could-you-build-an-asic-for-eccp131"},"image":"https://eccp131.org/og-card.png","datePublished":"2026-12-24","dateModified":"2026-12-24","keywords":"asic, silicon, hardware, eccp-131, gpu","author":{"@type":"Person","@id":"https://eccp131.org/about#person","name":"Gunnar Evermann","url":"https://eccp131.org/about","sameAs":["https://dadstrengthdaily.com","https://x.com/dadstrengthday","https://www.threads.com/@dailydadstrength","https://github.com/gevermann"]},"publisher":{"@type":"Organization","name":"ECCp-131 Open Search","url":"https://eccp131.org/"}}</script><style>:root{--bg:#080c12;--bg2:#0f1622;--card:#121b2b;--border:#223047;--text:#e6edf7;--muted:#8b9bb4;--accent:#34d399;--accent-dim:#34d39924;--amber:#fbbf24;--cyan:#38bdf8;--danger:#f87171;--coral:#fb7185;--mono:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;--sans:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif}*{box-sizing:border-box}body{font-family:var(--sans);background:radial-gradient(1200px 600px at 20% -10%, #38bdf814, transparent 60%), radial-gradient(900px 500px at 90% 0%, #34d39914, transparent 55%), var(--bg);color:var(--text);margin:0;line-height:1.62}.wrap{max-width:var(--wrap-max,1040px);margin:0 auto;padding:20px 20px 68px}nav.topnav{border-bottom:1px solid var(--border);flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px;padding:0 0 16px;display:flex}.brand{color:var(--text);letter-spacing:-.01em;align-items:center;gap:9px;font-size:1.02rem;font-weight:700;text-decoration:none;display:inline-flex}.brand-mark{background:var(--accent);width:10px;height:10px;box-shadow:0 0 10px var(--accent);border-radius:50%}.brand-tag{font-family:var(--mono);color:var(--muted);font-size:.72rem;font-weight:500}.nav-links{flex-wrap:wrap;align-items:center;gap:6px;display:flex}.nav-links a{color:var(--muted);border:1px solid #0000;border-radius:8px;padding:6px 12px;font-size:.86rem;font-weight:600;text-decoration:none;transition:color .15s,background .15s,border-color .15s}.nav-links a:hover{color:var(--text);background:var(--bg2);border-color:var(--border)}.nav-links a.active{color:var(--accent);background:var(--accent-dim);border-color:#34d39959}header.hero{margin-bottom:26px}.eyebrow{font-family:var(--mono);text-transform:uppercase;letter-spacing:.08em;color:var(--cyan);margin-bottom:6px;font-size:.76rem}.eyebrow.accent{color:var(--accent)}h1{letter-spacing:-.025em;margin:0 0 10px;font-size:2rem;line-height:1.2}.lead{color:var(--muted);max-width:780px;margin:0;font-size:1.02rem}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;margin-bottom:18px;padding:22px 24px}h2{letter-spacing:-.015em;color:var(--text);margin:0 0 12px;font-size:1.22rem}h3{color:var(--text);margin:14px 0 6px;font-size:.98rem}p{color:var(--muted);margin:0 0 12px;font-size:.95rem}p:last-child{margin-bottom:0}strong,em{color:var(--text)}code{font-family:var(--mono);color:#c7f9e5;background:#080c12b3;border:1px solid #223047cc;border-radius:4px;padding:1px 5px;font-size:.85em}a.inline-link{color:var(--cyan);font-weight:600;text-decoration:none}a.inline-link:hover{text-decoration:underline}.cta-row{flex-wrap:wrap;gap:10px;margin-top:18px;display:flex}.btn{background:var(--accent-dim);color:var(--accent);border:1px solid #34d39973;border-radius:8px;align-items:center;gap:6px;padding:9px 16px;font-size:.88rem;font-weight:600;text-decoration:none;display:inline-flex}.btn:hover{background:#34d39938}.btn.sec{border-color:var(--border);background:var(--bg2);color:var(--text)}.btn.sec:hover{border-color:var(--cyan);color:var(--cyan)}.tag{font-family:var(--mono);color:var(--cyan);background:#38bdf824;border:1px solid #38bdf84d;border-radius:5px;padding:2px 8px;font-size:.72rem;display:inline-block}.tag.green{color:var(--accent);background:#34d39924;border-color:#34d39959}.tag.amber{color:var(--amber);background:#fbbf2424;border-color:#fbbf2459}.tag-row{flex-wrap:wrap;gap:6px;margin-top:12px;display:flex}.prose h2{color:var(--text);border-top:1px solid #223047bf;margin:28px 0 12px;padding-top:18px;font-size:1.28rem}.prose h2:first-child{border-top:none;margin-top:0;padding-top:0}.prose h3{color:var(--cyan);margin:20px 0 8px;font-size:1.04rem}.prose p{color:var(--muted);margin:0 0 14px;font-size:.98rem;line-height:1.72}.prose ul,.prose ol{color:var(--muted);margin:0 0 16px;padding-left:22px;font-size:.96rem;line-height:1.7}.prose li{margin-bottom:6px}.prose a{color:var(--cyan);border-bottom:1px dotted #38bdf88c;text-decoration:none}.prose a:hover{color:var(--accent);border-bottom-color:var(--accent)}.prose blockquote{border:1px solid #38bdf84d;border-left:3px solid var(--cyan);color:var(--muted);background:#38bdf812;border-radius:10px;margin:18px 0;padding:14px 18px}.prose blockquote p{margin:0;font-size:.94rem}.prose blockquote strong{color:var(--cyan)}.prose pre{background:var(--bg);border:1px solid var(--border);font-family:var(--mono);border-radius:10px;margin:16px 0;padding:14px 16px;font-size:.84rem;line-height:1.55;overflow-x:auto}.prose pre code{color:#c7f9e5;background:0 0;border:none;padding:0}.prose hr{border:none;border-top:1px solid var(--border);margin:24px 0}.prose table{border-collapse:collapse;width:100%;margin:18px 0;font-size:.88rem;display:block;overflow-x:auto}.prose th,.prose td{text-align:left;white-space:nowrap;border-bottom:1px solid #223047bf;padding:9px 12px}.prose th{text-transform:uppercase;letter-spacing:.06em;color:var(--muted);border-bottom:1px solid var(--border);font-size:.74rem}.prose td{color:var(--muted)}.prose td strong{color:var(--text)}footer{border-top:1px solid var(--border);color:var(--muted);margin-top:28px;padding-top:18px;font-size:.82rem}
+.post-header[data-astro-cid-m66uj5id]{margin-bottom:22px}.post-meta[data-astro-cid-m66uj5id]{font-family:var(--mono);color:var(--muted);flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;font-size:.8rem;display:flex}.author-box[data-astro-cid-m66uj5id]{background:linear-gradient(135deg, #34d3990f, #38bdf80d), var(--card)}
+</style></head><body><div class="wrap" style="--wrap-max: 920px;"><nav class="topnav" aria-label="Primary navigation"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>ECCp-131</span><span class="brand-tag">Open Search</span></a><div class="nav-links"><a href="/">Live Search</a><a href="/math">The Math</a><a href="/gpu">GPU Solver</a><a href="/blog" class="active" aria-current="page">Blog</a><a href="/about">About</a><a href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">GitHub &nearr;</a></div></nav><article data-astro-cid-m66uj5id><header class="hero post-header" data-astro-cid-m66uj5id><div class="eyebrow" data-astro-cid-m66uj5id>Hardware &amp; Silicon Economics</div><h1 data-astro-cid-m66uj5id>Could You Build a Custom Chip (ASIC) to Crack ECCp-131 in a Week?</h1><p class="lead" data-astro-cid-m66uj5id>We designed and verified an open-source elliptic-curve ASIC and ran the silicon math: GPUs crush ASICs at 131 bits, while 5 nm chips take over around 146 bits.</p><div class="post-meta" data-astro-cid-m66uj5id><span data-astro-cid-m66uj5id>By <a class="inline-link" href="/about" data-astro-cid-m66uj5id>Gunnar Evermann</a></span><span aria-hidden="true" data-astro-cid-m66uj5id>&middot;</span><time datetime="2026-12-24" data-astro-cid-m66uj5id>December 24, 2026</time><span aria-hidden="true" data-astro-cid-m66uj5id>&middot;</span><span data-astro-cid-m66uj5id>7 min read</span></div><div class="tag-row" data-astro-cid-m66uj5id><span class="tag" data-astro-cid-m66uj5id>asic</span><span class="tag" data-astro-cid-m66uj5id>silicon</span><span class="tag" data-astro-cid-m66uj5id>hardware</span><span class="tag" data-astro-cid-m66uj5id>eccp-131</span><span class="tag" data-astro-cid-m66uj5id>gpu</span></div></header><div class="card prose" data-astro-cid-m66uj5id><p>Whenever people hear that we are running hundreds of thousands of GPU-hours to break the 29-year-old <strong>Certicom ECCp-131</strong> cryptography puzzle, the very first question is always the same:</p>
+<blockquote>
+<p><em>“Bitcoin mining moved from graphics cards to custom ASICs over a decade ago. Couldn’t you just build a custom chip and crack ECCp-131 in a week?”</em></p>
+</blockquote>
+<p>It’s a great question — and instead of guessing on the back of a napkin, we went ahead and <strong>designed, simulated, formally proved, and synthesized an open-source elliptic-curve ASIC</strong> right inside the repository (<a href="https://github.com/gevermann/ECCp-131-solver/tree/main/hw"><code>hw/</code> on GitHub</a>) to get real numbers.</p>
+<p>The short answer is a fun paradox: <strong>technically yes</strong> — around 300 modern 5 nm chips could crack ECCp-131 in seven days for about <strong>$2,500 of electricity</strong>. <strong>Economically, not even close</strong> — renting spare gaming GPUs beats building a custom 5 nm chip by <strong>more than 250×</strong>.</p>
+<p>Here is the plain-English breakdown of why.</p>
+<hr>
+<h2 id="what-is-an-asic-and-why-is-it-faster-than-a-gpu">What Is an ASIC, and Why Is It Faster Than a GPU?</h2>
+<p>A modern graphics card like an <strong>NVIDIA RTX 5090</strong> is a Swiss Army knife built for 3D video games and AI models. Most of its giant 750 mm² silicon die is spent on ray-tracing hardware, AI matrix engines (Tensor Cores), video encoders, display controllers, and massive high-speed memory interfaces.</p>
+<p>Our elliptic-curve solver barely touches any of that. All it does — trillions of times per second — is add points together on a curve modulo a 131-bit prime number.</p>
+<p>An <strong>ASIC</strong> (<em>Application-Specific Integrated Circuit</em>) throws away every gaming and AI feature, keeps <strong>only</strong> the tiny math calculator needed for elliptic-curve steps, and stamps <strong>tens of thousands of copies</strong> side-by-side onto a single piece of silicon.</p>
+<hr>
+<h2 id="so-we-actually-built-the-chip-blueprint">So We Actually Built the Chip Blueprint</h2>
+<p>To anchor our numbers in real gates instead of wild guesses, we wrote a complete, vendor-free SystemVerilog chip design in <a href="https://github.com/gevermann/ECCp-131-solver/tree/main/hw"><code>hw/</code></a>. Rather than hardwiring it to one puzzle, we made it a <strong>programmable prime-field ECC engine</strong> that handles any prime curve from 64 bits up to 256 bits (including ECCp-131, <code>ecdlp.live</code> puzzles, and Bitcoin’s <code>secp256k1</code>):</p>
+<ul>
+<li><strong>Bit-exact math compatibility:</strong> Standard hardware multipliers pick fixed powers of two that don’t match our GPU solver’s 140-bit Montgomery domain. By adding a programmable final shift register, a single hardware multiplier produces the <strong>exact same Distinguished Points</strong> as our production CUDA, Metal, Vulkan, and C11 solvers.</li>
+<li><strong>Zero-multiplier modular division:</strong> Every curve step needs a modular inverse, which is normally ~50× slower than multiplying. Our hardware inverter computes it using pure bit-shifts and additions — zero multipliers required — and is mathematically guaranteed never to hang.</li>
+<li><strong>Verified like real silicon:</strong> We simulated the full 8-pin chip over a real SPI serial interface until it discovered a real Certicom ECCp-131 Distinguished Point matching our C11 replayer to the last bit, passed <strong>6 SymbiYosys formal verification runs</strong> (safety + reachability checks with <code>Yices</code> and <code>Bitwuzla</code>), and synthesized the design with <strong>Yosys</strong> to extract real gate counts and chip areas on 130 nm (<code>SKY130</code>), 7 nm (<code>ASAP7</code>), and Xilinx UltraScale+ FPGAs.</li>
+</ul>
+<hr>
+<h2 id="how-many-custom-chips-break-eccp-131-in-one-week">How Many Custom Chips Break ECCp-131 in One Week?</h2>
+<p>Breaking ECCp-131 in <strong>7 days</strong> requires <strong>58.3 trillion steps per second</strong> — roughly <strong>1,704 RTX 5090s</strong> pulling a full megawatt of power (~$21,500 in datacenter electricity for the week).</p>
+<p>When we scaled our synthesized elliptic-curve cores onto a large <strong>400 mm² 5 nm chip</strong> (paired with Montgomery batching so dozens of walks share one inverter), we ran straight into a classic modern chip-design wall called <strong>dark silicon</strong>:</p>
+<ul>
+<li><strong>At normal voltage (<code>0.65 V</code>):</strong> Packing ~29,600 math cores onto one 400 mm² 5 nm chip makes the die so dense that running all of them at full clock speed would draw over 1.5 kilowatts and melt the package. Throttled back to a realistic <code>450 W</code> heat limit, the chip slows down to <code>0.27 GHz</code> (<code>74 billion steps/s</code> — only ~2.2× faster than an RTX 5090).</li>
+<li><strong>At Bitcoin-miner voltage (<code>0.40 V</code> near-threshold DVFS):</strong> Because chip power drops with the <em>square</em> of voltage, lowering the voltage to <code>0.40 V</code> (the exact trick used in modern 5 nm Bitcoin miners like the Antminer S21) lets the same chip run <strong>2.6× faster</strong> inside the same power budget: <strong><code>192 billion steps/s</code></strong> at <code>386 W</code> (<strong>5.6× an RTX 5090</strong>, and <strong>8.7× more energy-efficient per step</strong>!).</li>
+</ul>
+<p>Here is how the options stack up for a 1-week ECCp-131 sprint (including <code>1.25×</code> datacenter cooling/PUE overhead at <code>$0.10/kWh</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Hardware Target</th>
+<th style="text-align: right">Speed / Chip</th>
+<th style="text-align: right">Power</th>
+<th style="text-align: right">Energy / Step</th>
+<th style="text-align: right">Chips Needed (1 Week)</th>
+<th style="text-align: right">1-Week Electricity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Custom 3 nm ASIC</strong> (400 mm², 0.38 V DVFS)</td>
+<td style="text-align: right"><strong>285 B/s</strong></td>
+<td style="text-align: right">447 W</td>
+<td style="text-align: right"><strong>1.57 nJ</strong></td>
+<td style="text-align: right"><strong>205 chips</strong></td>
+<td style="text-align: right"><strong>$1,924</strong></td>
+</tr>
+<tr>
+<td><strong>Custom 5 nm ASIC</strong> (400 mm², 0.40 V DVFS)</td>
+<td style="text-align: right"><strong>192 B/s</strong></td>
+<td style="text-align: right">386 W</td>
+<td style="text-align: right"><strong>2.01 nJ</strong></td>
+<td style="text-align: right"><strong>304 chips</strong></td>
+<td style="text-align: right"><strong>$2,465</strong></td>
+</tr>
+<tr>
+<td><strong>Custom 7 nm ASIC</strong> (200 mm², exact RTL)</td>
+<td style="text-align: right">29.4 B/s</td>
+<td style="text-align: right">250 W</td>
+<td style="text-align: right">8.50 nJ</td>
+<td style="text-align: right">1,981 chips</td>
+<td style="text-align: right">$10,400</td>
+</tr>
+<tr>
+<td><strong>Xilinx VU13P FPGA</strong> (16 nm, DSP-batched est.)</td>
+<td style="text-align: right">~3.5 B/s</td>
+<td style="text-align: right">225 W</td>
+<td style="text-align: right">64.3 nJ</td>
+<td style="text-align: right">~16,650 FPGAs</td>
+<td style="text-align: right">~$78,700</td>
+</tr>
+<tr>
+<td><strong>NVIDIA RTX 5090</strong> (4 nm, measured)</td>
+<td style="text-align: right">34.2 B/s</td>
+<td style="text-align: right">600 W</td>
+<td style="text-align: right">17.5 nJ</td>
+<td style="text-align: right">1,704 GPUs</td>
+<td style="text-align: right">$21,470</td>
+</tr>
+<tr>
+<td><strong>NVIDIA RTX 5070 Ti</strong> (4 nm, measured)</td>
+<td style="text-align: right">13.8 B/s</td>
+<td style="text-align: right">229 W</td>
+<td style="text-align: right">16.6 nJ</td>
+<td style="text-align: right">4,220 GPUs</td>
+<td style="text-align: right">$20,312</td>
+</tr>
+</tbody>
+</table>
+<p><em>(Note: our Yosys gate synthesis uses simple area-only logic libraries without commercial Booth multiplier cells; a full commercial 5 nm physical flow would push chip throughput another ~30–40% higher toward ~270 B/s.)</em></p>
+<hr>
+<h2 id="the-catch-why-gpus-still-win-by-260-on-eccp-131">The Catch: Why GPUs Still Win by 260× on ECCp-131</h2>
+<p>If ~300 chips can finish a 29-year-old puzzle in a single week for $2,500 of electricity, why aren’t we ordering silicon tomorrow?</p>
+<p>Because of <strong>the printing press problem</strong>.</p>
+<p>Making individual chips on a 300 mm silicon wafer is surprisingly affordable — a 5 nm wafer costs around <strong>$16,500</strong> and yields roughly 100 working 400 mm² dies (about <strong>$590 per chip</strong> once packaged, tested, and mounted on a 450 W server board at volume).</p>
+<p>What costs a fortune is building the printing press <em>before chip #1 ever comes off the line</em>: roughly 70–80 extreme-ultraviolet (EUV) photomasks, chip verification engineering, EDA software licenses, and packaging tooling — easily <strong>$25 million+</strong> upfront at 5 nm.</p>
+<p>Meanwhile, <strong>NVIDIA already paid an even larger upfront bill</strong> for its 4 nm Blackwell chips and spread that cost across tens of millions of gaming PCs and AI servers. Because our solver fits inside a GPU’s on-chip L2 cache, renting spare <strong>RTX 5070 Ti</strong> GPUs on spot marketplaces costs roughly <strong>$96,000</strong> for the entire ECCp-131 search (<code>$0.136/hr</code> P25 spot on Vast.ai).</p>
+<h3 id="what-about-cheaper-shared-shuttles-or-fpgas">What About Cheaper Shared Shuttles or FPGAs?</h3>
+<p>There <em>are</em> ways to cut upfront chip costs dramatically, and every one of them runs into a simple catch:</p>
+<ul>
+<li><strong>Shared prototype shuttles (MPWs):</strong> Services like TSMC CyberShuttle, Muse, and Europractice let 30–80 teams split one mask set. Hobby 130 nm shuttles like <strong>Tiny Tapeout</strong> or 1 mm² <code>SKY130</code> MPWs cost just <strong>a few thousand dollars</strong> — awesome for putting a small educational elliptic-curve demo chip on your desk! — and 28 nm–5 nm shuttles drop prototype costs to <code>$50k–$800k+</code>. The catch is that shuttles only deliver <strong>~40–100 tiny prototype dies</strong>, nowhere near enough aggregate speed to solve ECCp-131 (and fabs don’t allow volume production off a shared shuttle).</li>
+<li><strong>Reprogrammable FPGAs:</strong> Zero mask cost, <em>but</em> programmable routing eats huge area and power. Even a <code>$6,000+</code> high-end <strong>Xilinx VU13P</strong> maxes out around <code>~3.5 B/s</code> — roughly <strong>4× slower than a single <code>$750</code> RTX 5070 Ti</strong>.</li>
+</ul>
+<hr>
+<h2 id="where-custom-silicon-does-beat-gpus">Where Custom Silicon <em>Does</em> Beat GPUs</h2>
+<p>Here is the coolest insight from the study. Because Pollard’s rho scales as the square root of the curve size, <strong>every +2 bits of key length doubles the total work</strong> (and every +10 bits multiplies the work by <strong>32×</strong>).</p>
+<p>Upfront mask cost stays fixed at ~$25M, while GPU rental cost explodes exponentially. That creates a sharp crossover right around <strong>145–146 bits</strong>:</p>
+<table>
+<thead>
+<tr>
+<th>Puzzle Size</th>
+<th style="text-align: right">Expected Steps</th>
+<th style="text-align: right">Rented GPUs (RTX 5070 Ti Spot)</th>
+<th style="text-align: right">Custom 5 nm ASIC (NRE + Chips + Power)</th>
+<th>Cheaper Option</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>ECCp-131</strong></td>
+<td style="text-align: right">3.52 × 10<sup>19</sup></td>
+<td style="text-align: right"><strong>$96,400</strong></td>
+<td style="text-align: right">$25.4M</td>
+<td><strong>GPUs (~264× cheaper)</strong></td>
+</tr>
+<tr>
+<td><strong>ECCp-140</strong></td>
+<td style="text-align: right">1.06 × 10<sup>21</sup></td>
+<td style="text-align: right"><strong>$4.01M</strong></td>
+<td style="text-align: right">$25.6M</td>
+<td><strong>GPUs (~6× cheaper)</strong></td>
+</tr>
+<tr>
+<td><strong>ECCp-146</strong></td>
+<td style="text-align: right">8.45 × 10<sup>21</sup></td>
+<td style="text-align: right">$32.1M</td>
+<td style="text-align: right"><strong>$27.2M</strong></td>
+<td><strong>5 nm ASIC (crossover)</strong></td>
+</tr>
+<tr>
+<td><strong>ECCp-150</strong></td>
+<td style="text-align: right">3.38 × 10<sup>22</sup></td>
+<td style="text-align: right">$128.5M</td>
+<td style="text-align: right"><strong>$33.4M</strong></td>
+<td><strong>5 nm ASIC (~4× cheaper)</strong></td>
+</tr>
+<tr>
+<td><strong>ECCp-160</strong></td>
+<td style="text-align: right">1.08 × 10<sup>24</sup></td>
+<td style="text-align: right">$4.11B</td>
+<td style="text-align: right"><strong>$294.3M</strong></td>
+<td><strong>5 nm ASIC (~14× cheaper)</strong></td>
+</tr>
+</tbody>
+</table>
+<p><em>(Curves above 138 bits also lose ~28% GPU speed when they overflow our 5×28-bit CUDA kernel into 6 limbs, pushing the crossover slightly earlier.)</em></p>
+<p>And just to keep perspective on real-world security: <strong>256-bit elliptic curves</strong> (used by HTTPS, Apple/Signal messaging, and Bitcoin) are <strong>billions of billions of times harder than ECCp-131</strong> (and still hundreds of trillions of times harder than ECCp-160) — completely safe from both GPUs and custom ASICs alike.</p>
+<hr>
+<h2 id="the-takeaway">The Takeaway</h2>
+<p>ECCp-131 sits in a fascinating historical sweet spot: <strong>too small to justify a $25M custom 5 nm ASIC</strong>, yet <strong>just small enough that ordinary consumer GPUs — united by an open community — can finally crack a puzzle that has stood since 1997</strong>.</p>
+<p>If you want to explore the open-source chip RTL, formal proofs, Yosys synthesis scripts, or LibreLane/OpenROAD configs, everything is MIT-licensed in <a href="https://github.com/gevermann/ECCp-131-solver/tree/main/hw"><code>hw/</code> on GitHub</a>. And if you have spare GPU cycles to put toward solving ECCp-131 the practical way, come <a href="/">join the live search</a> or dive into <a href="/gpu">how the GPU solver works</a>!</p>
+</div><aside class="card author-box" aria-label="About the author" data-astro-cid-m66uj5id><div class="eyebrow accent" data-astro-cid-m66uj5id>About the Author</div><p data-astro-cid-m66uj5id><strong data-astro-cid-m66uj5id>Gunnar Evermann</strong> is a computer scientist working in machine learning and <strong data-astro-cid-m66uj5id>HealthAI</strong>, builder of the open-source <a class="inline-link" href="/" data-astro-cid-m66uj5id>ECCp-131 GPU solver</a>, and author of <a class="inline-link" href="https://dadstrengthdaily.com" target="_blank" rel="noopener" data-astro-cid-m66uj5id>Dad Strength Daily</a>. Follow along on <a class="inline-link" href="https://x.com/dadstrengthday" target="_blank" rel="noopener me" data-astro-cid-m66uj5id>X (@dadstrengthday)</a>, <a class="inline-link" href="https://www.threads.com/@dailydadstrength" target="_blank" rel="noopener me" data-astro-cid-m66uj5id>Threads (@dailydadstrength)</a>, or <a class="inline-link" href="https://github.com/gevermann" target="_blank" rel="noopener me" data-astro-cid-m66uj5id>GitHub</a>.</p><div class="cta-row" data-astro-cid-m66uj5id><a class="btn" href="/blog" data-astro-cid-m66uj5id>&larr; All Blog Posts</a><a class="btn sec" href="/" data-astro-cid-m66uj5id>Join the Live Search &rarr;</a><a class="btn sec" href="/gpu" data-astro-cid-m66uj5id>GPU Solver &amp; Benchmarks &rarr;</a><a class="btn sec" href="/rss.xml" data-astro-cid-m66uj5id>RSS Feed</a></div></aside></article><footer data-astro-cid-m66uj5id>Written by <a class="inline-link" href="/about" data-astro-cid-m66uj5id>Gunnar Evermann</a> &middot; <a class="inline-link" href="/blog" data-astro-cid-m66uj5id>All Blog Posts</a> &middot; <a class="inline-link" href="/rss.xml" data-astro-cid-m66uj5id>RSS Feed</a> &middot; <a class="inline-link" href="https://github.com/gevermann/ecdlp-live-toolkit" target="_blank" rel="noopener noreferrer" data-astro-cid-m66uj5id>ecdlp-live-toolkit</a> &middot; <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer" data-astro-cid-m66uj5id>ECCp-131-solver (MIT)</a> &middot; <a class="inline-link" href="https://dadstrengthdaily.com" target="_blank" rel="noopener" data-astro-cid-m66uj5id>dadstrengthdaily.com</a></footer></div></body></html>

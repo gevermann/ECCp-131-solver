@@ -45,3 +45,11 @@ site/node_modules/
 site/.astro/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/schemas/
+hw/.tools/
+hw/.venv/
+hw/build/
+hw/**/sim_build/
+hw/**/*.vcd
+hw/**/*.fst
+hw/**/results.xml
+!hw/synth/*.lib

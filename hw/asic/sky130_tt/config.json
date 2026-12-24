@@ -1,0 +1,18 @@
+{
+  "DESIGN_NAME": "tt_um_eccp131_rho",
+  "VERILOG_FILES": [
+    "dir::../../rtl/ecc_mod_addsub.sv",
+    "dir::../../rtl/ecc_mont_mul.sv",
+    "dir::../../rtl/ecc_mod_inv.sv",
+    "dir::../../rtl/ecc_rho_core.sv",
+    "dir::../../rtl/ecc_spi_top.sv",
+    "dir::tt_um_eccp131_rho.sv"
+  ],
+  "CLOCK_PORT": "clk",
+  "CLOCK_PERIOD": 35.0,
+  "FP_CORE_UTIL": 55,
+  "PL_TARGET_DENSITY_PCT": 60,
+  "STD_CELL_LIBRARY": "sky130_fd_sc_hd",
+  "GRT_ALLOW_CONGESTION": false,
+  "RUN_LINTER": true
+}

@@ -1,0 +1,20 @@
+[tasks]
+bmc
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 17
+cover: mode cover
+cover: depth 17
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -sv ecc_mod_inv.sv ecc_mod_inv_formal.sv
+prep -top ecc_mod_inv_formal
+
+[files]
+../rtl/ecc_mod_inv.sv
+ecc_mod_inv_formal.sv
