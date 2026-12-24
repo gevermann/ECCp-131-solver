@@ -1503,7 +1503,7 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
         self.assertEqual(pm.normalize_msix_version("v0.2.7"), "0.2.7.0")
         self.assertEqual(pm.normalize_msix_version("v0.2.7.9"), "0.2.7.0")
         self.assertEqual(pm.normalize_msix_version("1.4.2-rc1"), "1.4.2.0")
-        self.assertEqual(pm.normalize_msix_version("sha-1234abc"), "0.2.7.0")
+        self.assertEqual(pm.normalize_msix_version("sha-1234abc"), "0.2.8.0")
         with self.assertRaises(ValueError):
             pm.normalize_msix_version("0.0.0")
 

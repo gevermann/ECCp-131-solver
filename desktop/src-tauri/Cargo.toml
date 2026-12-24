@@ -1,6 +1,6 @@
 [package]
 name = "eccp131-desktop"
-version = "0.2.7"
+version = "0.2.8"
 description = "ECCp-131 Open Distributed GPU Research App"
 authors = ["Gunnar Evermann"]
 license = "MIT"

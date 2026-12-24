@@ -65,7 +65,7 @@ _PLACEHOLDER_RE = re.compile(
 
 
 def normalize_msix_version(version_str: str) -> str:
-    """Convert release tag or semver (e.g. 'v0.2.7', '0.2.7-rc1', 'sha-abc1234') into Store-valid 4-part X.Y.Z.0."""
+    """Convert release tag or semver (e.g. 'v0.2.8', '0.2.8-rc1', 'sha-abc1234') into Store-valid 4-part X.Y.Z.0."""
     m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?", version_str.strip())
     if m:
         parts = [int(m.group(i)) for i in (1, 2, 3)]
@@ -76,7 +76,7 @@ def normalize_msix_version(version_str: str) -> str:
             raise ValueError(f"MSIX version 0.0.0.0 is invalid: {version_str!r}")
         # Microsoft Store requires the 4th revision component to be 0 for Store-managed packages.
         return f"{parts[0]}.{parts[1]}.{parts[2]}.0"
-    return "0.2.7.0"
+    return "0.2.8.0"
 
 
 def render_appx_manifest(
@@ -439,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to compiled Tauri v2 eccp131-desktop.exe",
     )
     ap.add_argument("--native-dir", default=str(REPO_ROOT / "native"), help="Directory containing compiled Windows DLLs")
-    ap.add_argument("--version", default="v0.2.7", help="Release version label (e.g. v0.2.7)")
+    ap.add_argument("--version", default="v0.2.8", help="Release version label (e.g. v0.2.8)")
     ap.add_argument(
         "--identity-name",
         default=_env_or_default("MSIX_IDENTITY_NAME", "GunnarEvermann.ECCp131Solver"),
