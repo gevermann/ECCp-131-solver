@@ -13,7 +13,7 @@ ORFS_DIR  ?= $(HOME)/OpenROAD-flow-scripts
 RTL_CORE := rtl/ecc_mod_addsub.sv rtl/ecc_mont_mul.sv rtl/ecc_mod_inv.sv rtl/ecc_rho_core.sv
 RTL_ALL  := $(RTL_CORE) rtl/ecc_spi_top.sv
 
-.PHONY: all lint test-model test-rtl test formal synth perf gds-sky130 gds-asap7 clean
+.PHONY: all lint test-model test-rtl test formal synth perf diagrams gds-sky130 gds-asap7 clean
 
 all: lint test formal synth perf
 
@@ -51,6 +51,9 @@ synth: build/synth/results.json
 
 perf: build/synth/results.json
 	$(VENV_PY) asic/perf_model.py
+
+diagrams: build/synth/results.json
+	$(VENV_PY) asic/generate_diagrams.py
 
 # Physical RTL-to-GDSII hardening:
 #   - SKY130 Tiny Tapeout 64-bit demo via LibreLane (requires Docker or Nix LibreLane)
