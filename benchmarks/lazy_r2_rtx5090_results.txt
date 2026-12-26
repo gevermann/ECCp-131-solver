@@ -1,0 +1,127 @@
+# ECCp-131 Shared-Denominator Lazy Twin-Selection (Lazy R2) + CIOS_3
+# Live RTX 5090 (sm_120) Empirical Benchmark Log & Postmortem (2026-12-25)
+
+VERDICT: NOT A WALL-CLOCK WIN ON 600 W RTX 5090 (KEEP PRODUCTION eccp131-v1).
+All kernels are 100% bit-exact on real sm_120 hardware (10/10 tests passed),
+and CIOS_3 (k3=256/256) beats CIOS_5 (k3=0/256) by +5.9% raw as designed,
+but even with zero spills, zero divergence, and zero queue/L2 scratch overhead,
+the inline twin candidate costs +27.6% time/step on sm_120 versus a +15.5%
+(full R2) or +9.6% (Lazy R2) algorithmic step reduction.
+
+Note on Compatibility:
+  - The Lazy R2 walk is incompatible with existing eccp131-v1 DP archives
+    (different step function + unconditional jn == j 2-cycle escape).
+  - The prototype lived in standalone opt-in files (removed after this
+    negative RTX 5090 result; production eccp131-v1 code, ABIs, and tests were
+    never modified):
+      native/eccp131_cpu_replay_twin.c (removed)
+      native/eccp131_cuda_twin.cu (removed)
+      benchmarks/bench_cuda_twin.py (removed)
+      tests/test_eccp131_twin.py (removed)
+
+--------------------------------------------------------------------------------
+1. Hardware & Test Environment
+--------------------------------------------------------------------------------
+Provider     : Vast.ai contract 67855061 (Nevada, US, destroyed after run)
+Total cost   : $0.20 ($0.603/hr; account credit $95.8891 -> $95.6901)
+GPU          : NVIDIA GeForce RTX 5090 (sm_120, 600.00 W TDP, 3105 MHz max SM)
+Driver       : 595.99.02
+CUDA Toolkit : 13.0 (V13.0.48, Build cuda_13.0.r13.0/compiler.36260728_0)
+Image        : nvidia/cuda:13.0.0-devel-ubuntu24.04
+Build        : make cuda CUDA_ARCH=sm_120 && make cuda-twin CUDA_ARCH=sm_120
+               (0 errors, 0 warnings)
+Tests        : ECCP131_REQUIRE_CUDA=1 python3 -u tests/test_eccp131_twin.py -v
+               -> 10/10 OK (6.339 s), incl. CIOS_3 GPU selftest, on-GPU k3 miner,
+                  partial-group DP depletion, and 25 short-cycle escapes matching
+                  WarpSpec == General == C11 == Python bit-for-bit.
+
+Note: Baseline WarpSpec measured 33.119 B raw/s on this host (CUDA 13.0,
+driver 595.99.02, w=28, B=12, 600 W), consistent with the repo's 33.012 B raw/s
+10-minute 600 W soak baseline on CUDA 13.3.
+
+--------------------------------------------------------------------------------
+2. Clean Zero-Polling Head-to-Head Sweep (w=28, 600 W SW Power Cap 0x4)
+   2s warmup + 8s measured per config; synthetic 256/256 on-curve CIOS_3 table
+   (k3=256/256). No nvidia-smi subprocess inside the step loop; telemetry
+   sampled externally at 500 ms intervals (midpoint sample shown).
+--------------------------------------------------------------------------------
+Config                                    | Raw B/s | SM MHz | M/MHz | Power    | Temp | Equiv B/s* | vs Base
+------------------------------------------+---------+--------+-------+----------+------+------------+--------
+Baseline WarpSpec B=12                    |  33.119 |  2602  | 12.73 | 600.11 W | 67 C |    33.12   | 1.000x
+Baseline WarpSpec B=14                    |  33.120 |  2587  | 12.80 | 600.16 W | 69 C |    33.12   | 1.000x
+Twin 3-pass B=12, thresh=MAX (0% twins)   |  24.399 |  2265  | 10.77 | 600.34 W | 67 C |    24.40   | 0.737x
+Twin 3-pass B=12, thresh=215834 (27.7%)   |  19.193 |  2280  |  8.42 | 600.04 W | 68 C |    21.04   | 0.635x
+Twin 3-pass B=12, thresh=0 (100% twins)   |  15.582 |  2055  |  7.58 | 600.19 W | 69 C |    17.99   | 0.543x
+Twin 3-pass B=14, thresh=MAX (0% twins)   |  22.864 |  2002  | 11.42 | 600.35 W | 70 C |    22.86   | 0.690x
+Twin 3-pass B=14, thresh=215834 (27.7%)   |  18.603 |  2010  |  9.26 | 599.80 W | 70 C |    20.39   | 0.616x
+Twin 3-pass B=14, thresh=0 (100% twins)   |  15.282 |  1942  |  7.87 | 600.19 W | 70 C |    17.65   | 0.533x
+
+*Effective-rate multipliers (algorithmic step reduction vs baseline):
+  0% twins   : 1.0000x
+  27.7% Lazy : 1 / 0.9124 = 1.0960x (empirical 20k-trial calibration at t1=0.723)
+  100% R2    : sqrt(4/3)  = 1.1547x (theoretical A(0,1) = 4/3)
+
+Note: Earlier runs using benchmarks/bench_cuda_twin.py invoked nvidia-smi
+inside the per-step loop (~10% host bubble across both baseline and twin),
+showing the same relative ratios:
+  w=28, B=12, k3=256/256 (CIOS_3): 17.316 B/s vs 28.235 B/s base (0.6133x raw, 0.6722x eff)
+  w=28, B=12, k3=0/256   (CIOS_5): 16.350 B/s vs 28.032 B/s base (0.5832x raw, 0.6392x eff)
+  -> CIOS_3 beat CIOS_5 by +5.9% raw (17.316 / 16.350) on sm_120.
+  w=30, B=12, k3=256/256 (CIOS_3): 17.185 B/s vs 27.861 B/s base (0.6168x raw, 0.6760x eff)
+  -> w=30 behaves identically to w=28.
+
+One intermediate un-instrumented snippet saw transient drops on the first three
+calls (16.3 / 13.6 / 19.2 B/s) before recovering to 33.194 B/s on B=14; it was
+discarded and replaced by the telemetry-logged sweep above (0 foreign GPU apps).
+
+--------------------------------------------------------------------------------
+3. ptxas Register & Spill Report (sm_120, CUDA 13.0, B=12, w=28)
+--------------------------------------------------------------------------------
+Baseline eccp131_walk_warpspec_fast_kernel<6, 28>:
+  128 registers, 16 barriers, 0 B stack, 0 B spill stores, 0 B spill loads
+Baseline eccp131_walk_warpspec_kernel<6, 28>:
+  128 registers, 16 barriers, 0 B stack, 0 B spill stores, 0 B spill loads
+Baseline eccp131_walk_general_kernel:
+  124 registers, 1 barrier, 0 B stack, 0 B spill stores, 0 B spill loads
+
+Twin eccp131_walk_twin_warpspec_fast_kernel<6, 28> (3-pass group-compacted):
+  128 registers, 16 barriers, 48 B stack, 120 B spill stores, 92 B spill loads
+Twin eccp131_walk_twin_warpspec_kernel<6, 28> (inline single-pass):
+  126 registers, 16 barriers, 0 B stack, 0 B spill stores, 0 B spill loads
+Twin eccp131_walk_twin_general_kernel:
+  118 registers, 1 barrier, 0 B stack, 0 B spill stores, 0 B spill loads
+
+--------------------------------------------------------------------------------
+4. Zero-Spill Inline Hardware Ceiling (-DECCP131_WS_SPLIT_FAST=0, k3=256/256)
+   Measures the unified inline kernel (126 regs, 0 spills, 0 d_tmp, 0 d_twin_q,
+   0 extra barriers) with 2s warmup + 8s measured and no nvidia-smi polling:
+--------------------------------------------------------------------------------
+Config                                    | Raw B/s | Raw vs 0% | Equiv B/s | Eff vs 0%
+------------------------------------------+---------+-----------+-----------+----------
+inline thresh=MAX    (0% twins)           |  30.225 |   1.0000x |   30.23   |  1.0000x
+inline thresh=215834 (27.7% Lazy R2)      |  24.160 |   0.7993x |   26.48   |  0.8761x
+inline thresh=0      (100% R2, 0 diverg.) |  23.679 |   0.7834x |   27.34   |  0.9046x
+
+--------------------------------------------------------------------------------
+5. Root-Cause Conclusion
+--------------------------------------------------------------------------------
+1. 3-pass group-compacted WarpSpec fails on 600 W RTX 5090 for two reasons:
+   - Local-memory spills (48 B stack, 120 B stores, 92 B loads) plus extra
+     L2 traffic (d_tmp + d_twin_q + re-reading walk state) burn substantial
+     L2/LSU dynamic power.
+   - Under the 600 W SW power cap (0x4), that extra power crushes SM clocks
+     from 2602 MHz down to 2265-2280 MHz (-13%) at B=12 and 2002-2010 MHz
+     (-23%) at B=14, while cutting throughput per MHz (12.73 -> 8.42 M/MHz).
+2. Even eliminating spills, d_tmp, d_twin_q, extra barriers, and warp
+   divergence (100% inline R2 with CIOS_3) takes 1.276x time per step on
+   sm_120 (23.679 vs 30.225 B/s), exceeding the 1.155x (full R2) and 1.096x
+   (Lazy R2) step-reduction ceilings by >10 percentage points.
+3. Practical takeaway:
+   - Keep eccp131-v1 on NVIDIA RTX 5090 / power-capped WarpSpec GPUs.
+   - Lazy R2 + CIOS_3 remains a genuine mathematical win (verified on 120k DLs
+     and 100k+ CIOS_3 checks) and is best reserved for zero-divergence scalar
+     CPU / FPGA / ASIC targets where CIOS_3 + sqr is cheap relative to inv+step
+     and there is no SIMT compaction or L2 power-cap penalty.
+   - To reproduce: make cuda && make cuda-twin &&
+     ECCP131_REQUIRE_CUDA=1 python3 -u tests/test_eccp131_twin.py -v
+     (avoid nvidia-smi subprocess polling inside hot loops when timing).

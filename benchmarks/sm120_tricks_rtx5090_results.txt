@@ -1,0 +1,83 @@
+# ECCp-131 RTX 5090 (sm_120) Candidate Trick Ablations (2026-12-25)
+# Tricks sourced from gECC (arXiv:2501.03245v1) & RetiredC/RCKangaroo (sm_120 SASS)
+
+VERDICT:
+  - Production eccp131-v1 (5x28-bit decoupled u64 CIOS, 15+1 WarpSpec, 128 regs, 0 spills)
+    ALREADY beats 5x32-bit mad.lo.cc/madc.hi.cc and 8w/SM 255-reg in-register caching
+    decisively on Blackwell sm_120.
+  - Only Trick A (256-bit v8.u32 streaming loads/stores) matches/edges baseline (+0.09% @ 400 W)
+    while saving 4 registers (128 -> 124, 0 spills) and halving (x_lo, y_lo) LSU issue count.
+
+--------------------------------------------------------------------------------
+1. Hardware & Billing Summary
+--------------------------------------------------------------------------------
+Provider     : Vast.ai contract 67936866 (CA, US; destroyed, 0 instances remaining)
+               (Earlier slow-pull contract 67936319 destroyed after image pull stalled.)
+Total cost   : $0.038 ($95.6901 -> $95.6524 credit)
+GPU          : NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, 3090 MHz max SM)
+Power cap    : 400.00 W (host-enforced ceiling; max 575.00 W, Insufficient Permissions to raise)
+Driver       : 610.57.04
+CUDA Toolkit : 13.0 (nvcc V13.0.48, Build cuda_13.0.r13.0/compiler.36260728_0)
+Image        : nvidia/cuda:13.0.0-devel-ubuntu24.04
+
+--------------------------------------------------------------------------------
+2. Self-Tests (Bit-Exact Verification)
+--------------------------------------------------------------------------------
+  5x32 gECC vs 5x28 (65,536 random pairs, using 2^180 mod p bridge) : PASS (errors=0)
+  WarpSpec v8+v2 vs v4+v4+v2 (50 steps, 979,200 walks)             : PASS (errors=0)
+
+--------------------------------------------------------------------------------
+3. Trick A: 256-bit v8.u32 Loads/Stores (LDG/STG.E.NA.ENL2.256)
+   Isolated WarpSpec 15+1 M=3, B=12 (81,600 walker threads x 12 = 979,200 walks),
+   WSTEPS=16,384 (16.04 B steps/run), 99,840 B SMEM, 400 W cap.
+--------------------------------------------------------------------------------
+  Variant       | ptxas Regs / Spills | Hot-loop LSU ops (x_lo,y_lo)         | Throughput | Ratio
+  --------------+---------------------+--------------------------------------+------------+-------
+  v4+v4+v2 base | 128 regs / 0 spills | 14 LDG.E.NA.128 + 12 STG.E.NA.128    | 28.380 B/s | 1.0000x
+  v8+v2 (256b)  | 124 regs / 0 spills |  8 LDG.E.NA.ENL2.256 + 6 STG...256   | 28.406 B/s | 1.0009x
+
+  Note: v8+v2 used USE_V8_CACHE_HINT=1 (ld/st.global.L1::no_allocate.L2::cache_hint.v8.u32).
+  In SASS, prologue emitted masked half-loads (LDG.E.NA.ENL2.256 RZ, R32, ..., 0xf).
+  Saves 4 registers with zero spills; +0.09% at 400 W (worth optional A/B at 600 W in
+  production eccp131_cuda.cu if register headroom is needed).
+
+--------------------------------------------------------------------------------
+4. Trick B: 5x32-bit (R=2^160, P32_4=4 shift) mad.lo.cc/madc.hi.cc vs 5x28-bit
+   (a) Full EC-add-equivalent chain (512t/SM, 40,000 iters, 400 W):
+       5x28 baseline (fused sqr/mul + P2_R) : 40.64 B step-eq/s (85.67 ms, 55 regs, 0 spills)
+       5x32 gECC (unfused + sub_p_32_brless): 30.20 B step-eq/s (115.30 ms, 54 regs, 0 spills) -> 0.7430x
+   (b) Raw mont_mul ONLY, serial dependent loop (no sub_if_ge_p, 170x512, 200k iters):
+       5x28 decoupled u64 CIOS  : 269.31 B mul/s (64.64 ms, 24 regs)
+       5x32 mad.lo.cc/madc.hi.cc: 239.56 B mul/s (72.67 ms, 22 regs) -> 0.890x
+       5x32 wide64 (no asm)     : 173.97 B mul/s (100.07 ms, 24 regs) -> 0.646x
+   (c) Raw mont_mul ONLY, 4-way ILP, non-const b, #pragma unroll 1 (170x512, 50k iters):
+       5x28 decoupled u64 CIOS  : 267.58 B mul/s (65.06 ms, 48 regs, 0 spills)
+       5x32 mad.lo.cc/madc.hi.cc: 216.94 B mul/s (80.24 ms, 40 regs, 0 spills) -> 0.811x
+
+   SASS instruction counts per multiply (from 4-way ILP kernels kt28 / kt32, divided by 4):
+     5x28 (kt28): 51.25 IMAD.WIDE.U32, 5.25 IMAD, 9.0 IADD3, 8.0 IADD3.X, 9.0 SHF.R.W, 9.75 LOP3.LUT
+                  -> 56.50 total IMAD* / mul (ZERO CC.CF carry chain across limbs!)
+     5x32 (kt32): 41.25 IMAD.WIDE (25.0 .X + 16.25), 10.25 IMAD, 5.0 IMAD.HI, 1.0 IADD3, 15.0 IADD3.X, 1.75 LOP3
+                  -> 56.50 total IMAD* / mul (IDENTICAL total IMAD count, +15 IADD3.X & 25 .X CC.CF deps!)
+
+   Root cause: For a 131-bit prime in 5 limbs, 5x28-bit and 5x32-bit compile to the EXACT
+   same 56.5 IMAD*/mul, but 5x28-bit's independent u64 accumulators avoid serial CC.CF
+   carry-flag dependencies, beating 5x32_madc by +23.3% (4-way ILP) and enabling fused
+   borrow-free EC-add subtractions (+34.6% full EC step).
+
+--------------------------------------------------------------------------------
+5. Trick C: 8 warps/SM x 255 regs In-Register Point Caching (RCKangaroo SaveRegs style)
+   256t/CTA, 1 CTA/SM, 0 CTA barriers, 8/8 pure walker warps, inline Pornin 2020,
+   0 bytes L2 point-state load/store traffic inside the hot loop (65,536 steps, 400 W).
+--------------------------------------------------------------------------------
+  Config              | ptxas Regs / Stack / Spills           | SMEM  | Throughput | vs WS 15+1
+  --------------------+---------------------------------------+-------+------------+-----------
+  InReg 8w/SM B=8     | 254 regs /  88 B /  88B st,  88B ld   | 45 KB | 21.241 B/s | 0.748x
+  InReg 8w/SM B=10    | 255 regs / 304 B / 304B st, 304B ld   | 55 KB | 22.322 B/s | 0.786x
+  InReg 8w/SM B=12    | 255 regs / 536 B / 540B st, 568B ld   | 65 KB | 22.512 B/s | 0.793x
+  WarpSpec 15+1 B=12  | 128 regs /   0 B /   0B st,   0B ld   | 97 KB | 28.380 B/s | 1.000x
+
+  Root cause: Storing 8-12 full 131-bit affine points in registers (10-11 regs/point)
+  plus inline Pornin working state exceeds the 255-reg ceiling, causing 88-568 B of local-mem
+  spills AND halving SM warp occupancy (2 vs 4 warps/subcore), losing ~21% despite 0 L2
+  point-state traffic.

@@ -1,0 +1,56 @@
+# ECCp-131 Optional Experiments & BLS-Style Statistical Validation (2026-12-25)
+
+--------------------------------------------------------------------------------
+1. Live 600 W RTX 5090 Experiments (Vast.ai contract 67945939, Texas US)
+--------------------------------------------------------------------------------
+Total cost   : $0.027 ($95.6524 -> $95.6256 credit; 0 instances remaining)
+GPU          : NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, 600.00 W cap, 3105 MHz max)
+Driver / NVCC: 595.91.07 / CUDA 13.0.48
+Telemetry    : 599.92-601.60 W, 2655-2685 MHz, 48-51 C (0 foreign GPU apps)
+
+[EXP 3] safegcd jump32divsteps2 (2019/266 Sec 12.3) vs Pornin 2020/972 (5x30-bit)
+  Bit-exact parity (65,536 random 131-bit inputs) : PASS (errs=0)
+  512t/SM (0 spills):
+    Pornin 2020 (54 regs, max 9 rounds) : 8.79 B inv/s (5.0 ms) -> 1.0000x
+    safegcd30   (52 regs, max 13 rounds): 6.05 B inv/s (7.2 ms) -> 0.6885x (-31.1%)
+  -> Matches theoretical 13/9 = 1.444x outer-round ratio almost exactly (1.453x)!
+
+[EXP 4] 5x32_CD (independent even/odd u64 C/D chains, P32_4=4 shift) vs 5x28 (4-way ILP, 600 W)
+  5x28 decoupled u64 CIOS (48 regs, 0 spills): 280.65 B mul/s (62.0 ms) -> 1.0000x
+  5x32_CD (C/D split)     (44 regs, 0 spills): 154.70 B mul/s (112.5 ms)-> 0.5512x (-44.9%)
+  (Combined with 400W run: 5x32_madc=0.811x ILP / 0.890x serial, 5x32_wide64=0.646x)
+
+[EXP 1 & 2] 2x2 Matrix: v8.u32 (LDG/STG.E.NA.ENL2.256) x Error-Accepting guard=0 (2009/389 App A.4)
+  Isolated WarpSpec 15+1 M=3 B=12 (979,200 walks, 65,536 steps = 64.17 B steps/run, 600.00 W)
+  Variant           | Regs / Spills | Throughput | Time (ms) | vs Base
+  ------------------+---------------+------------+-----------+--------
+  v4+v4+v2  guard=1 | 128 / 0       | 34.773 B/s |  1845.5   | 1.0000x
+  v8+v2     guard=1 | 128 / 0       | 34.730 B/s |  1847.8   | 0.9988x
+  v4+v4+v2  guard=0 | 126 / 0       | 34.871 B/s |  1840.3   | 1.0028x (+0.28%)
+  v8+v2     guard=0 | 124 / 0       | 34.952 B/s |  1836.0   | 1.0051x (+0.51%)
+
+  Note: Isolated bench_ws_kernel omits SNAP_MASK=1023 snapshot & DP flush branch (~5% higher than
+  production 33.01-34.21 B/s). Combining v8+v2 + guard=0 saves 4 regs and yields +0.51% at 600 W.
+
+--------------------------------------------------------------------------------
+2. Local BLS (2011/003) Style Statistical Validation (1,320/1,320 Exact Solves)
+--------------------------------------------------------------------------------
+Exact eccp131-v1 walk rules (r=256, canonical even-y, stateless neg && jn==j + min{x3,x1},
+SNAP_MASK=1023, SNAP_WINDOW=16 canonical-vertex doubling escape) on non-CM generic prime-order
+curves (a = -3, b != 0, verified prime order n via Hasse/BSGS). Sequential disjoint seeds (zero
+completion-order bias).
+
+Curve   p / n                                       | neg | w |   N | mean/theo | med/theo* | std/theo | jnj/step | cyc/M
+--------+-------------------------------------------+-----+---+-----+-----------+-----------+----------+----------+------
+28b_gen p=268435399,   n=268407199   (a=-3, b=3)    |  1  | 5 | 800 |  1.0194   |  1.0336   |  0.9779  | 0.00197  |  0.0
+28b_gen p=268435399,   n=268407199   (a=-3, b=3)    |  0  | 5 | 800 |  0.9724   |  0.9676   |  0.9506  | 0.00000  |  0.0
+32b_gen p=4294967291,  n=4294959973  (a=-3, b=31)   |  1  | 7 | 400 |  1.0165   |  1.0076   |  0.9976  | 0.00198  |  3.2
+32b_gen p=4294967291,  n=4294959973  (a=-3, b=31)   |  0  | 7 | 400 |  0.9850   |  1.0282   |  0.9930  | 0.00000  |  0.0
+36b_gen p=68719476731, n=68719022539 (a=-3, b=33)   |  1  | 9 | 120 |  0.9185   |  0.8697   |  0.9194  | 0.00198  |  4.0
+36b_gen p=68719476731, n=68719022539 (a=-3, b=33)   |  0  | 9 | 120 |  0.9255   |  0.9429   |  0.9190  | 0.00000  |  0.0
+
+*Theoretical Rayleigh targets:
+  mean: sqrt(pi*n/4) for neg=1, sqrt(pi*n/2) for neg=0
+  med : sqrt(n*ln2)  for neg=1, sqrt(2*n*ln2) for neg=0 (corrected from raw log output's sqrt(2) factor)
+  std : 0.5227232 * mean
+  jnj : theoretical 1/(2r) = 1/512 = 0.001953/step (observed 0.00197-0.00198 across all 3 curves!)

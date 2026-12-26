@@ -53,3 +53,20 @@ hw/**/*.vcd
 hw/**/*.fst
 hw/**/results.xml
 !hw/synth/*.lib
+
+# Local paper draft & spot-market telemetry (keep on disk, do not push)
+paper/
+benchmarks/spot_telemetry/
+benchmarks/spot_telemetry.py
+benchmarks/spot_fleet_daemon.py
+benchmarks/survival_test.py
+
+# Superseded AVX-512IFMA CPU iterations & scratch sweeps (keep v8 + summary JSON)
+benchmarks/eccp131_cpu_avx512.c
+benchmarks/eccp131_cpu_avx512_v[1-7].c
+benchmarks/bench_epyc_v3.py
+benchmarks/cpu_zen5_avx512_results.json
+benchmarks/cpu_zen5_avx512_v2_results.json
+benchmarks/cpu_epyc_v3_ablation.json
+benchmarks/cpu_9950x_v3.json
+benchmarks/epyc_v8_sweeps/
