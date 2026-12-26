@@ -39,7 +39,7 @@ constant uint MASK28            = 0x0fffffffu;
 constant uint MASK30            = 0x3fffffffu;
 constant uint TABLE_LEN         = 256u;
 constant uint TABLE_MASK        = 255u;
-constant ulong SNAP_MASK        = 1023UL;
+constant ulong SNAP_MASK        = 4095UL;
 constant uint SNAP_WINDOW       = 16u;
 constant ulong DEGEN_FLAG       = 1UL << 63;
 

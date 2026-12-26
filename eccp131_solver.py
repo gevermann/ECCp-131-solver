@@ -230,10 +230,10 @@ DEFAULT_BATCH_PER_THREAD = 12
 ADA_SM89_BATCH_PER_THREAD = 16
 TABLE_LEN = 256
 TABLE_MASK = 255
-SNAP_MASK = 1023
+SNAP_MASK = 4095
 SNAP_WINDOW = 16
 DEFAULT_MAX_LEN_MULT = 10
-DEFAULT_STEPS_PER_CALL = 4 * (SNAP_MASK + 1)
+DEFAULT_STEPS_PER_CALL = max(4096, SNAP_MASK + 1)
 WALK_CONFIG_MAGIC = (TABLE_LEN << 32) | (SNAP_MASK << 8) | SNAP_WINDOW
 
 EVENT_DP = 2
@@ -892,11 +892,18 @@ def _is_torn_dp_json_prefix(raw: bytes) -> bool:
     return False
 
 
-def _solver_config_digest(w: int, q_point: tuple[int, int], tag: bytes, table: tuple) -> bytes:
+def _solver_config_digest(
+    w: int,
+    q_point: tuple[int, int],
+    tag: bytes,
+    table: tuple,
+    walk_config_magic: int | None = None,
+) -> bytes:
     """Deterministic 32-byte SHA-256 digest binding walk parameters, target Q, tag, and walk table."""
+    magic = WALK_CONFIG_MAGIC if walk_config_magic is None else int(walk_config_magic)
     tag_b = bytes(tag)
     h = hashlib.sha256()
-    h.update(struct.pack("<QI", WALK_CONFIG_MAGIC, w))
+    h.update(struct.pack("<QI", magic, w))
     h.update(q_point[0].to_bytes(20, "little"))
     h.update(q_point[1].to_bytes(20, "little"))
     h.update(struct.pack("<I", len(tag_b)))

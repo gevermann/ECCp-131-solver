@@ -228,6 +228,11 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# Legacy M=1024 (SNAP_MASK=1023, SNAP_WINDOW=16) compatibility for existing archives/campaigns.
+LEGACY_SNAP_MASK = 1023
+LEGACY_WALK_CONFIG_MAGIC = (solver_mod.TABLE_LEN << 32) | (LEGACY_SNAP_MASK << 8) | solver_mod.SNAP_WINDOW
+
+
 def audit_or_replay_dp_walk(
     seed_t: int,
     target_steps: int,
@@ -238,6 +243,7 @@ def audit_or_replay_dp_walk(
     start_override: tuple[int, int, tuple[int, int]] | None = None,
     require_first_dp: bool = False,
     cancel_flag: ctypes.c_int | None = None,
+    snap_mask: int | None = None,
 ) -> tuple[int, tuple[int, int, int, int] | None]:
     """Cancelable C11 DP walk auditor & collision scalar replayer.
 
@@ -247,13 +253,14 @@ def audit_or_replay_dp_walk(
       - ``rc == -3``: intermediate earlier step already hit a ``w``-bit DP (multi-DP abuse)
       - ``rc == -1``: walk hit degeneracy or invalid input
     """
+    eff_snap_mask = SNAP_MASK if snap_mask is None else int(snap_mask)
     table_key = solver_mod._validate_replay_args(target_steps, w, table)
     if start_override is not None:
         a, b, pt = solver_mod._validate_start_override(start_override)
     else:
         a, b, pt = solver_mod.derive_start(seed_t, q_point=q_point, tag=tag)
 
-    lib = solver_mod.load_eccp131_cpu_replay_lib()
+    lib = solver_mod.load_eccp131_cpu_replay_lib() if eff_snap_mask == SNAP_MASK else None
     if lib is not None and hasattr(lib, "eccp131_cpu_audit_dp_walk"):
         t_arr = solver_mod._marshal_cpu_replay_table(table_key)
         ix = solver_mod.U160.from_int_28(_to_mont(pt[0]))
@@ -304,7 +311,7 @@ def audit_or_replay_dp_walk(
         if res is None:
             return -1, None
         pt, a, b, j, _ = res
-        m = step & SNAP_MASK
+        m = step & eff_snap_mask
         xm_cur = _to_mont(pt[0])
         x64 = xm_cur & UINT64_MAX
         stag = solver_mod._snap_tag(xm_cur, j)
@@ -360,10 +367,11 @@ def unpack_dpbin_record(raw52: bytes) -> tuple[bool, dict | None]:
     return True, {"t": t, "steps": steps, "x": x, "y": y}
 
 
-def make_dpbin_header(w: int, cfg_digest: bytes) -> bytes:
-    body = struct.pack("<10sHQ8s", _DPBIN_MAGIC, w, WALK_CONFIG_MAGIC, cfg_digest[:8])
+def make_dpbin_header(w: int, cfg_digest: bytes, walk_config_magic: int = WALK_CONFIG_MAGIC) -> bytes:
+    magic = int(walk_config_magic)
+    body = struct.pack("<10sHQ8s", _DPBIN_MAGIC, w, magic, cfg_digest[:8])
     crc = solver_mod.zlib.crc32(body) & UINT32_MAX
-    return _DPBIN_HDR_STRUCT.pack(_DPBIN_MAGIC, w, WALK_CONFIG_MAGIC, cfg_digest[:8], crc)
+    return _DPBIN_HDR_STRUCT.pack(_DPBIN_MAGIC, w, magic, cfg_digest[:8], crc)
 
 
 def _atomic_write_json(dst: Path, payload: dict, mode: int = 0o600, compact: bool = False) -> None:
@@ -591,6 +599,13 @@ class RadixDpStore:
             raise ValueError(f"max_steps must be an int in [1, {UINT64_MAX}]")
         self.table = tuple(build_eccp131_table(q_point=self.q_point, tag=self.tag))
         self.cfg_digest = _solver_config_digest(self.w, self.q_point, self.tag, self.table)
+        self.legacy_cfg_digest = _solver_config_digest(
+            self.w, self.q_point, self.tag, self.table, walk_config_magic=LEGACY_WALK_CONFIG_MAGIC
+        )
+        self._archive_walk_config_magic = WALK_CONFIG_MAGIC
+        self._archive_cfg_digest = self.cfg_digest
+        self._legacy_dp_compat = False
+        self._legacy_cutoff_records = 0
         self.start_overrides = start_overrides
         self.fsync_archive = bool(fsync_archive)
         self._on_forged_record = on_forged_record
@@ -856,22 +871,26 @@ class RadixDpStore:
             for batch in self._pending_collision_batches.values()
             for a, b in batch
         ]
+        meta_payload = {
+            "version": 2,
+            "w": self.w,
+            "walk_config_magic": self._archive_walk_config_magic,
+            "cfg_digest_hex": self._archive_cfg_digest.hex(),
+            "indexed_records": self.total_records,
+            "total_steps": self.total_steps,
+            "tombstoned_steps": self._tombstoned_steps,
+            "tombstoned_count": len(self._tombstoned_rids),
+            "compacted_tombstones": self._compacted_tombstones,
+            "shard_counts": self.shard_counts,
+            "shard_sorted_prefixes": self.shard_sorted_prefixes,
+            "pending_collisions": pending_flat,
+        }
+        if self._legacy_dp_compat:
+            meta_payload["legacy_snap_mask"] = LEGACY_SNAP_MASK
+            meta_payload["legacy_cutoff_records"] = self._legacy_cutoff_records
         _atomic_write_json(
             self.meta_path,
-            {
-                "version": 2,
-                "w": self.w,
-                "walk_config_magic": WALK_CONFIG_MAGIC,
-                "cfg_digest_hex": self.cfg_digest.hex(),
-                "indexed_records": self.total_records,
-                "total_steps": self.total_steps,
-                "tombstoned_steps": self._tombstoned_steps,
-                "tombstoned_count": len(self._tombstoned_rids),
-                "compacted_tombstones": self._compacted_tombstones,
-                "shard_counts": self.shard_counts,
-                "shard_sorted_prefixes": self.shard_sorted_prefixes,
-                "pending_collisions": pending_flat,
-            },
+            meta_payload,
             mode=0o600,
             compact=True,
         )
@@ -940,14 +959,25 @@ class RadixDpStore:
                 else:
                     raise ValueError(f"Invalid or foreign archive header in {self.archive_path}")
             elif hdr_raw != exp_hdr:
-                magic, fw, fcfg, fhash, fcrc = _DPBIN_HDR_STRUCT.unpack(hdr_raw)
-                body_crc = solver_mod.zlib.crc32(hdr_raw[:hdr_sz - 4]) & UINT32_MAX
-                if magic != _DPBIN_MAGIC or fcrc != body_crc:
-                    raise ValueError(f"Corrupt archive header in {self.archive_path}")
-                raise ValueError(
-                    f"Archive config mismatch in {self.archive_path} "
-                    f"(file w={fw}, cfg={fhash.hex()}; expected w={self.w}, cfg={self.cfg_digest[:8].hex()})"
-                )
+                legacy_hdr = make_dpbin_header(self.w, self.legacy_cfg_digest, walk_config_magic=LEGACY_WALK_CONFIG_MAGIC)
+                if hdr_raw == legacy_hdr:
+                    self._archive_walk_config_magic = LEGACY_WALK_CONFIG_MAGIC
+                    self._archive_cfg_digest = self.legacy_cfg_digest
+                    self._legacy_dp_compat = True
+                    print(
+                        f"[eccp131_cluster] Opened legacy M=1024 archive {self.archive_path} "
+                        f"with M=4096 compat (preserving original header)",
+                        file=sys.stderr,
+                    )
+                else:
+                    magic, fw, fcfg, fhash, fcrc = _DPBIN_HDR_STRUCT.unpack(hdr_raw)
+                    body_crc = solver_mod.zlib.crc32(hdr_raw[:hdr_sz - 4]) & UINT32_MAX
+                    if magic != _DPBIN_MAGIC or fcrc != body_crc:
+                        raise ValueError(f"Corrupt archive header in {self.archive_path}")
+                    raise ValueError(
+                        f"Archive config mismatch in {self.archive_path} "
+                        f"(file w={fw}, cfg={fhash.hex()}; expected w={self.w}, cfg={self.cfg_digest[:8].hex()})"
+                    )
 
         # Peel partial trailing crash bytes (< 52 B) and ALL trailing torn/zeroed crash-tail records
         rem = (file_sz - hdr_sz) % rec_sz
@@ -994,8 +1024,8 @@ class RadixDpStore:
                 meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
                 if (meta.get("version") in (1, 2) and
                         meta.get("w") == self.w and
-                        meta.get("walk_config_magic") == WALK_CONFIG_MAGIC and
-                        meta.get("cfg_digest_hex") == self.cfg_digest.hex()):
+                        meta.get("walk_config_magic") == self._archive_walk_config_magic and
+                        meta.get("cfg_digest_hex") == self._archive_cfg_digest.hex()):
                     sc = meta.get("shard_counts")
                     sp = meta.get("shard_sorted_prefixes")
                     ir = meta.get("indexed_records")
@@ -1071,6 +1101,13 @@ class RadixDpStore:
                                     meta_tomb_steps = raw_tms
                                     meta_tomb_count = raw_tmc
                                 need_full_rebuild = False
+                                if self._legacy_dp_compat:
+                                    raw_lc = meta.get("legacy_cutoff_records")
+                                    self._legacy_cutoff_records = (
+                                        int(raw_lc)
+                                        if type(raw_lc) is int and 0 <= raw_lc <= valid_recs
+                                        else valid_recs
+                                    )
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 need_full_rebuild = True
 
@@ -1097,6 +1134,8 @@ class RadixDpStore:
                 compacted_at_boot = False
 
         if need_full_rebuild:
+            if self._legacy_dp_compat:
+                self._legacy_cutoff_records = valid_recs
             for s_id in range(RADIX_SHARDS):
                 p_s = self._shard_path(s_id)
                 if p_s.exists():
@@ -1484,6 +1523,23 @@ class RadixDpStore:
                         if rc == -2:
                             aborted = True
                             break
+                        if (rc != 0 or rep is None or (rep[0], rep[1]) != (dp["x"], dp["y"])) and (
+                                self._legacy_dp_compat and rid < self._legacy_cutoff_records):
+                            rc, rep = audit_or_replay_dp_walk(
+                                dp["t"],
+                                dp["steps"],
+                                self.table,
+                                self.w,
+                                q_point=self.q_point,
+                                tag=self.tag,
+                                start_override=ov,
+                                require_first_dp=False,
+                                cancel_flag=cancel_flag,
+                                snap_mask=LEGACY_SNAP_MASK,
+                            )
+                            if rc == -2:
+                                aborted = True
+                                break
                         if rc != 0 or rep is None or (rep[0], rep[1]) != (dp["x"], dp["y"]):
                             comp_forged.append(rid)
                             # If fewer than 2 valid walks can possibly remain in this collision group,
@@ -2931,9 +2987,21 @@ class CoordinatorState:
             self._state_loaded = True
             return
         doc = json.loads(self.state_path.read_text(encoding="utf-8"))
-        if (doc.get("w") != self.store.w or
-                doc.get("walk_config_magic") != WALK_CONFIG_MAGIC or
-                doc.get("cfg_digest_hex") != self.store.cfg_digest.hex()):
+        upgraded_from_legacy = False
+        if doc.get("w") != self.store.w:
+            raise ValueError(f"Coordinator state config mismatch in {self.state_path}")
+        if (doc.get("walk_config_magic") == WALK_CONFIG_MAGIC and
+                doc.get("cfg_digest_hex") == self.store.cfg_digest.hex()):
+            pass
+        elif (doc.get("walk_config_magic") == LEGACY_WALK_CONFIG_MAGIC and
+                doc.get("cfg_digest_hex") == self.store.legacy_cfg_digest.hex()):
+            upgraded_from_legacy = True
+            print(
+                f"[eccp131_cluster] Upgrading coordinator state {self.state_path} "
+                f"from M=1024 ({LEGACY_WALK_CONFIG_MAGIC:#x}) to M=4096 ({WALK_CONFIG_MAGIC:#x})",
+                file=sys.stderr,
+            )
+        else:
             raise ValueError(f"Coordinator state config mismatch in {self.state_path}")
         persisted_gen = max(0, int(doc.get("state_gen", 0)))
         self._state_gen = persisted_gen
@@ -3046,7 +3114,7 @@ class CoordinatorState:
                         tr.mark_seen(struct.unpack("<Q", raw_t)[0])
         self._untrusted_lease_seeds = active_untrusted
         self._open_wal_unlocked()
-        if wal_replayed > 0:
+        if wal_replayed > 0 or upgraded_from_legacy:
             self._persist_state_unlocked(immediate=True)
         elif self._wal_fh is not None and self._wal_fh.tell() > 0:
             # Truncate any stale <= persisted_gen or torn crash-tail bytes before appending

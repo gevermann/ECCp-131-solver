@@ -14,12 +14,13 @@
  *      accumulators, borrow-free P2_R redundant sub_red_28/sub_p_28_red, fused mont_sqr_sub2_p3_28
  *      + mont_mul_sub_p_28 via excess-borrow decomposition into free high columns, branchless
  *      mod_neg28_nz, compile-time W_MODE in {28, 30, 32} specialization, ZERO mont_reduce in hot loop).
- *   2. Compact 1-loop Pornin 2020 5x30-bit binary XGCD modular inversion (mont_inv28_divsteps_ee)
- *      with branchless predicated PTX 64-bit inner step (setp.lt.and.u64 / selp.u64 / @p_odd sub.u64,
- *      packed 2x32-bit transition matrix, #pragma unroll 10 to keep L1 I-cache footprint compact
- *      alongside the 6x-unrolled walker loop), u = R^2 mod p initialization (zero trailing
- *      Montgomery multiply), warp-synchronous exact 60-bit tail + xa==0 early exit (~7 rounds =
- *      210 steps avg), and register-unrolled 5-way inverter tree (0 spills).
+ *   2. Branchless Pornin 2020 5x30-bit binary XGCD modular inversion (mont_inv28_divsteps_ee)
+ *      with funnel-shift top-bit extraction (extract_pornin62), fully unrolled 30-step
+ *      branchless predicated PTX 64-bit inner step (setp.lt.and.u64 / selp.u64 / @p_odd sub.u64,
+ *      packed 2x32-bit transition matrix), interleaved dual (u, v) update (pornin_update_uv_pair),
+ *      u = R^2 mod p initialization (zero trailing Montgomery multiply), warp-synchronous exact
+ *      60-bit tail + xa==0 early exit (~7 rounds = 210 steps avg), and register-unrolled 5-way
+ *      inverter tree (0 spills).
  *   3. Double-Buffered Warp-Specialized Producer-Consumer Kernel (15+1 M=3, 16 warps/CTA):
  *        - 15 walker warps + 1 dedicated inverter warp balanced across all 4 SM subcores
  *          (SC0..SC2 = 4 walkers each, SC3 = 3 walkers + 1 inverter).
@@ -68,7 +69,7 @@ static constexpr uint32_t MASK28            = 0x0fffffffu;
 static constexpr uint32_t MASK30            = 0x3fffffffu;
 static constexpr uint32_t TABLE_LEN         = 256u;
 static constexpr uint32_t TABLE_MASK        = 255u;
-static constexpr uint64_t SNAP_MASK         = 1023ULL;
+static constexpr uint64_t SNAP_MASK         = 4095ULL;
 static constexpr uint32_t SNAP_WINDOW       = 16u;
 static constexpr size_t   PATCH_CHUNK_MAX   = 65536u;
 static constexpr uint32_t WALK_BLOCK_SIZE   = 128u;
@@ -974,38 +975,29 @@ __device__ __forceinline__ void extract_pornin62(const s150 &a, const s150 &b,
     uint32_t m4 = (uint32_t)(a.v[4] | b.v[4]);
     uint32_t m3 = (uint32_t)(a.v[3] | b.v[3]);
     uint32_t m2 = (uint32_t)(a.v[2] | b.v[2]);
-    if (m4 != 0u) {
-        int sh = 30 - __clz(m4);
-        uint64_t ah = ((uint64_t)(uint32_t)a.v[4] << 30) | (uint32_t)a.v[3];
-        uint64_t bh = ((uint64_t)(uint32_t)b.v[4] << 30) | (uint32_t)b.v[3];
-        uint32_t at = (sh >= 0) ? (uint32_t)(ah >> sh) : (uint32_t)((ah << 1) | ((uint32_t)a.v[2] >> 29));
-        uint32_t bt = (sh >= 0) ? (uint32_t)(bh >> sh) : (uint32_t)((bh << 1) | ((uint32_t)b.v[2] >> 29));
-        xa = ((uint64_t)at << 30) | (uint32_t)a.v[0];
-        xb = ((uint64_t)bt << 30) | (uint32_t)b.v[0];
-    } else if (m3 != 0u) {
-        int sh = 30 - __clz(m3);
-        uint64_t ah = ((uint64_t)(uint32_t)a.v[3] << 30) | (uint32_t)a.v[2];
-        uint64_t bh = ((uint64_t)(uint32_t)b.v[3] << 30) | (uint32_t)b.v[2];
-        uint32_t at = (sh >= 0) ? (uint32_t)(ah >> sh) : (uint32_t)((ah << 1) | ((uint32_t)a.v[1] >> 29));
-        uint32_t bt = (sh >= 0) ? (uint32_t)(bh >> sh) : (uint32_t)((bh << 1) | ((uint32_t)b.v[1] >> 29));
-        xa = ((uint64_t)at << 30) | (uint32_t)a.v[0];
-        xb = ((uint64_t)bt << 30) | (uint32_t)b.v[0];
-    } else if (m2 != 0u) {
-        int lz = __clz(m2);
-        if (lz >= 30) {
-            xa = ((uint64_t)(uint32_t)a.v[2] << 60) | ((uint64_t)(uint32_t)a.v[1] << 30) | (uint32_t)a.v[0];
-            xb = ((uint64_t)(uint32_t)b.v[2] << 60) | ((uint64_t)(uint32_t)b.v[1] << 30) | (uint32_t)b.v[0];
-        } else {
-            int sh = 30 - lz;
-            uint64_t ah = ((uint64_t)(uint32_t)a.v[2] << 30) | (uint32_t)a.v[1];
-            uint64_t bh = ((uint64_t)(uint32_t)b.v[2] << 30) | (uint32_t)b.v[1];
-            xa = ((ah >> sh) << 30) | (uint32_t)a.v[0];
-            xb = ((bh >> sh) << 30) | (uint32_t)b.v[0];
-        }
-    } else {
-        xa = ((uint64_t)(uint32_t)a.v[1] << 30) | (uint32_t)a.v[0];
-        xb = ((uint64_t)(uint32_t)b.v[1] << 30) | (uint32_t)b.v[0];
-    }
+    bool use4  = (m4 != 0u);
+    bool use3  = !use4 && (m3 != 0u);
+    bool small = !use4 && !use3 && (m2 <= 1u);
+    uint32_t m_top = use4 ? m4 : (use3 ? m3 : m2);
+    uint32_t a2 = use4 ? (uint32_t)a.v[4] : (use3 ? (uint32_t)a.v[3] : (uint32_t)a.v[2]);
+    uint32_t a1 = use4 ? (uint32_t)a.v[3] : (use3 ? (uint32_t)a.v[2] : (uint32_t)a.v[1]);
+    uint32_t a0 = use4 ? (uint32_t)a.v[2] : (use3 ? (uint32_t)a.v[1] : (uint32_t)a.v[0]);
+    uint32_t b2 = use4 ? (uint32_t)b.v[4] : (use3 ? (uint32_t)b.v[3] : (uint32_t)b.v[2]);
+    uint32_t b1 = use4 ? (uint32_t)b.v[3] : (use3 ? (uint32_t)b.v[2] : (uint32_t)b.v[1]);
+    uint32_t b0 = use4 ? (uint32_t)b.v[2] : (use3 ? (uint32_t)b.v[1] : (uint32_t)b.v[0]);
+    uint32_t rsh = (uint32_t)(31 - __clz(m_top));
+    uint32_t a_lo = (a2 << 31) | (a1 << 1) | (a0 >> 29);
+    uint32_t a_hi = a2 >> 1;
+    uint32_t b_lo = (b2 << 31) | (b1 << 1) | (b0 >> 29);
+    uint32_t b_hi = b2 >> 1;
+    uint32_t at = __funnelshift_r(a_lo, a_hi, rsh);
+    uint32_t bt = __funnelshift_r(b_lo, b_hi, rsh);
+    uint64_t xa_n = ((uint64_t)at << 30) | (uint32_t)a.v[0];
+    uint64_t xb_n = ((uint64_t)bt << 30) | (uint32_t)b.v[0];
+    uint64_t xa_s = ((uint64_t)(uint32_t)a.v[2] << 60) | ((uint64_t)(uint32_t)a.v[1] << 30) | (uint32_t)a.v[0];
+    uint64_t xb_s = ((uint64_t)(uint32_t)b.v[2] << 60) | ((uint64_t)(uint32_t)b.v[1] << 30) | (uint32_t)b.v[0];
+    xa = small ? xa_s : xa_n;
+    xb = small ? xb_s : xb_n;
 }
 
 /* Linear-combination modular update: computes (f*u + g*v) * 2^{-30} mod p
@@ -1023,6 +1015,30 @@ __device__ __forceinline__ s150 pornin_update_uv_one(const s150 &u, const s150 &
     c = mad_wide_s32((int32_t)P30_3, m, mad_wide_s32(g, v.v[3], mad_wide_s32(f, u.v[3], c))); res.v[2] = (int32_t)c & (int32_t)MASK30; c >>= 30;
     c = mad_wide_s32((int32_t)P30_4, m, mad_wide_s32(g, v.v[4], mad_wide_s32(f, u.v[4], c))); res.v[3] = (int32_t)c & (int32_t)MASK30; res.v[4] = (int32_t)(c >> 30);
     return res;
+}
+
+__device__ __forceinline__ void pornin_update_uv_pair(
+    const s150 &u, const s150 &v,
+    int32_t f0, int32_t g0, int32_t f1, int32_t g1,
+    int32_t u_neg, int32_t v_neg,
+    s150 &u_n, s150 &v_n)
+{
+    int32_t m0 = (f0 & u_neg) + (g0 & v_neg);
+    int32_t m1 = (f1 & u_neg) + (g1 & v_neg);
+    int64_t c0 = mad_wide_s32(g0, v.v[0], mul_wide_s32(f0, u.v[0]));
+    int64_t c1 = mad_wide_s32(g1, v.v[0], mul_wide_s32(f1, u.v[0]));
+    m0 -= (int32_t)(((PINV30 * (uint32_t)c0) + (uint32_t)m0) & MASK30);
+    m1 -= (int32_t)(((PINV30 * (uint32_t)c1) + (uint32_t)m1) & MASK30);
+    c0 = mad_wide_s32((int32_t)P30_0, m0, c0) >> 30;
+    c1 = mad_wide_s32((int32_t)P30_0, m1, c1) >> 30;
+    c0 = mad_wide_s32((int32_t)P30_1, m0, mad_wide_s32(g0, v.v[1], mad_wide_s32(f0, u.v[1], c0))); u_n.v[0] = (int32_t)c0 & (int32_t)MASK30; c0 >>= 30;
+    c1 = mad_wide_s32((int32_t)P30_1, m1, mad_wide_s32(g1, v.v[1], mad_wide_s32(f1, u.v[1], c1))); v_n.v[0] = (int32_t)c1 & (int32_t)MASK30; c1 >>= 30;
+    c0 = mad_wide_s32((int32_t)P30_2, m0, mad_wide_s32(g0, v.v[2], mad_wide_s32(f0, u.v[2], c0))); u_n.v[1] = (int32_t)c0 & (int32_t)MASK30; c0 >>= 30;
+    c1 = mad_wide_s32((int32_t)P30_2, m1, mad_wide_s32(g1, v.v[2], mad_wide_s32(f1, u.v[2], c1))); v_n.v[1] = (int32_t)c1 & (int32_t)MASK30; c1 >>= 30;
+    c0 = mad_wide_s32((int32_t)P30_3, m0, mad_wide_s32(g0, v.v[3], mad_wide_s32(f0, u.v[3], c0))); u_n.v[2] = (int32_t)c0 & (int32_t)MASK30; c0 >>= 30;
+    c1 = mad_wide_s32((int32_t)P30_3, m1, mad_wide_s32(g1, v.v[3], mad_wide_s32(f1, u.v[3], c1))); v_n.v[2] = (int32_t)c1 & (int32_t)MASK30; c1 >>= 30;
+    c0 = mad_wide_s32((int32_t)P30_4, m0, mad_wide_s32(g0, v.v[4], mad_wide_s32(f0, u.v[4], c0))); u_n.v[3] = (int32_t)c0 & (int32_t)MASK30; u_n.v[4] = (int32_t)(c0 >> 30);
+    c1 = mad_wide_s32((int32_t)P30_4, m1, mad_wide_s32(g1, v.v[4], mad_wide_s32(f1, u.v[4], c1))); v_n.v[3] = (int32_t)c1 & (int32_t)MASK30; v_n.v[4] = (int32_t)(c1 >> 30);
 }
 
 __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
@@ -1058,7 +1074,7 @@ __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
         }
         uint64_t fg0 = 1ULL << 32, fg1 = 1ULL;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-        #pragma unroll 10
+        #pragma unroll
         for (int i = 0; i < 30; i++) {
             uint64_t xa_n, xb_n, a_n, b_n;
             asm("{\n\t.reg .pred p_odd, p_sw;\n\t.reg .u32 xlo;\n\t"
@@ -1111,9 +1127,12 @@ __device__ __noinline__ u140m mont_inv28_divsteps_ee(u140m a_in) {
             a = a_n; b = b_n;
         }
         int32_t u_neg = u.v[4] >> 31, v_neg = v.v[4] >> 31;
-        s150 v_n = pornin_update_uv_one(u, v, f1, g1, u_neg, v_neg);
-        if (exact && __all_sync(amask, xa == 0ULL)) { v = v_n; break; }
-        s150 u_n = pornin_update_uv_one(u, v, f0, g0, u_neg, v_neg);
+        if (exact && __all_sync(amask, xa == 0ULL)) {
+            v = pornin_update_uv_one(u, v, f1, g1, u_neg, v_neg);
+            break;
+        }
+        s150 u_n, v_n;
+        pornin_update_uv_pair(u, v, f0, g0, f1, g1, u_neg, v_neg, u_n, v_n);
         u = u_n; v = v_n;
     }
 
