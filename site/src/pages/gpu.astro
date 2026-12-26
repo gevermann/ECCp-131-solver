@@ -259,7 +259,7 @@ const gpuArticleLd = {
           <text x="751" y="534" fill="#e6edf7" font-size="10.5" font-weight="700">PR #5</text>
           <text x="751" y="548" fill="#7c8fa9" font-size="9">Pornin XGCD</text>
 
-          <text x="884" y="534" fill="#34d399" font-size="10.5" font-weight="700">PR #6 (main)</text>
+          <text x="884" y="534" fill="#34d399" font-size="10.5" font-weight="700">PR #6 (M=1024)</text>
           <text x="884" y="548" fill="#8b9bb4" font-size="9">34.21 B/s opt</text>
         </g>
       </svg>
@@ -315,9 +315,10 @@ const gpuArticleLd = {
           Strips snapshot and <code>max_len</code> checks out of the <strong>4,080-step</strong> pure-fast
           ping-pong loop (widened from <code>M=1,024</code> to <code>SNAP_MASK=4095 / M=4,096</code> in PR #34,
           alongside branchless <code>BL_BASE_U30</code> Pornin inversion: <strong>+1.83%</strong> wall-clock /{" "}
-          <strong>+3.55%</strong>/clock at 500 W, <strong>+2.59%</strong>/clock /{" "}
-          <strong>+0.92&ndash;1.80%</strong> thermally soaked at 600 W &mdash; projecting{" "}
-          <strong>~33.3&ndash;33.6 B/s</strong> soak on cooler <code>CUDA 13.3</code> silicon &mdash; and{" "}
+          <strong>+3.55%</strong>/clock at 500 W, <strong>+2.32&ndash;2.59%</strong>/clock /{" "}
+          <strong>+1.07&ndash;1.56%</strong> wall-clock at 600 W (<code>33.84 B/s</code> cool peak;{" "}
+          <strong>~33.4&ndash;33.5 B/s</strong> soak / <strong>~34.6&ndash;34.7 B/s</strong> peak projected on{" "}
+          <code>CUDA 13.3</code> silicon) and{" "}
           <strong>+2.7&ndash;3.4%</strong> live on RTX 5080; <code>SNAP_WINDOW=16</code> catches fruitless
           cycles through length 16;
           <code>active = 99.9992%</code>), catches up escaped short-cycle walks on-GPU with zero host sync, keeps
@@ -434,16 +435,17 @@ const gpuArticleLd = {
             <tr class="best">
               <td><strong>600 W <span class="tag green">PR #34 main (M=4096)</span></strong></td>
               <td class="num"><strong>12</strong></td>
-              <td class="num"><strong>31.17*</strong></td>
-              <td class="num"><strong>44.08*</strong></td>
-              <td class="num"><strong>51.95 Mst/J*</strong></td>
+              <td class="num"><strong>33.84*</strong></td>
+              <td class="num"><strong>47.85*</strong></td>
+              <td class="num"><strong>56.39 Mst/J*</strong></td>
             </tr>
           </tbody>
         </table>
         <p class="k-sub" style="margin-top:8px">
-          *Warm <code>CUDA 13.0</code> host (<code>84 &deg;C / 2,401 MHz</code>): same-GPU AB/BA measured{" "}
-          <strong>+2.59%/clock</strong> (+0.92&ndash;1.80% soaked wall-clock vs. PR #6, or{" "}
-          <strong>+3.72%/MHz</strong> vs. cooler <code>CUDA 13.3</code> soak; ~33.3&ndash;33.6 B/s projected on cool silicon).
+          *Cooler <code>CUDA 13.0</code> host (<code>65.7 &deg;C / 2,611 MHz</code>, peak <code>33.84 B/s</code>). Same-GPU AB/BA vs. PR #6
+          measured <strong>32.56 &rarr; 32.91 B/s (+1.07% wall-clock, +1.56% at steady 76.6 &deg;C, +2.32%/clock)</strong>;
+          warmer host confirmed <strong>+2.59%/clock</strong> (<code>0.01293&ndash;0.01299</code> vs.{" "}
+          <code>0.01252&ndash;0.01267 B/s/MHz</code> pre-PR #34).
         </p>
       </div>
     </div>
