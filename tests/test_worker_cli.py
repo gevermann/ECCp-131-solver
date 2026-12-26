@@ -611,6 +611,7 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
             "gpu.html": "https://eccp131.org/gpu",
             "blog.html": "https://eccp131.org/blog",
             "blog/dabbling-in-cryptography.html": "https://eccp131.org/blog/dabbling-in-cryptography",
+            "blog/could-you-build-an-asic-for-eccp131.html": "https://eccp131.org/blog/could-you-build-an-asic-for-eccp131",
             "about.html": "https://eccp131.org/about",
             "privacy.html": "https://eccp131.org/privacy",
         }
@@ -627,7 +628,10 @@ class TestWebJoinTabsAndReleaseLinks(unittest.TestCase):
             m_desc = re.search(r'<meta name="description" content="([^"]+)"\s*/?>', html)
             self.assertIsNotNone(m_desc, f"missing description in {fname}")
             self.assertLessEqual(len(m_desc.group(1)), 165, f"description too long in {fname}")
-            self.assertRegex(html, r'<meta property="og:image" content="https://eccp131\.org/og-card\.png"\s*/?>')
+            if fname == "blog/could-you-build-an-asic-for-eccp131.html":
+                self.assertRegex(html, r'<meta property="og:image" content="https://eccp131\.org/images/og-asic-eccp131\.png"\s*/?>')
+            else:
+                self.assertRegex(html, r'<meta property="og:image" content="https://eccp131\.org/og-card\.png"\s*/?>')
             self.assertIn('<meta property="og:image:alt" content="', html)
             self.assertRegex(html, r'<meta name="twitter:card" content="summary_large_image"\s*/?>')
             self.assertRegex(html, r'<meta name="twitter:creator" content="@dadstrengthday"\s*/?>')
