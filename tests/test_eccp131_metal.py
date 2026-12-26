@@ -124,7 +124,7 @@ class EccP131MetalTests(unittest.TestCase):
             w=12, num_threads=64, batch_per_thread=16,
             max_len=4096, rng_t=itertools.count(90_000).__next__,
         ) as solver:
-            dps = solver.step(1024, auto_replace=True)
+            dps = solver.step(s131.SNAP_MASK + 1, auto_replace=True)
             self.assertGreater(len(dps), 20)
             self.assertTrue(solver.is_phase_aligned)
             for dp in dps[:25]:

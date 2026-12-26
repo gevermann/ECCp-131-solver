@@ -133,10 +133,10 @@ class EccP131VulkanTests(unittest.TestCase):
         for w_val in (28, 30, 32):
             with s131.EccP131VulkanSolver(
                 w=w_val, num_threads=64, batch_per_thread=16,
-                max_len=2048, rng_t=itertools.count(2000 + w_val * 100).__next__,
+                max_len=8192, rng_t=itertools.count(2000 + w_val * 100).__next__,
             ) as solver:
                 self.assertTrue(solver.is_phase_aligned)
-                solver.step(1035, auto_replace=False)
+                solver.step(4107, auto_replace=False)
                 self.assertTrue(solver.is_phase_aligned)
                 for idx in (0, 1, 31, 32, 63, 64 * 8 + 5, 64 * 15 + 63):
                     st = solver.get_walk_state(idx)
@@ -146,18 +146,18 @@ class EccP131VulkanTests(unittest.TestCase):
                         (st["x"], st["y"], st["branch_j"], st["snap_x"]),
                         (ref[0], ref[1], ref[4], ref[5]),
                     )
-                solver.step(2048 - 1035, auto_replace=False)
+                solver.step(8192 - 4107, auto_replace=False)
                 self.assertGreater(solver.abandoned, 0)
                 for idx in (0, 31, 63, 64 * 15 + 63):
                     st = solver.get_walk_state(idx)
                     self.assertEqual(st["active"], 0)
-                    self.assertLessEqual(st["steps"], 2048)
+                    self.assertLessEqual(st["steps"], 8192)
 
         with s131.EccP131VulkanSolver(
             w=12, num_threads=64, batch_per_thread=16,
             max_len=4096, rng_t=itertools.count(90_000).__next__,
         ) as solver:
-            dps = solver.step(1024, auto_replace=True)
+            dps = solver.step(s131.SNAP_MASK + 1, auto_replace=True)
             self.assertGreater(len(dps), 20)
             self.assertTrue(solver.is_phase_aligned)
             for dp in dps[:25]:
