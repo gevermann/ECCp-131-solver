@@ -1,0 +1,85 @@
+{
+  "host": {
+    "cpu_name": "AMD EPYC 9655 96-Core Processor",
+    "offer_id": 44176944,
+    "contract_id": 68033826,
+    "eff": 96,
+    "cgroup_cpu_max": "9216000 100000",
+    "dph_total": 1.5008333333333335
+  },
+  "winner": {
+    "source": "benchmarks/eccp131_cpu_avx512_v8.c",
+    "config": "gcc 13.3 -O3 -std=c11 -march=znver5 -fno-unroll-loops -falign-loops=64 -DB_SUB=768 -DILP2_MODE=0 -DUSE_LOAD_VEC=1 -DTIGHT_LIVE=0 -DUSE_SQR_X2=0 -DCOMPACT_V2=1",
+    "st_kb": 732.1,
+    "r1_raw_bps": 144833569.4,
+    "r1_plain_eq_bps": 204825598.2,
+    "r96_med_raw_bps": 8967877124.3,
+    "r96_med_plain_eq_bps": 12682493454.88049,
+    "r96_spread_pct": 0.7819106392525698,
+    "r96_runs_raw_bps": [
+      8938879453.9,
+      9023353503.4,
+      8967877124.3,
+      8970956114.7,
+      8883111932.7
+    ]
+  },
+  "baseline_v3_recheck": {
+    "r96_med_raw_bps": 7043736615.5,
+    "r96_runs_raw_bps": [
+      7050382701.5,
+      7043736615.5,
+      6993209015.3,
+      7069920948.5,
+      6955680225.1
+    ]
+  },
+  "progression_raw_bps": {
+    "v1": 4182000000.0,
+    "v2": 5182000000.0,
+    "v3": 7043736615.5,
+    "v4_lay2_cj1": 7755200000.0,
+    "v5_fermat": 8325300000.0,
+    "v6_noinline_fermat": 8276600000.0,
+    "v7_peel_p1_ilp2_vec": 8658700000.0,
+    "v8_peel_p2_vec_i0": 8967877124.3
+  },
+  "plateau_variants": [
+    {
+      "name": "b768_g13_no_al64",
+      "med_raw_bps": 8967877124.3,
+      "spread_pct": 0.7819106392525698,
+      "delta_vs_win_pct": 0.0
+    },
+    {
+      "name": "b832_g13_no_al64",
+      "med_raw_bps": 8962448870.0,
+      "spread_pct": 0.5125328369097825,
+      "delta_vs_win_pct": -0.06052998078319716
+    },
+    {
+      "name": "b768_g13_unr_al64",
+      "med_raw_bps": 8958569075.6,
+      "spread_pct": 0.22279281916083205,
+      "delta_vs_win_pct": -0.10379322297778826
+    },
+    {
+      "name": "b1024_g13_no_al64",
+      "med_raw_bps": 8867926044.5,
+      "spread_pct": 0.5849905230341254,
+      "delta_vs_win_pct": -1.11454559885934
+    },
+    {
+      "name": "b768_g13_no_nt92",
+      "med_raw_bps": 8903975856.3,
+      "spread_pct": 0.453239753805554,
+      "delta_vs_win_pct": -0.7125573545923025
+    },
+    {
+      "name": "b768_g13_hp0",
+      "med_raw_bps": 8903713806.7,
+      "spread_pct": 0.42285653006578167,
+      "delta_vs_win_pct": -0.7154794463690495
+    }
+  ]
+}
