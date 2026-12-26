@@ -27,7 +27,7 @@
 #define TABLE_LEN 256u
 
 static const uint32_t MASK28          = 0x0fffffffu;
-static const uint64_t SNAP_MASK       = 1023ULL;
+static const uint64_t SNAP_MASK       = 4095ULL;
 static const uint32_t SNAP_WINDOW     = 16u;
 static const size_t   INIT_CHUNK_MAX  = 65536u;
 static const uint32_t CATCHUP_TGS     = 64u;

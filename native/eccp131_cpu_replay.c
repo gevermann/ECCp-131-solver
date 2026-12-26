@@ -33,7 +33,7 @@ static inline int eccp131_ctz32(uint32_t x) {
 static const uint32_t MASK28      = 0x0fffffffu;
 static const uint32_t MASK30      = 0x3fffffffu;
 static const uint32_t TABLE_MASK  = 255u;
-static const uint64_t SNAP_MASK   = 1023ULL;
+static const uint64_t SNAP_MASK   = 4095ULL;
 static const uint32_t SNAP_WINDOW = 16u;
 
 /* Certicom ECCp-131 prime p in 5x28-bit little-endian limbs */

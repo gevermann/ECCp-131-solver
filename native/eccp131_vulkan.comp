@@ -41,7 +41,7 @@ const uint MASK28          = 0x0fffffffu;
 const uint MASK30          = 0x3fffffffu;
 const uint TABLE_LEN       = 256u;
 const uint TABLE_MASK      = 255u;
-const uint64_t SNAP_MASK   = uint64_t(1023u);
+const uint64_t SNAP_MASK   = uint64_t(4095u);
 const uint SNAP_WINDOW     = 16u;
 const uint64_t DEGEN_FLAG  = uint64_t(1u) << 63u;
 

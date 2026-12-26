@@ -97,11 +97,11 @@ class EccP131MetalTests(unittest.TestCase):
         for w_val in (28, 30, 32):
             with s131.EccP131MetalSolver(
                 w=w_val, num_threads=64, batch_per_thread=16,
-                max_len=2048, rng_t=itertools.count(2000 + w_val * 100).__next__,
+                max_len=8192, rng_t=itertools.count(2000 + w_val * 100).__next__,
             ) as solver:
                 self.assertTrue(solver.is_phase_aligned)
-                # Step 1035 crosses snap window (0..16), fast window (16..1024), snap save at 1024, and second snap window!
-                solver.step(1035, auto_replace=False)
+                # Step 4107 crosses snap window (0..16), fast window (16..4096), snap save at 4096, and second snap window!
+                solver.step(4107, auto_replace=False)
                 self.assertTrue(solver.is_phase_aligned)
                 for idx in (0, 1, 31, 32, 63, 64 * 8 + 5, 64 * 15 + 63):
                     st = solver.get_walk_state(idx)
@@ -111,13 +111,13 @@ class EccP131MetalTests(unittest.TestCase):
                         (st["x"], st["y"], st["branch_j"], st["snap_x"]),
                         (ref[0], ref[1], ref[4], ref[5]),
                     )
-                # Advance to exact max_len=2048 -> all remaining active slots must abandon cleanly
-                solver.step(2048 - 1035, auto_replace=False)
+                # Advance to exact max_len=8192 -> all remaining active slots must abandon cleanly
+                solver.step(8192 - 4107, auto_replace=False)
                 self.assertGreater(solver.abandoned, 0)
                 for idx in (0, 31, 63, 64 * 15 + 63):
                     st = solver.get_walk_state(idx)
                     self.assertEqual(st["active"], 0)
-                    self.assertLessEqual(st["steps"], 2048)
+                    self.assertLessEqual(st["steps"], 8192)
 
         # General w=12 with frequent DPs, cycle escapes, and auto_replace=True
         with s131.EccP131MetalSolver(

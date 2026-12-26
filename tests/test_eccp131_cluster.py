@@ -3830,6 +3830,71 @@ class EccP131ClusterTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "walk_config mismatch"):
                         w_bad.run(max_batches=1)
 
+    def test_legacy_m1024_archive_and_state_migration_compat(self):
+        """Verify existing M=1024 (0x1000003ff10) archive.dpbin, index_meta.json, and state.json
+        migrate seamlessly under M=4096 (0x100000fff10) while rejecting legacy M=1024 workers."""
+        w = 4
+        tbl = tuple(s131.build_eccp131_table())
+        legacy_magic = c131.LEGACY_WALK_CONFIG_MAGIC
+        legacy_digest = s131._solver_config_digest(w, s131.ECCP131_Q_POINT, b"eccp131-v1", tbl, walk_config_magic=legacy_magic)
+        self.assertEqual(legacy_magic, 0x1000003FF10)
+        self.assertEqual(s131.WALK_CONFIG_MAGIC, 0x100000FFF10)
+
+        with tempfile.TemporaryDirectory() as td:
+            dpath = Path(td)
+            (dpath / "shards").mkdir(parents=True, exist_ok=True)
+            # Build one valid legacy DP record using LEGACY_SNAP_MASK=1023
+            rc_l, rep_l = c131.audit_or_replay_dp_walk(123, 5, tbl, w, snap_mask=c131.LEGACY_SNAP_MASK)
+            self.assertEqual(rc_l, 0)
+            self.assertIsNotNone(rep_l)
+            dp_legacy = _find_first_real_dp(1000, tbl, w=w)
+            raw_leg = c131.pack_dpbin_record(dp_legacy)
+            leg_hdr = c131.make_dpbin_header(w, legacy_digest, walk_config_magic=legacy_magic)
+            (dpath / "archive.dpbin").write_bytes(leg_hdr + raw_leg)
+            # Write legacy coordinator_state.json referencing M=1024 magic
+            (dpath / "coordinator_state.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "w": w,
+                    "walk_config_magic": legacy_magic,
+                    "cfg_digest_hex": legacy_digest.hex(),
+                    "state_gen": 1,
+                    "next_seed": 50000,
+                    "reclaimed_ranges": [],
+                    "leases": {},
+                    "workers": {"trusted:old": {"worker_id": "old", "dps_accepted": 1, "dp_steps_accepted": dp_legacy["steps"], "team_dps": {"OldTeam": 1}, "team_dp_steps": {"OldTeam": dp_legacy["steps"]}, "last_seen": 1.0}},
+                    "teams": {"OldTeam": {"team": "OldTeam", "dps_accepted": 1, "dp_steps_accepted": dp_legacy["steps"], "last_seen": 1.0}},
+                }),
+                encoding="utf-8",
+            )
+
+            with c131.CoordinatorState(dpath, w=w, auth_token="tok", allow_public_workers=True) as coord:
+                # Original archive.dpbin header preserved intact for safe rollback
+                self.assertEqual((dpath / "archive.dpbin").read_bytes()[:len(leg_hdr)], leg_hdr)
+                self.assertTrue(coord.store._legacy_dp_compat)
+                self.assertEqual(coord.store._legacy_cutoff_records, 1)
+                self.assertEqual(coord.store.active_records, 1)
+                self.assertEqual(coord.next_seed, 50000)
+                # coordinator_state.json upgraded immediately to new M=4096 magic
+                st_doc = json.loads((dpath / "coordinator_state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_doc["walk_config_magic"], s131.WALK_CONFIG_MAGIC)
+                self.assertEqual(st_doc["cfg_digest_hex"], coord.store.cfg_digest.hex())
+                # New M=1024 worker registration is strictly rejected
+                with self.assertRaisesRegex(ValueError, "walk_config_magic mismatch"):
+                    coord.acquire_lease("legacy-m1024", walk_config_magic=legacy_magic)
+                # New M=4096 worker appends cleanly alongside legacy record
+                l_new = coord.acquire_lease("new-m4096", requested_seeds=100, bearer_token="tok", team="NewTeam")["lease"]
+                dp_new = _find_first_real_dp(l_new["seed_lo"], tbl, w=w)
+                coord.submit_dpbin(l_new["lease_id"], l_new["lease_token"], 1, c131.pack_dpbin_record(dp_new), steps_delta=100)
+                coord.store.flush_collisions()
+                self.assertEqual(coord.store.active_records, 2)
+
+            # Second reopen preserves legacy_cutoff_records == 1 (only pre-upgrade records)
+            with c131.CoordinatorState(dpath, w=w, auth_token="tok", allow_public_workers=True) as coord2:
+                self.assertTrue(coord2.store._legacy_dp_compat)
+                self.assertEqual(coord2.store._legacy_cutoff_records, 1)
+                self.assertEqual(coord2.store.active_records, 2)
+
     def test_async_audit_reservoir_multi_worker_and_bernoulli_sampling(self):
         """Verify multi-worker Algorithm-R audit reservoir never 503-blocks high-rate
         untrusted uploads, guarantees first-batch auditing when audit_samples_untrusted=0,
