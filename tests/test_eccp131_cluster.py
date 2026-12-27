@@ -3894,6 +3894,32 @@ class EccP131ClusterTests(unittest.TestCase):
                 self.assertTrue(coord2.store._legacy_dp_compat)
                 self.assertEqual(coord2.store._legacy_cutoff_records, 1)
                 self.assertEqual(coord2.store.active_records, 2)
+                # Cross-cutoff same-t, same-(x, y), different-steps duplicate (M=1024 vs M=4096)
+                # is tombstoned immediately WITHOUT invoking expensive C11 walk replay!
+                dp_cross = dict(dp_legacy)
+                dp_cross["steps"] = int(dp_legacy["steps"]) + 123
+                orig_replay = c131.audit_or_replay_dp_walk
+                replay_calls = 0
+
+                def _counting_replay(*a, **kw):
+                    nonlocal replay_calls
+                    replay_calls += 1
+                    return orig_replay(*a, **kw)
+
+                c131.audit_or_replay_dp_walk = _counting_replay
+                try:
+                    coord2.store.ingest_dpbin_batch(
+                        c131.pack_dpbin_record(dp_cross),
+                        enforce_seed_range=False,
+                        seed_lo=0,
+                        seed_hi=0,
+                        wait_collisions=True,
+                    )
+                finally:
+                    c131.audit_or_replay_dp_walk = orig_replay
+                self.assertEqual(replay_calls, 0)
+                self.assertEqual(coord2.store.active_records, 2)
+                self.assertGreaterEqual(coord2.store.duplicate_records_pruned, 1)
 
     def test_async_audit_reservoir_multi_worker_and_bernoulli_sampling(self):
         """Verify multi-worker Algorithm-R audit reservoir never 503-blocks high-rate
