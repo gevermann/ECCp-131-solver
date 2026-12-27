@@ -4961,6 +4961,321 @@ class EccP131ClusterTests(unittest.TestCase):
                 sl2 = coord3._recent_dp_buckets[int(b_now) - 1]
                 self.assertEqual(sl2["st"], 0)
 
+    def test_part_b_remote_slot_checkpoints_and_probation_cutoff(self):
+        """Verify authenticated off-box slot-checkpoint locker, Worker A -> Worker B resume,
+        strict auth separation (admin_token rejected), SHA-256/bucket/owner guards,
+        expired-checkout reclaim, park(worker_id), and --probation-after-unix grandfathering."""
+        import hashlib as _hl
+        import struct as _st
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cdir = td_p / "coord"
+            worker_tok = "worker-secret-tok-123"
+            admin_tok = "admin-secret-tok-999"
+
+            # 1. Fail fast when remote_checkpoint=True without auth_token
+            with self.assertRaises(ValueError):
+                c131.DistributedLeaseWorker(
+                    "http://127.0.0.1:13100",
+                    td_p / "noauth",
+                    remote_checkpoint=True,
+                )
+
+            with c131.CoordinatorState(
+                cdir,
+                w=8,
+                auth_token=worker_tok,
+                admin_token=admin_tok,
+                allow_public_workers=True,
+                remote_ckpt_ttl_sec=0.25,
+                untrusted_probation_audits=2,
+                probation_after_unix=1_750_000_000.0,
+                max_steps_mult=6,
+            ) as coord:
+                srv = c131.CoordinatorHTTPServer(("127.0.0.1", 0), coord, dashboard_html_path=None)
+                port = srv.server_address[1]
+                base_url = f"http://127.0.0.1:{port}"
+                thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                thr.start()
+                try:
+                    # 2. Strict auth separation: unauthenticated and admin_token MUST get 403
+                    for bad_tok in (None, "wrong-tok", admin_tok):
+                        cli_bad = c131.CoordinatorClient(base_url, auth_token=bad_tok)
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_co:
+                            cli_bad.checkout_remote_checkpoint("bkt-1", "w-bad")
+                        self.assertEqual(ctx_co.exception.status_code, 403)
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_pk:
+                            cli_bad.park_remote_checkpoint(worker_id="w-bad")
+                        self.assertEqual(ctx_pk.exception.status_code, 403)
+                        fake_m = td_p / "fake.meta"
+                        fake_c = td_p / "fake.ckpt"
+                        fake_c.write_bytes(b"ckpt-bytes")
+                        fake_sha = _hl.sha256(b"ckpt-bytes").hexdigest()
+                        fake_m.write_text(json.dumps({
+                            "cfg_digest_hex": coord.store.cfg_digest.hex(),
+                            "slot_ckpt_sha256": fake_sha,
+                            "leases": [{"lease_id": "a" * 32}],
+                        }), encoding="utf-8")
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_up:
+                            cli_bad.upload_remote_checkpoint(None, "bkt-1", "w-bad", fake_m, fake_c, fake_sha)
+                        self.assertEqual(ctx_up.exception.status_code, 403)
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_dl:
+                            cli_bad.download_remote_checkpoint("a" * 32, td_p / "dm", td_p / "dc")
+                        self.assertEqual(ctx_dl.exception.status_code, 403)
+
+                    # 3. SHA-256 mismatch, cfg_digest mismatch, trailing \n, null bucket -> 400 (NOT 409)
+                    cli_ok = c131.CoordinatorClient(base_url, auth_token=worker_tok)
+                    # Register a real lease so dead-lease GC keeps synthetic test slots alive
+                    syn_lease = coord.acquire_lease("syn-owner", requested_seeds=100, bearer_token=worker_tok)["lease"]
+                    syn_lid = syn_lease["lease_id"]
+                    good_c = td_p / "good.ckpt"
+                    good_c.write_bytes(b"hello-world-ckpt")
+                    good_sha = _hl.sha256(b"hello-world-ckpt").hexdigest()
+                    bad_meta = td_p / "bad.meta"
+                    bad_meta.write_text(json.dumps({
+                        "cfg_digest_hex": "00" * 32,
+                        "slot_ckpt_sha256": good_sha,
+                        "leases": [{"lease_id": syn_lid}],
+                    }), encoding="utf-8")
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_cfg:
+                        cli_ok.upload_remote_checkpoint(None, "bkt-v", "w-1", bad_meta, good_c, good_sha)
+                    self.assertEqual(ctx_cfg.exception.status_code, 400)
+
+                    good_meta = td_p / "good.meta"
+                    good_meta.write_text(json.dumps({
+                        "cfg_digest_hex": coord.store.cfg_digest.hex(),
+                        "slot_ckpt_sha256": good_sha,
+                        "leases": [{"lease_id": syn_lid}],
+                    }), encoding="utf-8")
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_sha:
+                        cli_ok.upload_remote_checkpoint(None, "bkt-v", "w-1", good_meta, good_c, "f" * 64)
+                    self.assertEqual(ctx_sha.exception.status_code, 400)
+                    # Trailing newline in bucket & null JSON bucket rejected
+                    with self.assertRaises(ValueError):
+                        c131.RemoteCheckpointLocker._validate_bucket("bkt-v\n")
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_null_b:
+                        cli_ok._request_json(
+                            "POST",
+                            "/api/v1/slot-checkpoint/checkout",
+                            body=json.dumps({"bucket": None, "worker_id": "w-1"}).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                        )
+                    self.assertEqual(ctx_null_b.exception.status_code, 400)
+
+                    # 4. Upload, versioned bundle, park(worker_id) prefix boundary, park bumps gen,
+                    #    PUT to parked slot -> 409, TTL reclaim, zombie & stale X-Slot-Gen -> 409
+                    up1 = cli_ok.upload_remote_checkpoint(None, "bkt-v", "spot-1-gpu0", good_meta, good_c, good_sha, park=False)
+                    cid1 = up1["ckpt_id"]
+                    gen1 = up1["gen"]
+                    self.assertEqual(up1["status"], "checked_out")
+                    self.assertTrue(up1["bundle_file"].endswith(f".g{gen1}.bundle"))
+                    # Wrong prefix must NOT park spot-1-gpu0
+                    p_miss = cli_ok.park_remote_checkpoint(worker_id="spot-10")
+                    self.assertEqual(p_miss["count"], 0)
+                    # Wait for TTL expire -> Worker B reclaims cid1
+                    time.sleep(0.32)
+                    co_b = cli_ok.checkout_remote_checkpoint("bkt-v", "spot-2-gpu0")
+                    self.assertIsNotNone(co_b)
+                    self.assertEqual(co_b["ckpt_id"], cid1)
+                    self.assertTrue(co_b["reclaimed"])
+                    self.assertGreater(co_b["gen"], gen1)
+                    # Stale zombie spot-1-gpu0 trying to overwrite spot-2-gpu0 MUST fail with 409
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_z:
+                        cli_ok.upload_remote_checkpoint(cid1, "bkt-v", "spot-1-gpu0", good_meta, good_c, good_sha)
+                    self.assertEqual(ctx_z.exception.status_code, 409)
+                    # Same worker_id with stale fencing X-Slot-Gen MUST fail with 409
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_gen:
+                        cli_ok.upload_remote_checkpoint(
+                            cid1, "bkt-v", "spot-2-gpu0", good_meta, good_c, good_sha, expected_gen=gen1
+                        )
+                    self.assertEqual(ctx_gen.exception.status_code, 409)
+                    # park(worker_id="spot-2") matches spot-2-gpu0 cleanly and bumps gen
+                    p_hit = cli_ok.park_remote_checkpoint(worker_id="spot-2")
+                    self.assertEqual(p_hit["parked"], [cid1])
+                    # PUT against parked slot MUST fail with 409 (cannot undo park)
+                    with self.assertRaises(c131.CoordinatorHTTPError) as ctx_pk_put:
+                        cli_ok.upload_remote_checkpoint(
+                            cid1, "bkt-v", "spot-2-gpu0", good_meta, good_c, good_sha, expected_gen=co_b["gen"]
+                        )
+                    self.assertEqual(ctx_pk_put.exception.status_code, 409)
+                    # Download & verify roundtrip
+                    dl_m = td_p / "dl.meta"
+                    dl_c = td_p / "dl.ckpt"
+                    dl_doc = cli_ok.download_remote_checkpoint(
+                        cid1, dl_m, dl_c, expected_sha256=good_sha, expected_cfg_digest_hex=coord.store.cfg_digest.hex()
+                    )
+                    self.assertEqual(dl_c.read_bytes(), b"hello-world-ckpt")
+                    self.assertEqual(dl_doc["slot_ckpt_sha256"], good_sha)
+                    # Dead-lease GC: release syn_lease -> next checkout evicts cid1 automatically
+                    coord.release_lease(syn_lid, syn_lease["lease_token"])
+                    self.assertIsNone(cli_ok.checkout_remote_checkpoint("bkt-v", "spot-3-gpu0"))
+                    self.assertEqual(len(coord.remote_locker._entries), 0)
+                    # Clean out any leftover synthetic lease record before Worker A -> B test
+                    with coord._lock:
+                        coord.leases.pop(syn_lid, None)
+
+                    # 5. End-to-end Worker A -> stop (park, ignore release_on_stop) -> Worker B resume!
+                    _sim_factory = c131.CpuSimulatedWalkEngine
+
+                    wa = c131.DistributedLeaseWorker(
+                        base_url,
+                        td_p / "worker_a",
+                        worker_id="spot-a-gpu0",
+                        team="SpotTest",
+                        auth_token=worker_tok,
+                        num_threads=4,
+                        batch_per_thread=4,
+                        steps_per_call=16,
+                        lease_seeds=2048,
+                        checkpoint_interval_sec=0.05,
+                        heartbeat_interval_sec=60.0,
+                        spool_flush_dps=1000,
+                        spool_flush_interval_sec=60.0,
+                        engine_factory=_sim_factory,
+                        async_net_io=False,
+                        remote_checkpoint=True,
+                        remote_ckpt_bucket="cpu-sim-16",
+                    )
+                    # Pass release_on_stop=True to verify --remote-checkpoint overrides it and parks!
+                    res_a = wa.run(max_batches=4, release_on_stop=True)
+                    self.assertEqual(res_a["batches_ran"], 4)
+                    # Local files cleared after successful parked upload
+                    self.assertFalse(wa.slot_ckpt_path.exists())
+                    self.assertFalse(wa.lease_meta_path.exists())
+                    self.assertIsNotNone(wa._remote_ckpt_id)
+                    saved_ckpt_id = wa._remote_ckpt_id
+                    # Worker A's lease must still be ACTIVE (not released)
+                    active_lids_a = [
+                        lid for lid, lv in coord.leases.items()
+                        if lv.get("status") == "active" and lv.get("worker_id") == "spot-a-gpu0"
+                    ]
+                    self.assertEqual(len(active_lids_a), 1)
+                    orig_lid = active_lids_a[0]
+                    orig_cur = int(coord.leases[orig_lid]["confirmed_cursor"])
+
+                    # Worker B starts fresh with empty work_dir and DIFFERENT worker_id
+                    wb = c131.DistributedLeaseWorker(
+                        base_url,
+                        td_p / "worker_b",
+                        worker_id="spot-b-gpu0",
+                        team="SpotTest",
+                        auth_token=worker_tok,
+                        num_threads=4,
+                        batch_per_thread=4,
+                        steps_per_call=16,
+                        lease_seeds=2048,
+                        checkpoint_interval_sec=0.05,
+                        heartbeat_interval_sec=60.0,
+                        spool_flush_dps=1000,
+                        spool_flush_interval_sec=60.0,
+                        engine_factory=_sim_factory,
+                        async_net_io=False,
+                        remote_checkpoint=True,
+                        remote_ckpt_bucket="cpu-sim-16",
+                    )
+                    res_b = wb.run(max_batches=4, release_on_stop=False)
+                    self.assertEqual(res_b["batches_ran"], 4)
+                    self.assertEqual(wb._remote_ckpt_id, saved_ckpt_id)
+                    # Worker B MUST have resumed orig_lid instead of allocating a new lease!
+                    self.assertEqual(len(coord.leases), 1)
+                    self.assertIn(orig_lid, coord.leases)
+                    self.assertEqual(coord.leases[orig_lid]["status"], "active")
+                    self.assertGreaterEqual(int(coord.leases[orig_lid]["confirmed_cursor"]), orig_cur)
+                    self.assertFalse(wb.slot_ckpt_path.exists())
+                    self.assertFalse(wb.remote_ckpt_sidecar_path.exists())
+
+                    # Worker C third hop (A -> B -> C): proves Worker B parked cleanly with valid fencing gen!
+                    wc = c131.DistributedLeaseWorker(
+                        base_url,
+                        td_p / "worker_c",
+                        worker_id="spot-c-gpu0",
+                        team="SpotTest",
+                        auth_token=worker_tok,
+                        num_threads=4,
+                        batch_per_thread=4,
+                        steps_per_call=16,
+                        lease_seeds=2048,
+                        checkpoint_interval_sec=0.05,
+                        heartbeat_interval_sec=60.0,
+                        spool_flush_dps=1000,
+                        spool_flush_interval_sec=60.0,
+                        engine_factory=_sim_factory,
+                        async_net_io=False,
+                        remote_checkpoint=True,
+                        remote_ckpt_bucket="cpu-sim-16",
+                    )
+                    res_c = wc.run(max_batches=4, release_on_stop=False)
+                    self.assertEqual(res_c["batches_ran"], 4)
+                    self.assertEqual(wc._remote_ckpt_id, saved_ckpt_id)
+                    self.assertEqual(len(coord.leases), 1)
+                    self.assertFalse(wc._remote_ckpt_fenced)
+                    self.assertEqual(coord.remote_locker._entries[saved_ckpt_id]["status"], "parked")
+                    self.assertEqual(coord.remote_locker._entries[saved_ckpt_id]["worker_id"], "spot-c-gpu0")
+
+                    # 6. --probation-after-unix grandfathering
+                    # Historical worker (no first_seen) stays visible with audits_passed == 0
+                    with coord._lock:
+                        coord.workers["public:old-hist"] = {
+                            "worker_key": "public:old-hist",
+                            "worker_id": "old-hist",
+                            "team": "LegacyTeam",
+                            "team_dps": {"LegacyTeam": 5},
+                            "team_dp_steps": {"LegacyTeam": 1280},
+                            "trusted": False,
+                            "strikes": 0,
+                            "banned": False,
+                            "dps_accepted": 5,
+                            "dp_steps_accepted": 1280,
+                            "steps_reported": 1280,
+                            "batches_accepted": 1,
+                            "audits_passed": 0,
+                            "last_seen": time.time(),
+                        }
+                        coord.teams["LegacyTeam"] = {
+                            "team": "LegacyTeam",
+                            "dps_accepted": 5,
+                            "dp_steps_accepted": 1280,
+                            "batches_accepted": 1,
+                            "last_seen": time.time(),
+                        }
+                        coord.workers["public:new-pub"] = {
+                            "worker_key": "public:new-pub",
+                            "worker_id": "new-pub",
+                            "team": "NewTeam",
+                            "team_dps": {"NewTeam": 7},
+                            "team_dp_steps": {"NewTeam": 1792},
+                            "trusted": False,
+                            "strikes": 0,
+                            "banned": False,
+                            "dps_accepted": 7,
+                            "dp_steps_accepted": 1792,
+                            "steps_reported": 1792,
+                            "batches_accepted": 1,
+                            "audits_passed": 0,
+                            "first_seen": time.time(),
+                            "last_seen": time.time(),
+                        }
+                        coord.teams["NewTeam"] = {
+                            "team": "NewTeam",
+                            "dps_accepted": 7,
+                            "dp_steps_accepted": 1792,
+                            "batches_accepted": 1,
+                            "last_seen": time.time(),
+                        }
+                        coord._invalidate_leaderboard_cache()
+                    lb = coord.get_leaderboard(limit=50)
+                    w_handles = {r["handle"] for r in lb["workers"]}
+                    t_names = {r["team"] for r in lb["teams"]}
+                    self.assertIn("old-hist", w_handles)
+                    self.assertIn("LegacyTeam", t_names)
+                    self.assertNotIn("new-pub", w_handles)
+                    self.assertNotIn("NewTeam", t_names)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    thr.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

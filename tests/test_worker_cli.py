@@ -1647,6 +1647,7 @@ class TestDesktopIpcAndMsixPackager(unittest.TestCase):
             args.coordinator = "http://127.0.0.1:13100"
             args.work_dir = td
             args.release_on_stop = False
+            args.remote_checkpoint = False
             args.allow_insecure_http = False
             args.events_json = True
             args.control_stdin = False
