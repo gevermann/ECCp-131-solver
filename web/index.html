@@ -406,6 +406,10 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
         const rawMedSteps = finiteNum(d.median_steps, DEFAULT_MED_STEPS);
         const medSteps = rawMedSteps > 0 ? rawMedSteps : DEFAULT_MED_STEPS;
         const rateRaw = Math.max(0, finiteNum(d.rolling_raw_steps_per_sec, 0));
+        const hasVerifiedRate = d.rolling_verified_steps_per_sec !== undefined && d.rolling_verified_steps_per_sec !== null;
+        const rateVerified = hasVerifiedRate ? Math.max(0, finiteNum(d.rolling_verified_steps_per_sec, 0)) : rateRaw;
+        const retentionPct = (d.retention_pct !== undefined && d.retention_pct !== null) ? finiteNum(d.retention_pct, null) : null;
+        const rollingRetPct = (d.rolling_retention_pct !== undefined && d.rolling_retention_pct !== null) ? finiteNum(d.rolling_retention_pct, null) : null;
         const rawW = finiteNum(d.w, 30);
         const wBits = rawW > 0 ? rawW : 30;
         const dpStride = Math.pow(2, wBits);
@@ -419,7 +423,7 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
 
         const gpuHrsDone = estSteps / RTX5090_STEPS_PER_HR;
         const gpuHrsTarget = Math.round(expSteps / RTX5090_STEPS_PER_HR);
-        const rtx5090Equiv = rateRaw / RTX5090_RAW_SPS;
+        const rtx5090Equiv = rateVerified / RTX5090_RAW_SPS;
 
         const pill = el("status-pill");
         const stTxt = el("status-text");
@@ -427,15 +431,19 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
         stTxt.textContent = state.demo ? "DEMO PREVIEW" : (solved ? "SOLVED!" : "LIVE SEARCH");
 
         el("k-steps").textContent = fmtStepsHuman(estSteps);
-        el("k-steps-sub").textContent = `${fmtRatioProgress(estSteps, expSteps)} (${fmtStepsHuman(expSteps)})`;
+        el("k-steps-sub").textContent = (retentionPct !== null && totalDps > 0)
+          ? `${fmtRatioProgress(estSteps, expSteps)} · avg DP ${retentionPct.toFixed(1)}% of 2^${wBits}`
+          : `${fmtRatioProgress(estSteps, expSteps)} (${fmtStepsHuman(expSteps)})`;
         el("k-steps-gpu").textContent = `~${fmtGpuEquiv(gpuHrsDone)} of ~${gpuHrsTarget.toLocaleString()} RTX 5090-hrs`;
 
         el("k-prob").textContent = fmtProbHeadline(d.collision_probability, solved);
         el("k-prob-sub").textContent = `50/50 odds at ${fmtStepsHuman(medSteps)} steps`;
         el("k-prob-exact").textContent = fmtProbExact(d.collision_probability, solved);
 
-        el("k-rate").textContent = fmtRateHuman(rateRaw);
-        el("k-rate-sub").textContent = `~${fmtGpuEquiv(rtx5090Equiv)} RTX 5090 equiv. speed`;
+        el("k-rate").textContent = fmtRateHuman(rateVerified);
+        el("k-rate-sub").textContent = (hasVerifiedRate && rateRaw > 0 && rollingRetPct !== null)
+          ? `~${fmtGpuEquiv(rtx5090Equiv)} 5090 eq. · ${rollingRetPct.toFixed(0)}% of DP-implied`
+          : `~${fmtGpuEquiv(rtx5090Equiv)} RTX 5090 equiv. speed`;
         el("k-rate-gpu").textContent = `${activeWorkers} active worker${activeWorkers === 1 ? "" : "s"} (${activeLeases} lease${activeLeases === 1 ? "" : "s"})`;
 
         el("k-dps").textContent = totalDps.toLocaleString();
@@ -446,11 +454,11 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
           el("curve-eta").textContent = "Collision found — search complete!";
         } else if (estSteps >= expSteps) {
           el("curve-eta").textContent = "Past expected target — collision imminent";
-        } else if (rateRaw > 0) {
-          const days = (expSteps - estSteps) / (rateRaw * 86400);
-          el("curve-eta").textContent = `At current speed: ${fmtDuration(days)} (1,000 RTX 5090s ≈ 12 days)`;
+        } else if (rateVerified > 0) {
+          const days = (expSteps - estSteps) / (rateVerified * 86400);
+          el("curve-eta").textContent = `At current verified speed: ${fmtDuration(days)} (1,000 checkpointed RTX 5090s ≈ 12 days)`;
         } else {
-          el("curve-eta").textContent = `Avg. target: ${fmtStepsHuman(expSteps)} steps (~12 days on 1,000 RTX 5090s)`;
+          el("curve-eta").textContent = `Avg. target: ${fmtStepsHuman(expSteps)} steps (~12 days on 1,000 checkpointed RTX 5090s)`;
         }
         el("meta-note").textContent = `Updated ${new Date().toLocaleTimeString()} · ${totalContribs} contributors · ${totalTeams} teams`;
 
@@ -598,7 +606,10 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
           expected_progress_pct: (100 * est) / DEFAULT_EXP_STEPS,
           collision_probability: birthdayCdf(est),
           rolling_raw_steps_per_sec: 8.64e12,
+          rolling_verified_steps_per_sec: 8.64e12,
           rolling_equiv_steps_per_sec: 8.64e12 * Math.SQRT2,
+          retention_pct: 99.4,
+          rolling_retention_pct: 100.0,
           active_leases: 284,
           active_workers: 192,
           total_contributors: 348,
@@ -799,4 +810,4 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
 
       poll();
     })();
-  </script><footer class="dash-footer"><div><strong>Verification &amp; Fair Accounting:</strong> Leaderboard rankings and collision odds count only cryptographically verified, curve-valid distinguished points (never unverified self-reported step counters). Progress and birthday odds sum the exact verified walk length (<code>dp.steps</code>) of each unique archived checkpoint &mdash; accurately accounting for both long checkpointed runs and shorter volunteer sessions &mdash; while live 15-minute search speed tracks verified checkpoint arrival rate (<code>DPs &times; 2<sup>w</sup></code>). Untrusted public batches undergo C11 first-DP walk-replay spot auditing; caught cheaters are automatically banned and scrubbed from both individual and team totals.</div><div><strong>Prize Donation Pledge &amp; Research Attribution:</strong> Certicom/BlackBerry&rsquo;s 1997 ECC Challenge rules permit the sponsor to modify or discontinue the historical $20,000 prize at any time, so no payout is guaranteed. If the challenge is solved and any prize is awarded, <strong>100% of net proceeds will be donated to the <a class="inline-link" href="https://www.eff.org" target="_blank" rel="noopener noreferrer">Electronic Frontier Foundation (EFF)</a></strong>. Participation is purely for open cryptographic research; verified contributors and teams are permanently credited in the final archival report and IACR ePrint submission.</div><div><strong>Explore:</strong> <a class="inline-link" href="/math">The Math Behind ECCp-131</a> &middot; <a class="inline-link" href="/gpu">GPU Solver &amp; Speed Curve</a> &middot; <a class="inline-link" href="/blog">Blog</a> &middot; <a class="inline-link" href="/about">About</a> &middot; <a class="inline-link" href="/privacy">Privacy</a> &middot; <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver/releases/latest" target="_blank" rel="noopener noreferrer">Pre-Built Binaries &amp; SHA-256 Checksums</a> &middot; <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">Open Source on GitHub (MIT)</a></div></footer></div></body></html>
+  </script><footer class="dash-footer"><div><strong>Verification &amp; Fair Accounting:</strong> Leaderboard rankings and collision odds count only cryptographically verified, curve-valid distinguished points (never unverified self-reported step counters). Progress and birthday odds sum the exact verified walk length (<code>dp.steps</code>) of each unique archived checkpoint &mdash; accurately accounting for both long checkpointed runs and shorter volunteer sessions &mdash; while live 15-minute search speed tracks verified checkpoint steps (<code>sum(dp.steps) / window</code>) alongside DP-implied arrival rate (<code>DPs &times; 2<sup>w</sup></code>) and avg. DP length relative to <code>2<sup>w</sup></code>. Untrusted public batches undergo C11 first-DP walk-replay spot auditing; caught cheaters are automatically banned and scrubbed from both individual and team totals.</div><div><strong>Prize Donation Pledge &amp; Research Attribution:</strong> Certicom/BlackBerry&rsquo;s 1997 ECC Challenge rules permit the sponsor to modify or discontinue the historical $20,000 prize at any time, so no payout is guaranteed. If the challenge is solved and any prize is awarded, <strong>100% of net proceeds will be donated to the <a class="inline-link" href="https://www.eff.org" target="_blank" rel="noopener noreferrer">Electronic Frontier Foundation (EFF)</a></strong>. Participation is purely for open cryptographic research; verified contributors and teams are permanently credited in the final archival report and IACR ePrint submission.</div><div><strong>Explore:</strong> <a class="inline-link" href="/math">The Math Behind ECCp-131</a> &middot; <a class="inline-link" href="/gpu">GPU Solver &amp; Speed Curve</a> &middot; <a class="inline-link" href="/blog">Blog</a> &middot; <a class="inline-link" href="/about">About</a> &middot; <a class="inline-link" href="/privacy">Privacy</a> &middot; <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver/releases/latest" target="_blank" rel="noopener noreferrer">Pre-Built Binaries &amp; SHA-256 Checksums</a> &middot; <a class="inline-link" href="https://github.com/gevermann/ECCp-131-solver" target="_blank" rel="noopener noreferrer">Open Source on GitHub (MIT)</a></div></footer></div></body></html>

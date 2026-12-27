@@ -289,7 +289,7 @@ const techArticleLd = {
             <th class="num">Order Size</th>
             <th class="num">Expected Raw Steps</th>
             <th class="num">Relative Difficulty</th>
-            <th class="num">Est. RTX 5090-Hours</th>
+            <th class="num">Est. RTX 5090-Hours*</th>
             <th>Status</th>
           </tr>
         </thead>
@@ -328,6 +328,11 @@ const techArticleLd = {
           </tr>
         </tbody>
       </table>
+      <p class="k-sub" style="margin-top:8px;font-size:0.78rem;color:var(--muted)">
+        *Estimated RTX 5090-hours divide each curve&rsquo;s expected steps by the measured 131-bit step rate
+        (<code>34.2 B/s</code>) rather than 256-bit arithmetic, which is roughly <strong>2&ndash;4&times; slower</strong>{" "}
+        per step (increasing the 256-bit gap further without affecting the security conclusion).
+      </p>
     </div>
     <div class="callout">
       <strong>Put in perspective:</strong> If solving ECCp-131 takes ~12 days on 1,000 RTX 5090s, breaking a
