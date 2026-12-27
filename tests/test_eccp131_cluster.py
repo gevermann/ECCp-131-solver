@@ -5213,6 +5213,119 @@ class EccP131ClusterTests(unittest.TestCase):
                     self.assertEqual(coord.remote_locker._entries[saved_ckpt_id]["status"], "parked")
                     self.assertEqual(coord.remote_locker._entries[saved_ckpt_id]["worker_id"], "spot-c-gpu0")
 
+                    # 5b. Warmest-first checkout() prefers higher per_slot_steps_executed over newer updated_at
+                    warm_l = coord.acquire_lease("warm-w", requested_seeds=100, bearer_token=worker_tok)["lease"]
+                    cold_l = coord.acquire_lease("cold-w", requested_seeds=100, bearer_token=worker_tok)["lease"]
+                    wc_ckpt = td_p / "wc.ckpt"
+                    wc_ckpt.write_bytes(b"warm-cold-payload")
+                    wc_sha = _hl.sha256(b"warm-cold-payload").hexdigest()
+                    wm = td_p / "wm.meta"
+                    wm.write_text(json.dumps({
+                        "cfg_digest_hex": coord.store.cfg_digest.hex(),
+                        "slot_ckpt_sha256": wc_sha,
+                        "per_slot_steps_executed": 500_000,
+                        "leases": [{"lease_id": warm_l["lease_id"]}],
+                    }), encoding="utf-8")
+                    cm = td_p / "cm.meta"
+                    cm.write_text(json.dumps({
+                        "cfg_digest_hex": coord.store.cfg_digest.hex(),
+                        "slot_ckpt_sha256": wc_sha,
+                        "per_slot_steps_executed": 1_000,
+                        "leases": [{"lease_id": cold_l["lease_id"]}],
+                    }), encoding="utf-8")
+                    w_up = cli_ok.upload_remote_checkpoint(None, "bkt-warm", "w-warm", wm, wc_ckpt, wc_sha, park=True)
+                    time.sleep(0.02)
+                    cli_ok.upload_remote_checkpoint(None, "bkt-warm", "w-cold", cm, wc_ckpt, wc_sha, park=True)
+                    picked = cli_ok.checkout_remote_checkpoint("bkt-warm", "w-next")
+                    self.assertIsNotNone(picked)
+                    self.assertEqual(picked["ckpt_id"], w_up["ckpt_id"])
+
+                    # 5c. Parked checkpoint protects its referenced lease from reaping AND survives
+                    #     eviction past expires_at inside PARKED_LEASE_GRACE_SEC, and checkout() renews
+                    #     expires_at so the resumed lease is not immediately reaped!
+                    with coord._lock:
+                        coord.leases[cold_l["lease_id"]]["expires_at"] = time.time() - 10.0
+                        reaped_n = coord._reap_expired_leases_unlocked(time.time(), force=True)
+                        self.assertEqual(coord.leases[cold_l["lease_id"]]["status"], "active")
+                        self.assertEqual(reaped_n, 0)
+                    # Force _evict_dead_unlocked() via checkout() on an unrelated bucket (tests P0 #1)
+                    self.assertIsNone(cli_ok.checkout_remote_checkpoint("bkt-empty", "w-probe"))
+                    with coord.remote_locker._lock:
+                        cold_cids = [
+                            cid for cid, ent in coord.remote_locker._entries.items()
+                            if cold_l["lease_id"] in (ent.get("lease_ids") or ())
+                        ]
+                        self.assertEqual(len(cold_cids), 1)
+                    # Checking out while coordinator is closing must raise ServerBusyError (503)
+                    # without evicting/unlinking healthy parked bundles (Round 2 P1 #1)
+                    with coord._lock:
+                        coord._closed = True
+                    try:
+                        with self.assertRaises(c131.CoordinatorHTTPError) as ctx_closed:
+                            cli_ok.checkout_remote_checkpoint("bkt-warm", "w-resume-cold")
+                        self.assertEqual(ctx_closed.exception.status_code, 503)
+                    finally:
+                        with coord._lock:
+                            coord._closed = False
+                    with coord.remote_locker._lock:
+                        self.assertIn(cold_cids[0], coord.remote_locker._entries)
+                        self.assertTrue(
+                            coord.remote_locker._bundle_path(
+                                cold_cids[0], coord.remote_locker._entries[cold_cids[0]]
+                            ).is_file()
+                        )
+                    # Checking out the parked expired-lease slot must renew expires_at (tests P0 #2)
+                    resumed_cold = cli_ok.checkout_remote_checkpoint("bkt-warm", "w-resume-cold")
+                    self.assertIsNotNone(resumed_cold)
+                    self.assertEqual(resumed_cold["ckpt_id"], cold_cids[0])
+                    with coord._lock:
+                        self.assertGreater(coord.leases[cold_l["lease_id"]]["expires_at"], time.time())
+                        reaped_after = coord._reap_expired_leases_unlocked(time.time(), force=True)
+                        self.assertEqual(coord.leases[cold_l["lease_id"]]["status"], "active")
+                        self.assertEqual(reaped_after, 0)
+
+                    # 5d. PUT /new with overlapping lease_ids from same (bucket, worker_id) supersedes
+                    #     duplicate checked_out slot instead of leaking two slots (tests P2 #14)
+                    dup_l = coord.acquire_lease("dup-w", requested_seeds=100, bearer_token=worker_tok)["lease"]
+                    dm = td_p / "dm.meta"
+                    dm.write_text(json.dumps({
+                        "cfg_digest_hex": coord.store.cfg_digest.hex(),
+                        "slot_ckpt_sha256": wc_sha,
+                        "per_slot_steps_executed": 2_000,
+                        "leases": [{"lease_id": dup_l["lease_id"]}],
+                    }), encoding="utf-8")
+                    d_up1 = cli_ok.upload_remote_checkpoint(None, "bkt-dup", "w-dup-gpu0", dm, wc_ckpt, wc_sha, park=False)
+                    d_up2 = cli_ok.upload_remote_checkpoint(None, "bkt-dup", "w-dup-gpu0", dm, wc_ckpt, wc_sha, park=False)
+                    self.assertNotEqual(d_up1["ckpt_id"], d_up2["ckpt_id"])
+                    with coord.remote_locker._lock:
+                        self.assertNotIn(d_up1["ckpt_id"], coord.remote_locker._entries)
+                        self.assertIn(d_up2["ckpt_id"], coord.remote_locker._entries)
+
+                    # 5e. legacy_cutoff_records (including 0) survives a full shard rebuild on corrupt shard (tests P1 #9)
+                    rec_dir = td_p / "legacy_rebuild_store"
+                    (rec_dir / "shards").mkdir(parents=True, exist_ok=True)
+                    leg_magic = c131.LEGACY_WALK_CONFIG_MAGIC
+                    leg_tbl = tuple(s131.build_eccp131_table())
+                    leg_digest = s131._solver_config_digest(
+                        4, s131.ECCP131_Q_POINT, b"eccp131-v1", leg_tbl, walk_config_magic=leg_magic
+                    )
+                    dp_leg = _find_first_real_dp(1000, leg_tbl, w=4)
+                    (rec_dir / "archive.dpbin").write_bytes(
+                        c131.make_dpbin_header(4, leg_digest, walk_config_magic=leg_magic)
+                        + c131.pack_dpbin_record(dp_leg)
+                    )
+                    st_l1 = c131.RadixDpStore(rec_dir, w=4, max_steps=1000)
+                    self.assertTrue(st_l1._legacy_dp_compat)
+                    st_l1._legacy_cutoff_records = 0
+                    st_l1._save_index_meta_unlocked()
+                    st_l1._shard_path(0).write_bytes(b"corrupt")
+                    st_l1.close()
+                    st_l2 = c131.RadixDpStore(rec_dir, w=4, max_steps=1000)
+                    try:
+                        self.assertEqual(st_l2._legacy_cutoff_records, 0)
+                    finally:
+                        st_l2.close()
+
                     # 6. --probation-after-unix grandfathering
                     # Historical worker (no first_seen) stays visible with audits_passed == 0
                     with coord._lock:
