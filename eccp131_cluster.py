@@ -105,7 +105,7 @@ MAX_RECLAIMED_RANGES = 8192
 MAX_REMOTE_CKPT_BYTES = 96 * 1024 * 1024      # 96 MiB raw slot_ckpt.bin cap (< 100 MiB Cloudflare limit)
 MAX_REMOTE_CKPT_META_BYTES = 256 * 1024       # 256 KiB lease_meta.json cap
 MAX_REMOTE_CKPT_SLOTS = 512
-REMOTE_CKPT_TTL_SEC = 900.0                   # 15 min checkout timeout before auto-reclaim
+REMOTE_CKPT_TTL_SEC = 1200.0                  # 20 min checkout timeout before auto-reclaim
 REMOTE_CKPT_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 REMOTE_CKPT_BUCKET_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -8822,6 +8822,7 @@ class DistributedLeaseWorker:
                     return False
                 cur_id = self._remote_ckpt_id
                 cur_gen = self._remote_ckpt_gen
+            t_up0 = time.monotonic()
             for attempt in range(2):
                 try:
                     resp = self.client.upload_remote_checkpoint(
@@ -8869,13 +8870,14 @@ class DistributedLeaseWorker:
                         return False
                     self._log(
                         f"{self._worker_tag()} | Remote slot checkpoint upload failed "
-                        f"(HTTP {exc.status_code}); will retry"
+                        f"(HTTP {exc.status_code}, dt={time.monotonic() - t_up0:.1f}s); will retry"
                     )
                     return False
                 except Exception as exc:
                     self._log(
                         f"{self._worker_tag()} | Remote slot checkpoint upload error: "
-                        f"{type(exc).__name__}"
+                        f"{type(exc).__name__}: {_sanitize_log_text(str(exc), max_len=120)} "
+                        f"(dt={time.monotonic() - t_up0:.1f}s)"
                     )
                     return False
             return False
@@ -9202,7 +9204,7 @@ class DistributedLeaseWorker:
                         worker_id=self.worker_id,
                         expected_sha256=ck_info.get("slot_ckpt_sha256"),
                         expected_cfg_digest_hex=campaign["cfg_digest_hex"],
-                        timeout_sec=30.0,
+                        timeout_sec=120.0,
                     )
                     ck_gen_raw = ck_info.get("gen")
                     ck_gen = int(ck_gen_raw) if type(ck_gen_raw) is int and ck_gen_raw >= 0 else None
@@ -9657,7 +9659,7 @@ class DistributedLeaseWorker:
                                 c_bkt,
                                 park=False,
                                 cfg_digest_hex=campaign["cfg_digest_hex"],
-                                timeout_sec=30.0,
+                                timeout_sec=120.0,
                                 cancel_event=self._remote_ckpt_stop,
                             )
                         finally:
