@@ -435,7 +435,7 @@ const gpuArticleLd = {
             <tr class="best">
               <td><strong>600 W <span class="tag green">PR #34 main (M=4096)</span></strong></td>
               <td class="num"><strong>12</strong></td>
-              <td class="num"><strong>33.84*</strong></td>
+              <td class="num"><strong>33.84* (+1.07&ndash;1.56% AB/BA)</strong></td>
               <td class="num"><strong>47.85*</strong></td>
               <td class="num"><strong>56.39 Mst/J*</strong></td>
             </tr>
@@ -457,7 +457,8 @@ const gpuArticleLd = {
       Because AI/LLM renters pay a 20&ndash;35% VRAM premium for 24&ndash;32 GB cards while ECCp-131 needs only{" "}
       <strong>8&ndash;39 MB of L2 cache</strong>, blending mid-tier Blackwell GPUs (especially{" "}
       <strong>RTX 5070 Ti</strong> at <code>60.23 Mst/J</code>) with distressed-spot 5090s/4090s cuts a
-      30&ndash;90 day spot campaign by <strong>12&ndash;24% (&minus;$13k to &minus;$38k)</strong>. Our worker
+      30&ndash;90 day spot campaign by <strong>12&ndash;24% (&minus;$13k to &minus;$38k)</strong>{" "}
+      <em>(assuming persistent off-box walk-slot checkpointing to avoid <code>w=30</code> preemption loss)</em>. Our worker
       auto-selects optimal batch size per architecture (<code>B=12</code> on Blackwell, <code>B=16</code> on Ada
       for +4.7% free speedup on RTX 4090, <code>B=32</code> on Apple Metal) and ships <code>--min-raw-bps</code>{" "}
       to exit <code>78</code> immediately on thermally throttled cloud hosts.

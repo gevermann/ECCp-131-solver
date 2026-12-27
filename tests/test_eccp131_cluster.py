@@ -1274,10 +1274,12 @@ class EccP131ClusterTests(unittest.TestCase):
                             raw_dpbin=c131.pack_dpbin_record(_find_first_real_dp(l_sib["seed_lo"], std_tbl, w=w)),
                         )
                     self.assertEqual(ctx_q10.exception.status_code, 422)
-                    # Both l_sib AND sibling l_ip2 are now revoked and pub-ip2 is banned!
+                    # Cross-IP cheater isolation: l_sib is revoked & offending /64 is 24h-banned,
+                    # while honest l_ip2 from a different client_ip is protected against handle spoofing!
                     self.assertEqual(coord.leases[l_sib["lease_id"]]["status"], "revoked")
-                    self.assertEqual(coord.leases[l_ip2["lease_id"]]["status"], "revoked")
-                    self.assertTrue(coord.workers["public:pub-ip2"]["banned"])
+                    self.assertEqual(coord.leases[l_ip2["lease_id"]]["status"], "active")
+                    self.assertFalse(coord.workers["public:pub-ip2"].get("banned", False))
+                    self.assertGreater(coord._banned_ips.get("2001:db8:1111:2222::/64", 0.0), time.time())
 
                     # Astra-P2-4: Hold the 1 public_req_sem slot -> unauthenticated status gets 503,
                     # while Bearer-authenticated private worker still gets 200 OK!
@@ -4900,6 +4902,7 @@ class EccP131ClusterTests(unittest.TestCase):
 
                 with coord2._lock:
                     wk_pub = coord2.workers["public:pub-sybil"]
+                    coord2.leases[lid_pub]["dps_accepted"] = 5
                     wk_pub["dps_accepted"] = 5
                     wk_pub["dp_steps_accepted"] = 1000
                     wk_pub["team_dps"] = {"SybilTeam": 5}
@@ -4920,6 +4923,129 @@ class EccP131ClusterTests(unittest.TestCase):
                 self.assertEqual(len(lb_ok["workers"]), 1)
                 self.assertEqual(len(lb_ok["teams"]), 1)
                 self.assertEqual(lb_ok["active_workers"], 1)
+
+                # Untrusted heartbeat steps_delta must NOT inflate total_steps_reported
+                rep_before = coord2.get_status()["total_steps_reported"]
+                coord2.heartbeat_lease(lid_pub, tok_pub, steps_delta=(1 << 40))
+                self.assertEqual(coord2.get_status()["total_steps_reported"], rep_before)
+
+                # Cross-IP handle spoofing bans the ATTACKER IP without wiping honest contributor history
+                l_honest = coord2.acquire_lease("shared-pub", requested_seeds=100, client_ip="198.51.100.10", team="HonestTeam")["lease"]
+                l_spoof = coord2.acquire_lease("shared-pub", requested_seeds=100, client_ip="203.0.113.99", team="HonestTeam")["lease"]
+                with coord2._lock:
+                    coord2.leases[l_honest["lease_id"]]["dps_accepted"] = 3
+                    coord2.workers["public:shared-pub"]["dps_accepted"] = 3
+                    coord2.workers["public:shared-pub"]["dp_steps_accepted"] = 600
+                    coord2.workers["public:shared-pub"]["audits_passed"] = 2
+                    coord2.workers["public:shared-pub"]["team_dps"] = {"HonestTeam": 3}
+                    coord2.workers["public:shared-pub"]["team_dp_steps"] = {"HonestTeam": 600}
+                    coord2.teams["HonestTeam"] = {"team": "HonestTeam", "dps_accepted": 3, "dp_steps_accepted": 600, "last_seen": time.time()}
+                    coord2._penalize_untrusted_cheater_unlocked("public:shared-pub", l_spoof["lease_id"])
+                    self.assertEqual(coord2.leases[l_spoof["lease_id"]]["status"], "revoked")
+                    self.assertEqual(coord2.leases[l_honest["lease_id"]]["status"], "active")
+                    self.assertFalse(coord2.workers["public:shared-pub"].get("banned", False))
+                    self.assertGreater(coord2._banned_ips.get("203.0.113.99", 0.0), time.time())
+                with self.assertRaises(PermissionError):
+                    coord2.acquire_lease("new-evil-name", requested_seeds=100, client_ip="203.0.113.99")
+
+                # Probationary untrusted worker is excluded from global headline KPIs (verified_dp_steps & rolling rate)
+                with coord2._lock:
+                    now_k = time.time()
+                    coord2.workers["public:prob-kpi"] = {
+                        "worker_key": "public:prob-kpi",
+                        "worker_id": "prob-kpi",
+                        "team": "ProbTeam",
+                        "team_dps": {"ProbTeam": 100},
+                        "team_dp_steps": {"ProbTeam": 50_000},
+                        "trusted": False,
+                        "strikes": 0,
+                        "banned": False,
+                        "dps_accepted": 100,
+                        "dp_steps_accepted": 50_000,
+                        "steps_reported": 50_000,
+                        "batches_accepted": 1,
+                        "audits_passed": 0,
+                        "first_seen": now_k,
+                        "last_seen": now_k,
+                    }
+                    coord2._record_rolling_dp_unlocked(now_k, "public:prob-kpi", 100, steps=50_000)
+                    coord2._invalidate_leaderboard_cache()
+                lb_kpi = coord2.get_leaderboard()
+                self.assertEqual(lb_kpi["rolling_verified_steps_per_sec"], lb2["rolling_verified_steps_per_sec"])
+
+                # Round 2 review regressions:
+                # (a) Batch #1 exceeding untrusted_probation_max_steps is rejected before ingest
+                # (b) Per-IP probation step cap blocks handle rotation
+                # (c) scoped_only preserves historical verified credit even after old leases prune from self.leases
+                # (d) Untrusted submit_dpbin steps_delta is ignored
+                with coord2._lock:
+                    orig_cap = coord2.untrusted_probation_max_steps
+                    coord2.untrusted_probation_max_steps = 10
+                    coord2.workers["public:pruned-hist"] = {
+                        "worker_key": "public:pruned-hist",
+                        "worker_id": "pruned-hist",
+                        "team": "HistTeam",
+                        "team_dps": {"HistTeam": 50},
+                        "team_dp_steps": {"HistTeam": 10_000},
+                        "team_last_seen": {"HistTeam": time.time()},
+                        "trusted": False,
+                        "strikes": 0,
+                        "banned": False,
+                        "dps_accepted": 50,
+                        "dp_steps_accepted": 10_000,
+                        "steps_reported": 10_000,
+                        "batches_accepted": 1,
+                        "audits_passed": 2,
+                        "first_seen": time.time() - 100.0,
+                        "last_seen": time.time(),
+                    }
+                    coord2.teams["HistTeam"] = {"team": "HistTeam", "dps_accepted": 50, "dp_steps_accepted": 10_000, "last_seen": time.time()}
+                try:
+                    t_r2 = tuple(s131.build_eccp131_table())
+                    l_cap = coord2.acquire_lease("cap-test", requested_seeds=100, client_ip="203.0.113.50")["lease"]
+                    dp_cap = _find_first_real_dp(l_cap["seed_lo"], t_r2, w=8)
+                    self.assertGreater(dp_cap["steps"], 10)
+                    with self.assertRaises(c131.ServerBusyError):
+                        coord2.submit_dpbin(l_cap["lease_id"], l_cap["lease_token"], 1, c131.pack_dpbin_record(dp_cap), steps_delta=100)
+                    # Heartbeat MUST still succeed while waiting for probation audit
+                    hb_cap = coord2.heartbeat_lease(l_cap["lease_id"], l_cap["lease_token"], steps_delta=0)
+                    self.assertTrue(hb_cap["ok"])
+                    # Per-IP cap blocks handle rotation (in-memory tuple (steps, ts))
+                    with coord2._lock:
+                        coord2._ip_probation_steps["203.0.113.50"] = (10, time.time())
+                    with self.assertRaises(c131.ServerBusyError):
+                        coord2.acquire_lease("cap-rotate", requested_seeds=100, client_ip="203.0.113.50")
+                    # w=30 cold-start sanity: prob_min_steps > sync_audit_max_steps and << 32M cold-start max walk
+                    with coord2._lock:
+                        orig_w = coord2.store.w
+                        orig_sync_max = coord2.sync_audit_max_steps
+                        try:
+                            coord2.store.w = 30
+                            coord2.sync_audit_max_steps = 200_000
+                            pms30 = coord2._prob_min_steps()
+                            self.assertGreater(pms30, 200_000)
+                            self.assertLessEqual(pms30, 1_000_000)
+                        finally:
+                            coord2.store.w = orig_w
+                            coord2.sync_audit_max_steps = orig_sync_max
+                    # Spoofing pruned-hist (old leases pruned out of self.leases) preserves its 50 DPs!
+                    l_ph_spoof = coord2.acquire_lease("pruned-hist", requested_seeds=100, client_ip="203.0.113.77")["lease"]
+                    with coord2._lock:
+                        coord2._penalize_untrusted_cheater_unlocked("public:pruned-hist", l_ph_spoof["lease_id"])
+                        self.assertEqual(coord2.workers["public:pruned-hist"]["dps_accepted"], 50)
+                        self.assertFalse(coord2.workers["public:pruned-hist"].get("banned", False))
+                        self.assertGreater(coord2._banned_ips.get("203.0.113.77", 0.0), time.time())
+                    # Untrusted submit_dpbin steps_delta is ignored
+                    coord2.untrusted_probation_max_steps = orig_cap
+                    l_sd = coord2.acquire_lease("sd-test", requested_seeds=100, client_ip="198.51.100.88")["lease"]
+                    rep_pre_sd = coord2.get_status()["total_steps_reported"]
+                    dp_sd = _find_first_real_dp(l_sd["seed_lo"], t_r2, w=8)
+                    coord2.submit_dpbin(l_sd["lease_id"], l_sd["lease_token"], 1, c131.pack_dpbin_record(dp_sd), steps_delta=(1 << 40))
+                    self.assertEqual(coord2.get_status()["total_steps_reported"], rep_pre_sd)
+                finally:
+                    with coord2._lock:
+                        coord2.untrusted_probation_max_steps = orig_cap
+                        coord2._ip_probation_steps.pop("203.0.113.50", None)
 
                 # 5. Stale walk_config_magic rejected on precheck, heartbeat, and submit (without ban), release allowed
                 with coord2._lock:
