@@ -3039,7 +3039,7 @@ class CoordinatorState:
         )
         if upgraded_from_legacy:
             for l_val in self.leases.values():
-                if "walk_config_magic" not in l_val:
+                if l_val.get("walk_config_magic") is None:
                     l_val["walk_config_magic"] = LEGACY_WALK_CONFIG_MAGIC
         raw_workers = doc.get("workers", {})
         self.workers = (
@@ -3074,6 +3074,7 @@ class CoordinatorState:
                     continue
                 raw_u = bv.get("u", {})
                 u_map: dict[str, int] = {}
+                spilled_u: set[str] = set()
                 if isinstance(raw_u, dict):
                     for uwk, ucnt in raw_u.items():
                         try:
@@ -3085,12 +3086,21 @@ class CoordinatorState:
                                 u_map[uwk] = ui
                             else:
                                 uo_cnt += ui
-                if t_cnt > 0 or uo_cnt > 0 or u_map:
+                                spilled_u.add(uwk)
+                t_pos = max(0, t_cnt)
+                uo_pos = max(0, uo_cnt)
+                if t_pos > 0 or uo_pos > 0 or u_map:
                     dp_w = 1 << self.store.w
                     has_per_steps = ("ts" in bv or "us" in bv or "uos" in bv)
                     if has_per_steps:
-                        ts_val = max(0, int(bv.get("ts", 0) or 0))
-                        uos_val = max(0, int(bv.get("uos", 0) or 0))
+                        try:
+                            ts_val = max(0, int(bv.get("ts", 0) or 0)) if t_pos > 0 else 0
+                        except (TypeError, ValueError):
+                            ts_val = 0
+                        try:
+                            uos_val = max(0, int(bv.get("uos", 0) or 0)) if uo_pos > 0 else 0
+                        except (TypeError, ValueError):
+                            uos_val = 0
                         raw_us = bv.get("us", {})
                         us_map: dict[str, int] = {}
                         if isinstance(raw_us, dict):
@@ -3099,18 +3109,40 @@ class CoordinatorState:
                                     ui_s = max(0, int(ust))
                                 except (TypeError, ValueError):
                                     continue
-                                if isinstance(uwk, str) and uwk in u_map and ui_s > 0:
+                                if not isinstance(uwk, str) or ui_s <= 0:
+                                    continue
+                                if uwk in u_map:
                                     us_map[uwk] = ui_s
+                                elif uwk in spilled_u and uo_pos > 0:
+                                    uos_val += ui_s
                         st_val = ts_val + uos_val + sum(us_map.values())
                     else:
-                        ts_val = max(0, t_cnt) * dp_w
-                        uos_val = max(0, uo_cnt) * dp_w
-                        us_map = {uwk: max(0, ui) * dp_w for uwk, ui in u_map.items()}
-                        st_val = max(0, int(bv.get("st", ts_val + uos_val + sum(us_map.values())) or 0))
+                        tot_cnt = t_pos + uo_pos + sum(u_map.values())
+                        default_st = tot_cnt * dp_w
+                        try:
+                            raw_st = bv.get("st")
+                            st_val = default_st if raw_st is None else max(0, int(raw_st))
+                        except (TypeError, ValueError):
+                            st_val = default_st
+                        if tot_cnt > 0 and st_val > 0:
+                            ts_val = (st_val * t_pos) // tot_cnt
+                            us_map = {uwk: (st_val * ui) // tot_cnt for uwk, ui in u_map.items()}
+                            uos_val = max(0, st_val - ts_val - sum(us_map.values())) if uo_pos > 0 else 0
+                            if uo_pos <= 0:
+                                rem_st = st_val - ts_val - sum(us_map.values())
+                                if rem_st > 0:
+                                    if t_pos > 0:
+                                        ts_val += rem_st
+                                    elif u_map:
+                                        first_k = next(iter(u_map))
+                                        us_map[first_k] = us_map.get(first_k, 0) + rem_st
+                            st_val = ts_val + uos_val + sum(us_map.values())
+                        else:
+                            ts_val, uos_val, us_map, st_val = 0, 0, {}, 0
                     self._recent_dp_buckets[bid] = {
-                        "t": max(0, t_cnt),
+                        "t": t_pos,
                         "u": u_map,
-                        "uo": max(0, uo_cnt),
+                        "uo": uo_pos,
                         "ts": ts_val,
                         "us": us_map,
                         "uos": uos_val,
@@ -3242,16 +3274,23 @@ class CoordinatorState:
         for bid in list(self._recent_dp_buckets.keys()):
             slot = self._recent_dp_buckets[bid]
             popped = slot["u"].pop(wkey, None)
+            popped_cnt = int(popped) if popped is not None else 0
             us_map = slot.get("us")
-            if isinstance(us_map, dict):
-                us_map.pop(wkey, None)
-            if popped is None and overflow_by_bid:
+            popped_st = int(us_map.pop(wkey, 0)) if isinstance(us_map, dict) else 0
+            if overflow_by_bid:
                 ov_cnt = int(overflow_by_bid.get(bid, 0))
-                if ov_cnt > 0 and int(slot.get("uo", 0)) > 0:
-                    slot["uo"] = max(0, int(slot["uo"]) - ov_cnt)
-                ov_st = int(overflow_steps_by_bid.get(bid, 0)) if overflow_steps_by_bid else 0
-                if ov_st > 0 and int(slot.get("uos", 0)) > 0:
-                    slot["uos"] = max(0, int(slot["uos"]) - ov_st)
+                rem_cnt = max(0, ov_cnt - popped_cnt)
+                if rem_cnt > 0 and int(slot.get("uo", 0)) > 0:
+                    slot["uo"] = max(0, int(slot["uo"]) - rem_cnt)
+                if rem_cnt > 0 and overflow_steps_by_bid:
+                    ov_st = int(overflow_steps_by_bid.get(bid, 0))
+                    rem_st = max(0, ov_st - popped_st)
+                    if rem_st > 0 and int(slot.get("uos", 0)) > 0:
+                        slot["uos"] = max(0, int(slot["uos"]) - rem_st)
+            if int(slot.get("t", 0)) <= 0:
+                slot["ts"] = 0
+            if int(slot.get("uo", 0)) <= 0:
+                slot["uos"] = 0
             self._recompute_bucket_st(slot)
             if int(slot["t"]) <= 0 and int(slot.get("uo", 0)) <= 0 and not slot["u"]:
                 self._recent_dp_buckets.pop(bid, None)
@@ -3276,13 +3315,15 @@ class CoordinatorState:
                 take = min(cur, count)
                 if cur - take <= 0:
                     slot["u"].pop(wkey, None)
-                    us_map.pop(wkey, None)
+                    popped_us = int(us_map.pop(wkey, 0))
                 else:
                     slot["u"][wkey] = cur - take
+                    prev_us = int(us_map.get(wkey, 0))
+                    popped_us = min(prev_us, st_rm) if st_rm > 0 else 0
                     if st_rm > 0 and wkey in us_map:
-                        us_map[wkey] = max(0, int(us_map[wkey]) - st_rm)
+                        us_map[wkey] = max(0, prev_us - st_rm)
                 rem = count - take
-                rem_st = 0
+                rem_st = max(0, st_rm - popped_us) if rem > 0 else 0
             else:
                 rem = count
                 rem_st = st_rm
@@ -3290,6 +3331,10 @@ class CoordinatorState:
                 slot["uo"] = max(0, int(slot["uo"]) - rem)
             if rem_st > 0 and int(slot.get("uos", 0)) > 0:
                 slot["uos"] = max(0, int(slot["uos"]) - rem_st)
+        if int(slot.get("t", 0)) <= 0:
+            slot["ts"] = 0
+        if int(slot.get("uo", 0)) <= 0:
+            slot["uos"] = 0
         self._recompute_bucket_st(slot)
         if int(slot["t"]) <= 0 and int(slot.get("uo", 0)) <= 0 and not slot["u"]:
             self._recent_dp_buckets.pop(bid, None)
@@ -3708,6 +3753,7 @@ class CoordinatorState:
         # Unconditionally strip scrubbed spans from both _dp_rec_spans and _untrusted_rec_spans
         # so late duplicate/forged callbacks cannot double-deduct or stack strikes across rounds.
         kept_dp_spans: deque[tuple[int, int, str, str, str | None, int | None]] = deque(maxlen=65536)
+        prune_set = set(prune_rec_ids or ())
         scrubbed_by_bid: dict[int, int] = {}
         scrubbed_steps_by_bid: dict[int, int] = {}
         for sp in self._dp_rec_spans:
@@ -3715,10 +3761,15 @@ class CoordinatorState:
             if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
                 span_n = max(0, r_hi - r_lo)
                 if span_bid is not None and span_n > 0:
-                    scrubbed_by_bid[span_bid] = scrubbed_by_bid.get(span_bid, 0) + span_n
-                    scrubbed_steps_by_bid[span_bid] = scrubbed_steps_by_bid.get(span_bid, 0) + sum(
-                        self.store.read_dp_steps(r) for r in range(r_lo, r_hi)
-                    )
+                    live_cnt = 0
+                    live_st = 0
+                    for r in range(r_lo, r_hi):
+                        if (r in prune_set) or not self.store.is_record_tombstoned(r):
+                            live_cnt += 1
+                            live_st += self.store.read_dp_steps(r)
+                    if live_cnt > 0:
+                        scrubbed_by_bid[span_bid] = scrubbed_by_bid.get(span_bid, 0) + live_cnt
+                        scrubbed_steps_by_bid[span_bid] = scrubbed_steps_by_bid.get(span_bid, 0) + live_st
                 if w_cur is None and span_team:
                     affected_teams.add(span_team)
                     t_rec = self.teams.get(span_team)
@@ -3964,8 +4015,16 @@ class CoordinatorState:
                 else:
                     self._penalize_trusted_bad_record_unlocked(wkey, lease_id, rec_id, int(dp_u["steps"]))
             else:
-                self.total_audits_passed += 1
                 wrec_ok = self.workers.get(wkey)
+                if wkey.startswith("public:"):
+                    l_ok = self.leases.get(lease_id)
+                    if (
+                        (wrec_ok is not None and wrec_ok.get("banned", False))
+                        or (l_ok is not None and l_ok.get("status") == "revoked")
+                        or self.store.is_record_tombstoned(rec_id)
+                    ):
+                        return
+                self.total_audits_passed += 1
                 if wrec_ok is not None:
                     wrec_ok["audits_passed"] = int(wrec_ok.get("audits_passed", 0)) + 1
                 self._invalidate_leaderboard_cache()
@@ -4353,7 +4412,8 @@ class CoordinatorState:
                     bad_index=0,
                     cheated=True,
                 )
-            lease_max_steps = int(info.get("max_steps", self.store.max_steps))
+            raw_ms = info.get("max_steps")
+            lease_max_steps = raw_ms if (type(raw_ms) is int and 1 <= raw_ms <= UINT64_MAX) else self.store.max_steps
             if seed_cursor is not None:
                 if type(seed_cursor) is not int or not (seed_lo <= seed_cursor <= seed_hi):
                     raise ValueError(f"seed_cursor must be an int in [{seed_lo}, {seed_hi}]")
@@ -4545,6 +4605,8 @@ class CoordinatorState:
                     if sync_audits_done > 0:
                         self.total_audits_passed += sync_audits_done
                     if wrec is not None:
+                        if sync_audits_done > 0:
+                            wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sync_audits_done
                         wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
                         wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
                         wrec["last_seen"] = now2

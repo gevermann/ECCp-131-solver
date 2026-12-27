@@ -4818,19 +4818,40 @@ class EccP131ClusterTests(unittest.TestCase):
                 self.assertEqual(coord.get_leaderboard()["retention_pct"], 0.0)
 
                 now = time.time()
-                bid = coord._record_rolling_dp_unlocked(now, "public:cheater", 1, steps=5000)
-                coord._record_rolling_dp_unlocked(now, "trusted:honest", 1, steps=200)
-                self.assertEqual(coord._recent_dp_buckets[bid]["st"], 5200)
-                coord._scrub_rolling_worker_unlocked("public:cheater")
-                self.assertEqual(coord._recent_dp_buckets[bid]["st"], 200)
+                with coord._lock:
+                    bid = coord._record_rolling_dp_unlocked(now, "public:cheater", 1, steps=5000)
+                    coord._record_rolling_dp_unlocked(now, "trusted:honest", 1, steps=200)
+                    self.assertEqual(coord._recent_dp_buckets[bid]["st"], 5200)
+                    coord._scrub_rolling_worker_unlocked("public:cheater")
+                    self.assertEqual(coord._recent_dp_buckets[bid]["st"], 200)
 
-                # Single-DP deduction removes rec_steps from trusted bucket
-                coord._deduct_rolling_dp_unlocked("trusted:honest", 1, bid, steps=200)
-                self.assertNotIn(bid, coord._recent_dp_buckets)
+                    # Single-DP deduction removes rec_steps from trusted bucket
+                    coord._deduct_rolling_dp_unlocked("trusted:honest", 1, bid, steps=200)
+                    self.assertNotIn(bid, coord._recent_dp_buckets)
 
-                # Persist step-bearing bucket across restart
-                coord._record_rolling_dp_unlocked(now, "trusted:honest", 2, steps=300)
-                coord._persist_state_unlocked(immediate=True)
+                    # Mixed u + uo scrub & partial u + uo deduct never leave phantom steps
+                    bid_m = coord._record_rolling_dp_unlocked(now, "public:mix", 1, steps=400)
+                    coord._recent_dp_buckets[bid_m]["uo"] = 2
+                    coord._recent_dp_buckets[bid_m]["uos"] = 900
+                    coord._scrub_rolling_worker_unlocked("public:mix", overflow_by_bid={bid_m: 2}, overflow_steps_by_bid={bid_m: 700})
+                    self.assertEqual(coord._recent_dp_buckets[bid_m]["uo"], 1)
+                    self.assertEqual(coord._recent_dp_buckets[bid_m]["uos"], 600)
+                    coord._deduct_rolling_dp_unlocked("public:other", 1, bid_m, steps=600)
+                    self.assertNotIn(bid_m, coord._recent_dp_buckets)
+
+                    # Partial cur < count untrusted deduct subtracts remaining steps from uos
+                    bid_p = coord._record_rolling_dp_unlocked(now, "public:part", 1, steps=300)
+                    coord._recent_dp_buckets[bid_p]["uo"] = 2
+                    coord._recent_dp_buckets[bid_p]["uos"] = 1000
+                    coord._deduct_rolling_dp_unlocked("public:part", 2, bid_p, steps=800)
+                    self.assertEqual(coord._recent_dp_buckets[bid_p]["uo"], 1)
+                    self.assertEqual(coord._recent_dp_buckets[bid_p]["uos"], 500)
+                    coord._deduct_rolling_dp_unlocked("public:other", 1, bid_p, steps=100)
+                    self.assertNotIn(bid_p, coord._recent_dp_buckets)
+
+                    # Persist step-bearing bucket across restart
+                    coord._record_rolling_dp_unlocked(now, "trusted:honest", 2, steps=300)
+                    coord._persist_state_unlocked(immediate=True)
 
             # Reopen and confirm bucket steps survived restart
             with c131.CoordinatorState(
@@ -4851,29 +4872,32 @@ class EccP131ClusterTests(unittest.TestCase):
                 coord2.heartbeat_lease(lid_pub, tok_pub, steps_delta=(1 << 40))
                 self.assertEqual(coord2.get_status()["retention_pct"], 0.0)
 
-                wk_pub = coord2.workers["public:pub-sybil"]
-                wk_pub["dps_accepted"] = 5
-                wk_pub["dp_steps_accepted"] = 1000
-                wk_pub["team_dps"] = {"SybilTeam": 5}
-                wk_pub["team_dp_steps"] = {"SybilTeam": 1000}
-                wk_pub["audits_passed"] = 1
-                coord2.teams["SybilTeam"] = {"team": "SybilTeam", "dps_accepted": 5, "dp_steps_accepted": 1000, "last_seen": time.time()}
-                coord2._invalidate_leaderboard_cache()
+                with coord2._lock:
+                    wk_pub = coord2.workers["public:pub-sybil"]
+                    wk_pub["dps_accepted"] = 5
+                    wk_pub["dp_steps_accepted"] = 1000
+                    wk_pub["team_dps"] = {"SybilTeam": 5}
+                    wk_pub["team_dp_steps"] = {"SybilTeam": 1000}
+                    wk_pub["audits_passed"] = 1
+                    coord2.teams["SybilTeam"] = {"team": "SybilTeam", "dps_accepted": 5, "dp_steps_accepted": 1000, "last_seen": time.time()}
+                    coord2._invalidate_leaderboard_cache()
                 lb_prob = coord2.get_leaderboard()
                 self.assertEqual(lb_prob["workers"], [])
                 self.assertEqual(lb_prob["teams"], [])
                 self.assertEqual(lb_prob["active_workers"], 0)
 
                 # Clearing probation reveals both worker and team
-                wk_pub["audits_passed"] = 2
-                coord2._invalidate_leaderboard_cache()
+                with coord2._lock:
+                    wk_pub["audits_passed"] = 2
+                    coord2._invalidate_leaderboard_cache()
                 lb_ok = coord2.get_leaderboard()
                 self.assertEqual(len(lb_ok["workers"]), 1)
                 self.assertEqual(len(lb_ok["teams"]), 1)
                 self.assertEqual(lb_ok["active_workers"], 1)
 
                 # 5. Stale walk_config_magic rejected on precheck, heartbeat, and submit (without ban), release allowed
-                coord2.leases[lid_pub]["walk_config_magic"] = c131.LEGACY_WALK_CONFIG_MAGIC
+                with coord2._lock:
+                    coord2.leases[lid_pub]["walk_config_magic"] = c131.LEGACY_WALK_CONFIG_MAGIC
                 with self.assertRaises(ValueError):
                     coord2.precheck_submit_headers(lid_pub, tok_pub, 1)
                 with self.assertRaises(ValueError):
@@ -4884,29 +4908,58 @@ class EccP131ClusterTests(unittest.TestCase):
                 rel = coord2.release_lease(lid_pub, tok_pub)
                 self.assertTrue(rel["ok"])
 
-                # 6. Strike resets audits_passed when max_strikes > 1
-                coord2.leases[lid_pub]["walk_config_magic"] = c131.WALK_CONFIG_MAGIC
+                # 6. Strike resets audits_passed when max_strikes > 1; stale async audit pass ignored
                 with coord2._lock:
+                    coord2.leases[lid_pub]["walk_config_magic"] = c131.WALK_CONFIG_MAGIC
                     coord2._penalize_untrusted_cheater_unlocked("public:pub-sybil", lid_pub)
-                self.assertEqual(coord2.workers["public:pub-sybil"]["audits_passed"], 0)
+                    self.assertEqual(coord2.workers["public:pub-sybil"]["audits_passed"], 0)
+                    tot_before = coord2.total_audits_passed
+                    self.assertEqual(coord2.leases[lid_pub]["status"], "revoked")
+                with mock.patch.object(c131, "audit_or_replay_dp_walk", return_value=(0, (0, 0, 0, 0))):
+                    coord2._run_async_audit_item(
+                        ("public:pub-sybil", lid_pub, 0, {"t": 1, "steps": 1, "x": 0, "y": 0}),
+                        c131.ctypes.c_int(0),
+                    )
+                with coord2._lock:
+                    self.assertEqual(coord2.total_audits_passed, tot_before)
+                    self.assertEqual(coord2.workers["public:pub-sybil"]["audits_passed"], 0)
 
                 # 7. WAL replay preserves steps & per-worker audits_passed
                 l_t = coord2.acquire_lease("tw", requested_seeds=100, bearer_token="tok")["lease"]
                 lid_t = l_t["lease_id"]
                 wk_t = "trusted:tw"
                 now_w = time.time()
-                coord2.workers[wk_t]["audits_passed"] = 0
-                wal_file = cdir / "state_wal.jsonl"
-                wal_file.write_text(json.dumps({
-                    "g": coord2._state_gen + 1, "op": "submit", "lid": lid_t, "wk": wk_t,
-                    "tm": None, "tr": True, "seq": 1, "sha": "0" * 64, "cnt": 0, "raw_cnt": 0,
-                    "st": 0, "rid": 0, "cur": l_t["seed_lo"], "sd": 0, "sa": 3, "t": now_w,
-                    "exp": now_w + 3600,
-                }) + "\n", encoding="utf-8")
                 with coord2._lock:
+                    coord2.workers[wk_t]["audits_passed"] = 0
+                    wal_file = cdir / "state_wal.jsonl"
+                    wal_file.write_text(json.dumps({
+                        "g": coord2._state_gen + 1, "op": "submit", "lid": lid_t, "wk": wk_t,
+                        "tm": None, "tr": True, "seq": 1, "sha": "0" * 64, "cnt": 0, "raw_cnt": 0,
+                        "st": 0, "rid": 0, "cur": l_t["seed_lo"], "sd": 0, "sa": 3, "t": now_w,
+                        "exp": now_w + 3600,
+                    }) + "\n", encoding="utf-8")
                     bid_hi = int(now_w // c131.ROLLING_BUCKET_SEC) + 10
                     coord2._replay_submit_wal_unlocked(coord2._state_gen, 0, bid_hi)
-                self.assertEqual(coord2.workers[wk_t]["audits_passed"], 3)
+                    self.assertEqual(coord2.workers[wk_t]["audits_passed"], 3)
+
+            # 8. Legacy bucket with "st" only allocates proportionally & malformed fields don't crash
+            st_path = cdir / "coordinator_state.json"
+            doc_l = json.loads(st_path.read_text(encoding="utf-8"))
+            b_now = str(int(time.time() // c131.ROLLING_BUCKET_SEC))
+            doc_l["recent_dp_buckets"] = {
+                b_now: {"t": 1, "u": {"public:a": 1}, "uo": 0, "st": 500},
+                str(int(b_now) - 1): {"t": 1, "u": {}, "uo": 1, "ts": "bad", "uos": "bad", "st": "bad"},
+            }
+            st_path.write_text(json.dumps(doc_l), encoding="utf-8")
+            with c131.CoordinatorState(
+                cdir, w=8, auth_token="tok", allow_public_workers=True,
+                untrusted_probation_audits=2, max_steps_mult=4,
+            ) as coord3:
+                sl = coord3._recent_dp_buckets[int(b_now)]
+                self.assertEqual(sl["st"], 500)
+                self.assertEqual(sl["ts"] + sl["uos"] + sum(sl["us"].values()), 500)
+                sl2 = coord3._recent_dp_buckets[int(b_now) - 1]
+                self.assertEqual(sl2["st"], 0)
 
 
 if __name__ == "__main__":

@@ -229,7 +229,7 @@ const homeLd = {
       Progress and birthday odds sum the exact verified walk length (<code>dp.steps</code>) of each unique archived
       checkpoint &mdash; accurately accounting for both long checkpointed runs and shorter volunteer sessions &mdash;
       while live 15-minute search speed tracks verified checkpoint steps (<code>sum(dp.steps) / window</code>)
-      alongside DP-implied arrival rate (<code>DPs &times; 2<sup>w</sup></code>) and avg. DP length relative to
+      alongside DP-implied arrival rate (<code>DPs &times; 2<sup>w</sup></code>) and avg. DP length relative to{" "}
       <code>2<sup>w</sup></code>.
       Untrusted public batches undergo C11 first-DP walk-replay spot auditing; caught cheaters are automatically
       banned and scrubbed from both individual and team totals.
