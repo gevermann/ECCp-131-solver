@@ -106,6 +106,7 @@ MAX_REMOTE_CKPT_BYTES = 96 * 1024 * 1024      # 96 MiB raw slot_ckpt.bin cap (< 
 MAX_REMOTE_CKPT_META_BYTES = 256 * 1024       # 256 KiB lease_meta.json cap
 MAX_REMOTE_CKPT_SLOTS = 512
 REMOTE_CKPT_TTL_SEC = 1200.0                  # 20 min checkout timeout before auto-reclaim
+PARKED_LEASE_GRACE_SEC = 86400.0              # 24h lease survival while referenced by a parked checkpoint
 REMOTE_CKPT_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 REMOTE_CKPT_BUCKET_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -1031,6 +1032,7 @@ class RadixDpStore:
         steps_exact_up_to = 0
         meta_tomb_steps: int | None = None
         meta_tomb_count: int | None = None
+        loaded_legacy_cutoff: int | None = None
         recovered_pairs: list[tuple[int, int]] = []
         if self.meta_path.exists():
             try:
@@ -1039,6 +1041,10 @@ class RadixDpStore:
                         meta.get("w") == self.w and
                         meta.get("walk_config_magic") == self._archive_walk_config_magic and
                         meta.get("cfg_digest_hex") == self._archive_cfg_digest.hex()):
+                    if self._legacy_dp_compat:
+                        raw_lc = meta.get("legacy_cutoff_records")
+                        if type(raw_lc) is int and 0 <= raw_lc <= valid_recs:
+                            loaded_legacy_cutoff = int(raw_lc)
                     sc = meta.get("shard_counts")
                     sp = meta.get("shard_sorted_prefixes")
                     ir = meta.get("indexed_records")
@@ -1115,10 +1121,9 @@ class RadixDpStore:
                                     meta_tomb_count = raw_tmc
                                 need_full_rebuild = False
                                 if self._legacy_dp_compat:
-                                    raw_lc = meta.get("legacy_cutoff_records")
                                     self._legacy_cutoff_records = (
-                                        int(raw_lc)
-                                        if type(raw_lc) is int and 0 <= raw_lc <= valid_recs
+                                        loaded_legacy_cutoff
+                                        if loaded_legacy_cutoff is not None
                                         else valid_recs
                                     )
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -1148,7 +1153,11 @@ class RadixDpStore:
 
         if need_full_rebuild:
             if self._legacy_dp_compat:
-                self._legacy_cutoff_records = valid_recs
+                self._legacy_cutoff_records = (
+                    loaded_legacy_cutoff
+                    if loaded_legacy_cutoff is not None
+                    else valid_recs
+                )
             for s_id in range(RADIX_SHARDS):
                 p_s = self._shard_path(s_id)
                 if p_s.exists():
@@ -2593,6 +2602,8 @@ class RemoteCheckpointLocker:
         max_ckpt_bytes: int = MAX_REMOTE_CKPT_BYTES,
         max_meta_bytes: int = MAX_REMOTE_CKPT_META_BYTES,
         active_lease_ids_fn=None,
+        active_lease_expiries_fn=None,
+        renew_leases_on_checkout_fn=None,
     ):
         if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, (int, float)) or not math.isfinite(ttl_sec) or ttl_sec <= 0:
             raise ValueError("remote_ckpt_ttl_sec must be finite and > 0")
@@ -2610,8 +2621,11 @@ class RemoteCheckpointLocker:
         self.max_ckpt_bytes = max_ckpt_bytes
         self.max_meta_bytes = max_meta_bytes
         self._active_lease_ids_fn = active_lease_ids_fn
+        self._active_lease_expiries_fn = active_lease_expiries_fn
+        self._renew_leases_on_checkout_fn = renew_leases_on_checkout_fn
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
+        self._parked_lease_ids: dict[str, float] = {}
         self._load_index()
 
     @staticmethod
@@ -2661,8 +2675,15 @@ class RemoteCheckpointLocker:
 
     def _evict_dead_unlocked(self) -> bool:
         """Evict entries whose cfg_digest mismatches or whose leases are all inactive."""
+        now = time.time()
+        active_exp: dict[str, float] | None = None
         active_lids: set[str] | None = None
-        if self._active_lease_ids_fn is not None:
+        if self._active_lease_expiries_fn is not None:
+            try:
+                active_exp = self._active_lease_expiries_fn()
+            except Exception:
+                active_exp = None
+        elif self._active_lease_ids_fn is not None:
             try:
                 active_lids = self._active_lease_ids_fn()
             except Exception:
@@ -2677,9 +2698,20 @@ class RemoteCheckpointLocker:
                 dead_ids.append(cid)
                 continue
             lids = entry.get("lease_ids")
-            if active_lids is not None and isinstance(lids, list) and lids:
-                if not any(lid in active_lids for lid in lids):
-                    dead_ids.append(cid)
+            if isinstance(lids, list) and lids:
+                if active_exp is not None:
+                    in_grace = (
+                        entry.get("status") == "parked"
+                        and (now - float(entry.get("updated_at") or 0.0)) < PARKED_LEASE_GRACE_SEC
+                    )
+                    if not any(
+                        lid in active_exp and (active_exp[lid] > now or in_grace)
+                        for lid in lids
+                    ):
+                        dead_ids.append(cid)
+                elif active_lids is not None:
+                    if not any(lid in active_lids for lid in lids):
+                        dead_ids.append(cid)
         for cid in dead_ids:
             ent = self._entries.pop(cid, None)
             if ent is not None:
@@ -2725,6 +2757,21 @@ class RemoteCheckpointLocker:
             pass
         if dirty:
             self._persist_index_unlocked()
+        else:
+            self._rebuild_parked_lease_snapshot_unlocked()
+
+    def _rebuild_parked_lease_snapshot_unlocked(self) -> None:
+        snap: dict[str, float] = {}
+        for entry in self._entries.values():
+            if entry.get("status") != "parked":
+                continue
+            upd = float(entry.get("updated_at") or 0.0)
+            for lid in (entry.get("lease_ids") or ()):
+                if isinstance(lid, str) and lid:
+                    prev = snap.get(lid, 0.0)
+                    if upd > prev:
+                        snap[lid] = upd
+        self._parked_lease_ids = snap
 
     def _persist_index_unlocked(self) -> None:
         self._ensure_dir_unlocked()
@@ -2734,6 +2781,7 @@ class RemoteCheckpointLocker:
             mode=0o600,
             compact=True,
         )
+        self._rebuild_parked_lease_snapshot_unlocked()
 
     def precheck_put(
         self,
@@ -2849,6 +2897,8 @@ class RemoteCheckpointLocker:
             ]
             if not lease_ids:
                 raise ValueError("slot-checkpoint lease_meta must include at least one valid string lease_id")
+            raw_steps_exec = meta_doc.get("per_slot_steps_executed")
+            steps_exec = int(raw_steps_exec) if (type(raw_steps_exec) is int and raw_steps_exec >= 0) else 0
             meta_ckpt_sha = meta_doc.get("slot_ckpt_sha256")
             if not isinstance(meta_ckpt_sha, str) or not hmac.compare_digest(meta_ckpt_sha, expected_sha256):
                 raise ValueError("slot_ckpt_sha256 in lease_meta does not match X-Slot-Sha256")
@@ -2880,14 +2930,27 @@ class RemoteCheckpointLocker:
 
             now = time.time()
             old_bundle_path: Path | None = None
+            superseded_paths: list[Path] = []
+            superseded_entries: list[tuple[str, dict]] = []
             with self._lock:
                 if cid_req == "new":
-                    if len(self._entries) >= self.max_slots:
+                    lease_id_set = set(lease_ids)
+                    dup_cids = [
+                        ocid
+                        for ocid, oent in self._entries.items()
+                        if oent.get("status") == "checked_out"
+                        and oent.get("bucket") == bkt
+                        and oent.get("worker_id") == wid
+                        and oent.get("cfg_digest_hex") == self.cfg_digest_hex
+                        and bool(lease_id_set.intersection(oent.get("lease_ids") or ()))
+                    ]
+                    if len(self._entries) - len(dup_cids) >= self.max_slots:
                         self._evict_dead_unlocked()
-                    if len(self._entries) >= self.max_slots:
+                    if len(self._entries) - len(dup_cids) >= self.max_slots:
                         raise ServerBusyError(f"Remote checkpoint locker is full ({self.max_slots} slots)")
                     next_gen = 1
                 else:
+                    dup_cids = []
                     entry = self._entries.get(final_cid)
                     if entry is None:
                         raise KeyError(f"Slot checkpoint {final_cid} no longer exists")
@@ -2914,6 +2977,7 @@ class RemoteCheckpointLocker:
                     "worker_id": wid,
                     "cfg_digest_hex": self.cfg_digest_hex,
                     "lease_ids": lease_ids,
+                    "per_slot_steps_executed": steps_exec,
                     "status": "parked" if park else "checked_out",
                     "checked_out_at": 0.0 if park else now,
                     "updated_at": now,
@@ -2924,6 +2988,11 @@ class RemoteCheckpointLocker:
                     "slot_ckpt_sha256": actual_sha,
                     "meta_sha256": meta_sha,
                 }
+                for ocid in dup_cids:
+                    oent = self._entries.pop(ocid, None)
+                    if oent is not None:
+                        superseded_entries.append((ocid, oent))
+                        superseded_paths.append(self._bundle_path(ocid, oent))
                 prev_entry = self._entries.get(final_cid)
                 self._entries[final_cid] = new_entry
                 try:
@@ -2933,10 +3002,15 @@ class RemoteCheckpointLocker:
                         self._entries.pop(final_cid, None)
                     else:
                         self._entries[final_cid] = prev_entry
+                    for ocid, oent in superseded_entries:
+                        self._entries[ocid] = oent
                     raise
                 committed = True
             if old_bundle_path is not None and old_bundle_path != new_bundle_path:
                 self._unlink_bundle_quiet(old_bundle_path)
+            for sp_old in superseded_paths:
+                if sp_old != new_bundle_path:
+                    self._unlink_bundle_quiet(sp_old)
             return dict(new_entry)
         except BaseException:
             self._unlink_bundle_quiet(tmp_path)
@@ -2950,7 +3024,7 @@ class RemoteCheckpointLocker:
         now = time.time()
         with self._lock:
             evicted = self._evict_dead_unlocked()
-            best: tuple[int, float, str, bool] | None = None
+            candidates: list[tuple[int, int, float, str, bool]] = []
             for cid, entry in self._entries.items():
                 if not self._bundle_path(cid, entry).is_file():
                     continue
@@ -2967,29 +3041,54 @@ class RemoteCheckpointLocker:
                     reclaimed = True
                 else:
                     continue
-                cand = (prio, -float(entry.get("updated_at", 0.0)), cid, reclaimed)
-                if best is None or cand < best:
-                    best = cand
-            if best is None:
+                candidates.append(
+                    (prio, -int(entry.get("per_slot_steps_executed", 0) or 0), -float(entry.get("updated_at", 0.0)), cid, reclaimed)
+                )
+            candidates.sort()
+            dead_unlinked: list[Path] = []
+            dead_entries_popped: list[tuple[str, dict]] = []
+            try:
+                for _, _, _, chosen_id, was_reclaimed in candidates:
+                    entry = self._entries.get(chosen_id)
+                    if entry is None:
+                        continue
+                    if self._renew_leases_on_checkout_fn is not None:
+                        lids = entry.get("lease_ids")
+                        if isinstance(lids, list) and lids:
+                            # Let ServerBusyError / transient exceptions propagate without evicting healthy bundles!
+                            renewed_ok = bool(self._renew_leases_on_checkout_fn(list(lids)))
+                            if not renewed_ok:
+                                ent_dead = self._entries.pop(chosen_id, None)
+                                if ent_dead is not None:
+                                    dead_entries_popped.append((chosen_id, ent_dead))
+                                    dead_unlinked.append(self._bundle_path(chosen_id, ent_dead))
+                                evicted = True
+                                continue
+                    prev_ent_snap = dict(entry)
+                    entry["status"] = "checked_out"
+                    entry["worker_id"] = wid
+                    entry["checked_out_at"] = now
+                    entry["updated_at"] = now
+                    entry["gen"] = int(entry.get("gen", 0)) + 1
+                    try:
+                        self._persist_index_unlocked()
+                    except BaseException:
+                        self._entries[chosen_id] = prev_ent_snap
+                        raise
+                    for dp_old in dead_unlinked:
+                        self._unlink_bundle_quiet(dp_old)
+                    res = dict(entry)
+                    res["reclaimed"] = was_reclaimed
+                    return res
                 if evicted:
                     self._persist_index_unlocked()
+                for dp_old in dead_unlinked:
+                    self._unlink_bundle_quiet(dp_old)
                 return None
-            _, _, chosen_id, was_reclaimed = best
-            entry = self._entries[chosen_id]
-            prev_ent_snap = dict(entry)
-            entry["status"] = "checked_out"
-            entry["worker_id"] = wid
-            entry["checked_out_at"] = now
-            entry["updated_at"] = now
-            entry["gen"] = int(entry.get("gen", 0)) + 1
-            try:
-                self._persist_index_unlocked()
             except BaseException:
-                self._entries[chosen_id] = prev_ent_snap
+                for dcid, dent in dead_entries_popped:
+                    self._entries[dcid] = dent
                 raise
-            res = dict(entry)
-            res["reclaimed"] = was_reclaimed
-            return res
 
     def open_bundle(self, ckpt_id: str, worker_id: str | None = None) -> tuple[dict, object]:
         cid = self._validate_ckpt_id(ckpt_id)
@@ -3243,23 +3342,39 @@ class CoordinatorState:
                 self._load_or_init_state()
                 cfg_digest_hex_init = self.store.cfg_digest.hex()
 
-            # Instantiate RemoteCheckpointLocker OUTSIDE self._lock so _active_lease_ids()
+            # Instantiate RemoteCheckpointLocker OUTSIDE self._lock so callbacks
             # can safely acquire self._lock (strict lock order: locker._lock -> coord._lock).
-            def _active_lease_ids() -> set[str]:
-                now_gc = time.time()
+            def _active_lease_expiries() -> dict[str, float]:
                 with self._lock:
                     return {
-                        lid
+                        lid: float(lv.get("expires_at", 0.0))
                         for lid, lv in self.leases.items()
-                        if lv.get("status") == "active" and float(lv.get("expires_at", 0.0)) > now_gc
+                        if lv.get("status") == "active"
                     }
+
+            def _renew_leases_on_checkout(lease_ids: list[str]) -> bool:
+                now_r = time.time()
+                with self._lock:
+                    if self._closed or not self._state_loaded:
+                        raise ServerBusyError("Coordinator is shutting down")
+                    renewed = 0
+                    for lid in lease_ids:
+                        lv = self.leases.get(lid)
+                        if lv is not None and lv.get("status") == "active":
+                            lv["expires_at"] = max(float(lv.get("expires_at", 0.0)), now_r + self.lease_ttl_sec)
+                            lv["updated_at"] = now_r
+                            renewed += 1
+                    if renewed > 0:
+                        self._persist_state_unlocked()
+                    return renewed > 0
 
             self.remote_locker = RemoteCheckpointLocker(
                 self.data_dir / "remote_checkpoints",
                 cfg_digest_hex=cfg_digest_hex_init,
                 ttl_sec=self._remote_ckpt_ttl_sec,
                 max_slots=self._remote_ckpt_max_slots,
-                active_lease_ids_fn=_active_lease_ids,
+                active_lease_expiries_fn=_active_lease_expiries,
+                renew_leases_on_checkout_fn=_renew_leases_on_checkout,
             )
 
             # Pre-warm C11 replay library before spawning concurrent audit workers.
@@ -4132,9 +4247,14 @@ class CoordinatorState:
         if not force and self._last_reap_monotonic > 0.0 and (mono_now - self._last_reap_monotonic) < reap_interval:
             return 0
         self._last_reap_monotonic = mono_now
+        # Lock-free read of immutable snapshot maintained by RemoteCheckpointLocker
+        parked_snap = self.remote_locker._parked_lease_ids if self.remote_locker is not None else {}
         reaped = 0
         for lid, info in self.leases.items():
             if info.get("status") == "active" and now > float(info["expires_at"]):
+                parked_at = parked_snap.get(lid)
+                if parked_at is not None and (now - parked_at) < PARKED_LEASE_GRACE_SEC:
+                    continue
                 info["status"] = "expired"
                 info["updated_at"] = now
                 tracker = self._untrusted_lease_seeds.pop(lid, None)
@@ -4398,11 +4518,7 @@ class CoordinatorState:
             # Trusted hardware-fault record already tombstoned by collision replay: deduct once without banning
             matched = self._find_dp_rec_span_unlocked(rec_id)
             if matched is not None and str(matched[2]).startswith("trusted:"):
-                span_lid = matched[3]
                 self.total_audits_failed += 1
-                l_info = self.leases.get(span_lid)
-                if isinstance(l_info, dict) and int(l_info.get("dps_accepted", 0)) > 0:
-                    l_info["dps_accepted"] = int(l_info["dps_accepted"]) - 1
                 bad_steps = self.store.read_dp_steps(rec_id)
                 self._deduct_single_dp_record_unlocked(rec_id, bad_steps)
                 self._invalidate_leaderboard_cache()
@@ -4416,6 +4532,8 @@ class CoordinatorState:
         l_info = self.leases.get(span_lid)
         if l_info is not None and l_info.get("status") == "revoked":
             return False
+        if l_info is not None and int(l_info.get("dps_accepted", 0)) > 0:
+            l_info["dps_accepted"] = int(l_info["dps_accepted"]) - 1
         changed = False
         wrec = self.workers.get(span_wk)
         if wrec is not None:
@@ -4484,9 +4602,6 @@ class CoordinatorState:
             # Already tombstoned & deducted by duplicate pruning or collision forgery replay
             return
         self.total_audits_failed += 1
-        l_info = self.leases.get(lease_id)
-        if isinstance(l_info, dict) and int(l_info.get("dps_accepted", 0)) > 0:
-            l_info["dps_accepted"] = int(l_info["dps_accepted"]) - 1
         self._deduct_single_dp_record_unlocked(rec_id, max(0, int(bad_steps)))
         self._invalidate_leaderboard_cache()
         self._persist_state_unlocked(immediate=True)
@@ -6180,7 +6295,9 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Remote checkpoint locker unavailable"})
                     return
                 entry, fh = locker.open_bundle(ckpt_id, worker_id=req_wid)
+                dl_deadline = time.monotonic() + max(self.server.socket_timeout_sec, 120.0)
                 try:
+                    self.request.settimeout(max(self.server.socket_timeout_sec, 120.0))
                     st_sz = int(os.fstat(fh.fileno()).st_size)
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/octet-stream")
@@ -6195,6 +6312,10 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                     self.send_header("Connection", "close")
                     self.end_headers()
                     while True:
+                        time_left = dl_deadline - time.monotonic()
+                        if time_left <= 0:
+                            break
+                        self.request.settimeout(time_left)
                         chunk = fh.read(65536)
                         if not chunk:
                             break
@@ -6282,17 +6403,23 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 self.request.settimeout(time_left)
                 return read_fn(n)
 
-            saved = locker.save_bundle_from_stream(
-                ckpt_id=ckpt_id,
-                bucket=bucket,
-                worker_id=worker_id,
-                expected_sha256=slot_sha,
-                content_length=cl,
-                park=park_flag,
-                read_chunk_fn=_read_chunk,
-                deadline_mono=deadline,
-                expected_gen=expected_gen,
-            )
+            try:
+                saved = locker.save_bundle_from_stream(
+                    ckpt_id=ckpt_id,
+                    bucket=bucket,
+                    worker_id=worker_id,
+                    expected_sha256=slot_sha,
+                    content_length=cl,
+                    park=park_flag,
+                    read_chunk_fn=_read_chunk,
+                    deadline_mono=deadline,
+                    expected_gen=expected_gen,
+                )
+            finally:
+                try:
+                    self.request.settimeout(max(self.server.socket_timeout_sec, 15.0))
+                except OSError:
+                    pass
             self._send_json(HTTPStatus.OK, saved)
         except TimeoutError as exc:
             self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": str(exc)})
@@ -6544,6 +6671,18 @@ class CoordinatorClient:
         self.transport = transport
         self.allow_insecure_http = bool(allow_insecure_http)
         self._opener = _build_https_opener()
+        self._upload_sock_lock = threading.Lock()
+        self._active_upload_sock = None
+
+    def cancel_active_upload(self) -> None:
+        """Immediately unblock any in-flight blocking SSL_write/send during SIGTERM shutdown."""
+        with self._upload_sock_lock:
+            sock = self._active_upload_sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         hdrs: dict[str, str] = {"User-Agent": "eccp131-worker/1.0"}
@@ -6554,10 +6693,12 @@ class CoordinatorClient:
         return hdrs
 
     def _request_json(self, method: str, path: str, body: bytes | None = None,
-                      headers: dict[str, str] | None = None) -> dict:
+                      headers: dict[str, str] | None = None,
+                      timeout_sec: float | None = None) -> dict:
         full_headers = self._headers(headers)
+        eff_to = float(timeout_sec) if timeout_sec is not None else self.timeout_sec
         if self.transport is not None:
-            status_code, raw_resp = self.transport(method, path, body, full_headers, self.timeout_sec)
+            status_code, raw_resp = self.transport(method, path, body, full_headers, eff_to)
             text_resp = raw_resp.decode("utf-8", errors="replace")
             if status_code >= 300:
                 raise CoordinatorHTTPError(status_code, method, path, text_resp)
@@ -6569,7 +6710,7 @@ class CoordinatorClient:
             method=method,
         )
         try:
-            with self._opener.open(req, timeout=self.timeout_sec) as resp:
+            with self._opener.open(req, timeout=eff_to) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = ""
@@ -6613,7 +6754,8 @@ class CoordinatorClient:
 
     def heartbeat(self, lease_id: str, lease_token: str,
                   seed_cursor: int | None = None, steps_delta: int = 0,
-                  team: object = _TEAM_UNSET) -> dict:
+                  team: object = _TEAM_UNSET,
+                  timeout_sec: float | None = None) -> dict:
         payload: dict = {
             "lease_id": lease_id,
             "lease_token": lease_token,
@@ -6628,9 +6770,11 @@ class CoordinatorClient:
             "/api/v1/heartbeat",
             body=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
+            timeout_sec=timeout_sec,
         )
 
-    def release(self, lease_id: str, lease_token: str, seed_cursor: int | None = None) -> dict:
+    def release(self, lease_id: str, lease_token: str, seed_cursor: int | None = None,
+                timeout_sec: float | None = None) -> dict:
         payload: dict = {"lease_id": lease_id, "lease_token": lease_token}
         if seed_cursor is not None:
             payload["seed_cursor"] = seed_cursor
@@ -6639,11 +6783,13 @@ class CoordinatorClient:
             "/api/v1/release",
             body=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
+            timeout_sec=timeout_sec,
         )
 
     def submit_dpbin(self, lease_id: str, lease_token: str, batch_seq: int,
                      raw_dpbin: bytes, seed_cursor: int | None = None,
-                     steps_delta: int = 0) -> dict:
+                     steps_delta: int = 0,
+                     timeout_sec: float | None = None) -> dict:
         hdrs = {
             "Content-Type": "application/octet-stream",
             "X-Lease-Id": lease_id,
@@ -6653,7 +6799,7 @@ class CoordinatorClient:
         }
         if seed_cursor is not None:
             hdrs["X-Seed-Cursor"] = str(seed_cursor)
-        return self._request_json("POST", "/api/v1/submit_dpbin", body=raw_dpbin, headers=hdrs)
+        return self._request_json("POST", "/api/v1/submit_dpbin", body=raw_dpbin, headers=hdrs, timeout_sec=timeout_sec)
 
     def checkout_remote_checkpoint(self, bucket: str, worker_id: str) -> dict | None:
         resp = self._request_json(
@@ -6665,7 +6811,8 @@ class CoordinatorClient:
         ckpt = resp.get("ckpt")
         return ckpt if isinstance(ckpt, dict) else None
 
-    def park_remote_checkpoint(self, ckpt_id: str | None = None, worker_id: str | None = None) -> dict:
+    def park_remote_checkpoint(self, ckpt_id: str | None = None, worker_id: str | None = None,
+                               timeout_sec: float | None = None) -> dict:
         payload: dict = {}
         if ckpt_id is not None:
             payload["ckpt_id"] = ckpt_id
@@ -6676,6 +6823,7 @@ class CoordinatorClient:
             "/api/v1/slot-checkpoint/park",
             body=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
+            timeout_sec=timeout_sec,
         )
 
     def upload_remote_checkpoint(
@@ -6727,19 +6875,34 @@ class CoordinatorClient:
             total_len = len(hdr_bytes) + len(meta_bytes) + ckpt_size
             extra_hdrs["Content-Length"] = str(total_len)
             hdrs = self._headers(extra_hdrs)
+            conn_to = min(eff_timeout, 15.0)
+            upload_deadline = time.monotonic() + eff_timeout
             if parsed.scheme == "https":
                 conn = http.client.HTTPSConnection(
-                    host, port or 443, timeout=eff_timeout, context=_build_ssl_context()
+                    host, port or 443, timeout=conn_to, context=_build_ssl_context()
                 )
             else:
-                conn = http.client.HTTPConnection(host, port or 80, timeout=eff_timeout)
+                conn = http.client.HTTPConnection(host, port or 80, timeout=conn_to)
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Remote checkpoint upload cancelled")
+                conn.connect()
+                with self._upload_sock_lock:
+                    self._active_upload_sock = conn.sock
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Remote checkpoint upload cancelled")
+                rem_hdr = upload_deadline - time.monotonic()
+                if rem_hdr <= 0.0:
+                    raise TimeoutError("Remote checkpoint upload wall-clock deadline exceeded")
+                if conn.sock is not None:
+                    conn.sock.settimeout(rem_hdr)
                 conn.putrequest("PUT", req_path, skip_accept_encoding=True)
                 for hk, hv in hdrs.items():
                     conn.putheader(hk, hv)
                 conn.endheaders()
-                upload_deadline = time.monotonic() + eff_timeout
                 try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Remote checkpoint upload cancelled")
                     conn.send(hdr_bytes)
                     conn.send(meta_bytes)
                     while True:
@@ -6754,16 +6917,45 @@ class CoordinatorClient:
                         if not chunk:
                             break
                         conn.send(chunk)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError, OSError) as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Remote checkpoint upload cancelled") from exc
+                    if isinstance(exc, (TimeoutError, socket.timeout)):
+                        raise
                     # Server rejected headers early (e.g. 400/403/404/409/413/503) and closed without reading body.
                     pass
-                resp = conn.getresponse()
-                raw_resp = resp.read()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Remote checkpoint upload cancelled")
+                rem_resp = upload_deadline - time.monotonic()
+                if eff_timeout < 15.0 and rem_resp <= 0.0:
+                    raise TimeoutError("Remote checkpoint upload wall-clock deadline exceeded")
+                resp_to = max(0.25, min(eff_timeout, rem_resp)) if eff_timeout < 15.0 else max(15.0, rem_resp)
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(resp_to)
+                    except OSError:
+                        pass
+                try:
+                    resp = conn.getresponse()
+                    raw_resp = resp.read()
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    ConnectionAbortedError,
+                    ssl.SSLError,
+                    http.client.HTTPException,
+                    OSError,
+                ) as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Remote checkpoint upload cancelled") from exc
+                    raise
                 text_resp = raw_resp.decode("utf-8", errors="replace")
                 if resp.status >= 300:
                     raise CoordinatorHTTPError(int(resp.status), "PUT", req_path, text_resp)
                 return json.loads(text_resp)
             finally:
+                with self._upload_sock_lock:
+                    self._active_upload_sock = None
                 try:
                     conn.close()
                 except Exception:
@@ -6820,6 +7012,9 @@ class CoordinatorClient:
                     raise CoordinatorHTTPError(int(exc.code), "GET", path, err_body) from exc
                 hdr_sha = (resp_obj.headers.get("X-Slot-Sha256") or "").strip() or None
 
+            dl_deadline = time.monotonic() + eff_timeout
+            dl_sock = getattr(getattr(getattr(resp_obj, "fp", None), "raw", None), "_sock", None) if resp_obj is not None else None
+
             def _read_exact_dl(n: int) -> bytes:
                 nonlocal mem_pos
                 if raw_mem is not None:
@@ -6830,6 +7025,14 @@ class CoordinatorClient:
                     return chunk
                 buf = bytearray()
                 while len(buf) < n:
+                    rem_dl = dl_deadline - time.monotonic()
+                    if rem_dl <= 0.0:
+                        raise TimeoutError("Remote checkpoint download wall-clock deadline exceeded")
+                    if dl_sock is not None:
+                        try:
+                            dl_sock.settimeout(rem_dl)
+                        except OSError:
+                            pass
                     part = resp_obj.read(n - len(buf))
                     if not part:
                         raise ValueError("Truncated remote slot-checkpoint bundle")
@@ -6868,6 +7071,14 @@ class CoordinatorClient:
                             raise ValueError("Downloaded slot_ckpt.bin exceeds size limit")
                 else:
                     while True:
+                        rem_dl = dl_deadline - time.monotonic()
+                        if rem_dl <= 0.0:
+                            raise TimeoutError("Remote checkpoint download wall-clock deadline exceeded")
+                        if dl_sock is not None:
+                            try:
+                                dl_sock.settimeout(rem_dl)
+                            except OSError:
+                                pass
                         chunk = resp_obj.read(65536)
                         if not chunk:
                             break
@@ -7240,6 +7451,11 @@ class StoreAndForwardSpooler:
                     resynced = False
                     while True:
                         try:
+                            sub_to = (
+                                max(0.25, min(self.client.timeout_sec, deadline - time.monotonic()))
+                                if deadline is not None
+                                else None
+                            )
                             res = self.client.submit_dpbin(
                                 lease_id=lid,
                                 lease_token=lease_token_val,
@@ -7247,6 +7463,7 @@ class StoreAndForwardSpooler:
                                 raw_dpbin=raw,
                                 seed_cursor=seed_cursor_val,
                                 steps_delta=steps_delta_val,
+                                timeout_sec=sub_to,
                             )
                             with self._lock:
                                 if res.get("solved"):
@@ -7272,7 +7489,12 @@ class StoreAndForwardSpooler:
                             if exc.status_code == 409 and is_coord_err:
                                 # Distinguish dead lease vs sequence gap (keep valid data!) vs stale segment!
                                 try:
-                                    hb = self.client.heartbeat(lid, lease_token_val, steps_delta=0)
+                                    hb_to = (
+                                        max(0.25, min(self.client.timeout_sec, deadline - time.monotonic()))
+                                        if deadline is not None
+                                        else None
+                                    )
+                                    hb = self.client.heartbeat(lid, lease_token_val, steps_delta=0, timeout_sec=hb_to)
                                     base_seq = int(hb.get("last_batch_seq", 0))
                                 except CoordinatorHTTPError as hb_exc:
                                     if hb_exc.status_code in (403, 404, 409) and _is_coordinator_json_error(hb_exc.body):
@@ -8385,6 +8607,8 @@ class DistributedLeaseWorker:
         self._remote_ckpt_id: str | None = None
         self._remote_ckpt_gen: int | None = None
         self._remote_ckpt_fenced: bool = False
+        self._remote_ckpt_retry_at: float = 0.0
+        self._remote_ckpt_fail_count: int = 0
         self.remote_ckpt_sidecar_path = self.work_dir / f"remote_ckpt_gpu{device_id}.json"
         self._remote_ckpt_lock = threading.Lock()
         self._remote_upload_io_lock = threading.Lock()
@@ -8796,12 +9020,21 @@ class DistributedLeaseWorker:
         except OSError:
             pass
 
-    def _clear_remote_ckpt_state(self, *, clear_fenced: bool = False) -> None:
+    def _clear_remote_ckpt_state(self, *, clear_fenced: bool = False, clear_pending: bool = False) -> None:
+        leftover_pending: tuple[Path, Path, str, str] | None = None
         with self._remote_ckpt_lock:
             self._remote_ckpt_id = None
             self._remote_ckpt_gen = None
             if clear_fenced:
                 self._remote_ckpt_fenced = False
+                self._remote_ckpt_retry_at = 0.0
+                self._remote_ckpt_fail_count = 0
+            if clear_pending:
+                leftover_pending = self._remote_ckpt_pending
+                self._remote_ckpt_pending = None
+        if leftover_pending is not None:
+            self._unlink_quiet(leftover_pending[0])
+            self._unlink_quiet(leftover_pending[1])
         self._unlink_quiet(self.remote_ckpt_sidecar_path)
 
     def _upload_remote_ckpt_once(
@@ -8848,6 +9081,9 @@ class DistributedLeaseWorker:
                         saved_gen = self._remote_ckpt_gen
                     if saved_id is not None and not park and cfg_digest_hex:
                         self._persist_remote_ckpt_sidecar(saved_id, saved_gen, bucket, cfg_digest_hex)
+                    with self._remote_ckpt_lock:
+                        self._remote_ckpt_retry_at = 0.0
+                        self._remote_ckpt_fail_count = 0
                     return True
                 except InterruptedError:
                     return False
@@ -8860,24 +9096,46 @@ class DistributedLeaseWorker:
                     if exc.status_code == 409 and cur_id is not None:
                         self._log(
                             f"{self._worker_tag()} | Remote slot checkpoint {cur_id[:8]} "
-                            f"reclaimed/conflict (HTTP 409); fencing remote uploads for this session"
+                            f"reclaimed/conflict (HTTP 409); fencing & scheduling lease rotation"
                         )
+                        leftover_409: tuple[Path, Path, str, str] | None = None
                         with self._remote_ckpt_lock:
                             self._remote_ckpt_id = None
                             self._remote_ckpt_gen = None
                             self._remote_ckpt_fenced = True
+                            self._remote_ckpt_retry_at = 0.0
+                            self._remote_ckpt_fail_count = 0
+                            leftover_409 = self._remote_ckpt_pending
+                            self._remote_ckpt_pending = None
+                        if leftover_409 is not None:
+                            self._unlink_quiet(leftover_409[0])
+                            self._unlink_quiet(leftover_409[1])
                         self._unlink_quiet(self.remote_ckpt_sidecar_path)
                         return False
+                    with self._remote_ckpt_lock:
+                        self._remote_ckpt_fail_count += 1
+                        backoff_s = min(
+                            self.checkpoint_interval_sec,
+                            25.0 * (2 ** min(self._remote_ckpt_fail_count - 1, 3)),
+                        )
+                        self._remote_ckpt_retry_at = time.monotonic() + backoff_s
                     self._log(
                         f"{self._worker_tag()} | Remote slot checkpoint upload failed "
-                        f"(HTTP {exc.status_code}, dt={time.monotonic() - t_up0:.1f}s); will retry"
+                        f"(HTTP {exc.status_code}, dt={time.monotonic() - t_up0:.1f}s); retry in {backoff_s:.0f}s"
                     )
                     return False
                 except Exception as exc:
+                    with self._remote_ckpt_lock:
+                        self._remote_ckpt_fail_count += 1
+                        backoff_s = min(
+                            self.checkpoint_interval_sec,
+                            25.0 * (2 ** min(self._remote_ckpt_fail_count - 1, 3)),
+                        )
+                        self._remote_ckpt_retry_at = time.monotonic() + backoff_s
                     self._log(
                         f"{self._worker_tag()} | Remote slot checkpoint upload error: "
                         f"{type(exc).__name__}: {_sanitize_log_text(str(exc), max_len=120)} "
-                        f"(dt={time.monotonic() - t_up0:.1f}s)"
+                        f"(dt={time.monotonic() - t_up0:.1f}s, retry in {backoff_s:.0f}s)"
                     )
                     return False
             return False
@@ -9372,6 +9630,16 @@ class DistributedLeaseWorker:
                             }
                         raise
                 run_start_t = time.monotonic()
+                first_ckpt_delay = (
+                    min(
+                        self.checkpoint_interval_sec,
+                        min(self.checkpoint_interval_sec, 90.0)
+                        + (((self.device_id % 8) * 25.0) if self.checkpoint_interval_sec >= 30.0 else 0.0),
+                    )
+                    if self.remote_checkpoint
+                    else self.checkpoint_interval_sec
+                )
+                next_ckpt_t = run_start_t + first_ckpt_delay
                 last_ckpt_t = run_start_t
                 last_hb_t = run_start_t
                 last_spool_t = run_start_t
@@ -9706,6 +9974,46 @@ class DistributedLeaseWorker:
                         if max_batches is not None and batches_ran >= max_batches:
                             break
 
+                        # Rotate immediately off stolen/reclaimed leases on HTTP 409 to avoid split-brain duplicates!
+                        if self.remote_checkpoint:
+                            with self._remote_ckpt_lock:
+                                is_fenced_now = self._remote_ckpt_fenced
+                            if is_fenced_now:
+                                self._log(f"{tag_id} | Remote slot fenced (HTTP 409); rotating to fresh lease & walks")
+                                _flush_staged_dps(try_upload=False)
+                                with multi._lock:
+                                    repl_pf = multi._prefetched_lease
+                                    multi._prefetched_lease = None
+                                if repl_pf is not None:
+                                    repl_l = repl_pf
+                                else:
+                                    try:
+                                        repl_l, _ = self._acquire_one_lease(campaign=campaign, retry_transient=True)
+                                    except StopIteration:
+                                        break
+                                    if repl_l is None:
+                                        self.spooler.campaign_solved = True
+                                        break
+                                with multi._lock:
+                                    old_leases = list(multi.leases)
+                                    multi.leases = [repl_l]
+                                    multi.per_slot_steps_executed = 0
+                                self._clear_remote_ckpt_state(clear_fenced=True, clear_pending=True)
+                                self._clear_worker_checkpoint()
+                                exp_ranges = [(ol.seed_lo, ol.seed_hi) for ol in old_leases]
+                                if hasattr(engine, "replace_active_seeds_in_ranges"):
+                                    try:
+                                        engine.replace_active_seeds_in_ranges(exp_ranges)
+                                    except StopIteration:
+                                        break
+                                elif hasattr(engine, "replace_active_seeds_in_range"):
+                                    for exp_lo, exp_hi in exp_ranges:
+                                        try:
+                                            engine.replace_active_seeds_in_range(exp_lo, exp_hi)
+                                        except StopIteration:
+                                            break
+                                next_ckpt_t = time.monotonic() + min(self.checkpoint_interval_sec, 90.0)
+
                         if self.async_net_io:
                             with self._net_lock:
                                 f_exc = fatal_net_exc[0]
@@ -9939,12 +10247,20 @@ class DistributedLeaseWorker:
                             last_hb_t = time.monotonic()
 
                         now_m = time.monotonic()
-                        if (now_m - last_ckpt_t) >= self.checkpoint_interval_sec and not self.spooler.campaign_solved:
+                        with self._remote_ckpt_lock:
+                            retry_due_at = self._remote_ckpt_retry_at
+                        need_ckpt = (now_m >= next_ckpt_t) or (
+                            self.remote_checkpoint and retry_due_at > 0.0 and now_m >= retry_due_at
+                        )
+                        if need_ckpt and not self.spooler.campaign_solved:
                             _flush_staged_dps(try_upload=False)
                             saved_sha = self._save_worker_checkpoint(engine, multi, campaign["cfg_digest_hex"])
                             if self.remote_checkpoint:
+                                with self._remote_ckpt_lock:
+                                    self._remote_ckpt_retry_at = 0.0
                                 self._stage_remote_ckpt_upload(saved_sha, self._remote_ckpt_bucket or self._compute_remote_ckpt_bucket(engine))
                             last_ckpt_t = now_m
+                            next_ckpt_t = now_m + self.checkpoint_interval_sec
 
                         progress_interval = (
                             self.status_interval_sec
@@ -9982,10 +10298,15 @@ class DistributedLeaseWorker:
                                 last_status_t = now_s
                                 last_status_steps = cur_steps
                 finally:
+                    # Anchor shutdown budget at the very top of finally so local flush/save count against Docker grace window!
+                    shutdown_deadline = time.monotonic() + (9.0 if (self._stop_event.is_set() and self.remote_checkpoint) else 20.0)
                     net_stop_ev.set()
                     net_wake_ev.set()
                     self._remote_ckpt_stop.set()
                     self._remote_ckpt_wake.set()
+                    # Immediately unblock any stuck SSL_write/send in background uploader (<10ms)
+                    if self.remote_checkpoint:
+                        self.client.cancel_active_upload()
                     final_steps_done = int(getattr(engine, "steps_done", start_steps))
                     if self._stop_event.is_set() and not self.spooler.campaign_solved and sys.exc_info()[0] is None:
                         stop_act = (
@@ -10002,8 +10323,8 @@ class DistributedLeaseWorker:
                     # Preemption & mid-run error durability order:
                     # 1. Spool any staged in-RAM DPs and save volatile GPU walk slots to local disk FIRST
                     #    (never waits on in-flight background HTTPS requests!).
-                    # 2. Join background net thread, drain deferred releases, flush spooled .dpbin segments,
-                    #    and heartbeat/release leases.
+                    # 2. Join background threads, park remote checkpoint (even if net_thread stalled!),
+                    #    and flush spooled .dpbin segments / heartbeat / release leases.
                     try:
                         _flush_staged_dps(try_upload=False)
                     except Exception:
@@ -10020,9 +10341,8 @@ class DistributedLeaseWorker:
                             if sys.exc_info()[0] is None:
                                 raise
 
-                    shutdown_deadline = time.monotonic() + 20.0
                     if remote_ckpt_thread is not None:
-                        remote_ckpt_thread.join(timeout=max(0.5, min(6.0, shutdown_deadline - time.monotonic())))
+                        remote_ckpt_thread.join(timeout=max(0.2, min(0.75, shutdown_deadline - time.monotonic())))
                     with self._remote_ckpt_lock:
                         leftover_pending = self._remote_ckpt_pending
                         self._remote_ckpt_pending = None
@@ -10032,25 +10352,78 @@ class DistributedLeaseWorker:
 
                     net_still_alive = False
                     if net_thread is not None:
-                        net_thread.join(timeout=max(0.5, min(4.0, shutdown_deadline - time.monotonic())))
+                        net_thread.join(timeout=max(0.2, min(1.5, shutdown_deadline - time.monotonic())))
                         net_still_alive = net_thread.is_alive()
                     with self._net_lock:
                         f_exc_final = fatal_net_exc[0]
                         rem_rels = list(pending_releases)
                         pending_releases.clear()
 
-                    # Only run final network RPCs if net_thread exited cleanly within the preemption
+                    # Always attempt remote checkpoint parking inside the shutdown budget even if net_thread stalled!
+                    if (
+                        f_exc_final is None
+                        and not self.spooler.campaign_solved
+                        and not eff_release_on_stop
+                        and self.remote_checkpoint
+                        and final_ckpt_sha is not None
+                    ):
+                        remote_alive = remote_ckpt_thread is not None and remote_ckpt_thread.is_alive()
+                        parked_ok = False
+                        if not remote_alive and time.monotonic() < shutdown_deadline - 2.0:
+                            rem_upload = max(1.0, min(5.0, shutdown_deadline - time.monotonic() - 1.8))
+                            if self.lease_meta_path.is_file() and self.slot_ckpt_path.is_file():
+                                bkt_final = self._remote_ckpt_bucket or self._compute_remote_ckpt_bucket(engine)
+                                parked_ok = self._upload_remote_ckpt_once(
+                                    self.lease_meta_path,
+                                    self.slot_ckpt_path,
+                                    final_ckpt_sha,
+                                    bkt_final,
+                                    park=True,
+                                    cfg_digest_hex=campaign["cfg_digest_hex"],
+                                    timeout_sec=rem_upload,
+                                )
+                        if parked_ok:
+                            self._clear_worker_checkpoint()
+                            self._log(
+                                f"{tag_id} | Parked remote slot checkpoint "
+                                f"{(self._remote_ckpt_id or '')[:8]}"
+                            )
+                        else:
+                            with self._remote_ckpt_lock:
+                                fallback_cid = self._remote_ckpt_id
+                            if fallback_cid is not None and time.monotonic() < shutdown_deadline:
+                                try:
+                                    self.client.park_remote_checkpoint(
+                                        ckpt_id=fallback_cid,
+                                        worker_id=self.worker_id,
+                                        timeout_sec=max(0.5, min(2.5, shutdown_deadline - time.monotonic())),
+                                    )
+                                    self._clear_worker_checkpoint()
+                                except Exception:
+                                    pass
+
+                    # Only run final lease/spool network RPCs if net_thread exited cleanly within the preemption
                     # budget (otherwise checkpoint + spool are already durable on disk — exit fast!).
                     if not net_still_alive:
                         for r_lid, r_tok, r_cur in rem_rels:
+                            if time.monotonic() >= shutdown_deadline - 1.0:
+                                break
                             try:
-                                self.client.release(r_lid, r_tok, seed_cursor=r_cur)
+                                self.client.release(
+                                    r_lid,
+                                    r_tok,
+                                    seed_cursor=r_cur,
+                                    timeout_sec=max(0.5, min(2.5, shutdown_deadline - time.monotonic())),
+                                )
                             except Exception:
                                 pass
 
-                        if f_exc_final is None:
+                        if f_exc_final is None and time.monotonic() < shutdown_deadline - 0.5:
                             try:
-                                self.spooler.flush_pending(max_retries=1, max_wall_sec=5.0)
+                                self.spooler.flush_pending(
+                                    max_retries=1,
+                                    max_wall_sec=max(0.5, min(1.5, shutdown_deadline - time.monotonic() - 0.5)),
+                                )
                             except CoordinatorHTTPError as exc:
                                 if exc.status_code == 403 and _is_coordinator_json_error(exc.body) and sys.exc_info()[0] is None:
                                     raise
@@ -10062,17 +10435,29 @@ class DistributedLeaseWorker:
                             pf_unused = multi._prefetched_lease
                             multi._prefetched_lease = None
                             final_leases = list(multi.leases)
-                        if pf_unused is not None:
+                        if pf_unused is not None and time.monotonic() < shutdown_deadline - 0.5:
                             try:
-                                self.client.release(pf_unused.lease_id, pf_unused.lease_token, seed_cursor=pf_unused.cursor)
+                                self.client.release(
+                                    pf_unused.lease_id,
+                                    pf_unused.lease_token,
+                                    seed_cursor=pf_unused.cursor,
+                                    timeout_sec=max(0.5, min(2.5, shutdown_deadline - time.monotonic())),
+                                )
                             except Exception:
                                 pass
 
                         if f_exc_final is None and not self.spooler.campaign_solved:
                             if eff_release_on_stop:
                                 for l_obj in final_leases:
+                                    if time.monotonic() >= shutdown_deadline:
+                                        break
                                     try:
-                                        self.client.release(l_obj.lease_id, l_obj.lease_token, seed_cursor=l_obj.cursor)
+                                        self.client.release(
+                                            l_obj.lease_id,
+                                            l_obj.lease_token,
+                                            seed_cursor=l_obj.cursor,
+                                            timeout_sec=max(0.5, min(2.5, shutdown_deadline - time.monotonic())),
+                                        )
                                     except Exception:
                                         pass
                                 self._clear_worker_checkpoint()
@@ -10081,6 +10466,8 @@ class DistributedLeaseWorker:
                                     rem_unrep_final = unreported_steps_box[0]
                                     unreported_steps_box[0] = 0
                                 for idx_l, l_obj in enumerate(final_leases):
+                                    if time.monotonic() >= shutdown_deadline:
+                                        break
                                     s_rep = min(rem_unrep_final, MAX_STEPS_DELTA) if idx_l == len(final_leases) - 1 else 0
                                     try:
                                         self.client.heartbeat(
@@ -10088,50 +10475,12 @@ class DistributedLeaseWorker:
                                             l_obj.lease_token,
                                             seed_cursor=l_obj.cursor,
                                             steps_delta=s_rep,
+                                            timeout_sec=max(0.5, min(2.5, shutdown_deadline - time.monotonic())),
                                         )
                                         if s_rep:
                                             rem_unrep_final = max(0, rem_unrep_final - s_rep)
                                     except Exception:
                                         pass
-
-                                if self.remote_checkpoint and final_ckpt_sha is not None:
-                                    remote_alive = remote_ckpt_thread is not None and remote_ckpt_thread.is_alive()
-                                    if not remote_alive:
-                                        rem_budget = max(2.0, min(12.0, shutdown_deadline - time.monotonic()))
-                                        parked_ok = False
-                                        if self.lease_meta_path.is_file() and self.slot_ckpt_path.is_file():
-                                            bkt_final = self._remote_ckpt_bucket or self._compute_remote_ckpt_bucket(engine)
-                                            parked_ok = self._upload_remote_ckpt_once(
-                                                self.lease_meta_path,
-                                                self.slot_ckpt_path,
-                                                final_ckpt_sha,
-                                                bkt_final,
-                                                park=True,
-                                                cfg_digest_hex=campaign["cfg_digest_hex"],
-                                                timeout_sec=rem_budget,
-                                            )
-                                        if parked_ok:
-                                            self._clear_worker_checkpoint()
-                                            self._log(
-                                                f"{tag_id} | Parked remote slot checkpoint "
-                                                f"{(self._remote_ckpt_id or '')[:8]}"
-                                            )
-                                        else:
-                                            with self._remote_ckpt_lock:
-                                                fallback_cid = self._remote_ckpt_id
-                                            if fallback_cid is not None:
-                                                with self._remote_upload_io_lock:
-                                                    orig_to = self.client.timeout_sec
-                                                    try:
-                                                        self.client.timeout_sec = max(1.0, min(orig_to, shutdown_deadline - time.monotonic()))
-                                                        self.client.park_remote_checkpoint(
-                                                            ckpt_id=fallback_cid, worker_id=self.worker_id
-                                                        )
-                                                        self._clear_worker_checkpoint()
-                                                    except Exception:
-                                                        pass
-                                                    finally:
-                                                        self.client.timeout_sec = orig_to
 
                     if f_exc_final is not None and sys.exc_info()[0] is None:
                         raise f_exc_final
