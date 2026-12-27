@@ -10366,7 +10366,12 @@ class DistributedLeaseWorker:
 
                     net_still_alive = False
                     if net_thread is not None:
-                        net_thread.join(timeout=max(0.2, min(1.5, shutdown_deadline - time.monotonic())))
+                        net_join_cap = (
+                            1.5
+                            if (self._stop_event.is_set() and self.remote_checkpoint)
+                            else 4.0
+                        )
+                        net_thread.join(timeout=max(0.2, min(net_join_cap, shutdown_deadline - time.monotonic())))
                         net_still_alive = net_thread.is_alive()
                     with self._net_lock:
                         f_exc_final = fatal_net_exc[0]
