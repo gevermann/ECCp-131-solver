@@ -1501,13 +1501,27 @@ class RadixDpStore:
                         continue
                     unique_walks: list[tuple[int, dict]] = []
                     seen_ts: set[tuple[int, int]] = set()
+                    seen_legacy_t: dict[int, tuple[int, int]] = {}
                     for rid, dp in x_recs:
                         ts = (dp["t"], dp["steps"])
                         if ts in seen_ts:
                             dups_found.append(rid)
-                        else:
-                            seen_ts.add(ts)
-                            unique_walks.append((rid, dp))
+                            continue
+                        if self._legacy_dp_compat:
+                            prev_ty = seen_legacy_t.get(dp["t"])
+                            if (
+                                prev_ty is not None
+                                and prev_ty[0] < self._legacy_cutoff_records <= rid
+                                and prev_ty[1] == dp["y"]
+                            ):
+                                # Same walk seed t and DP point (x, y) across M=1024 -> M=4096 boundary:
+                                # steps differ due to 4-cycle escape density and cannot yield db != 0.
+                                dups_found.append(rid)
+                                continue
+                            if prev_ty is None and rid < self._legacy_cutoff_records:
+                                seen_legacy_t[dp["t"]] = (rid, dp["y"])
+                        seen_ts.add(ts)
+                        unique_walks.append((rid, dp))
 
                     if len(unique_walks) < 2:
                         continue
