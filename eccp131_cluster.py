@@ -10420,9 +10420,14 @@ class DistributedLeaseWorker:
 
                         if f_exc_final is None and time.monotonic() < shutdown_deadline - 0.5:
                             try:
+                                flush_cap = (
+                                    1.5
+                                    if (self._stop_event.is_set() and self.remote_checkpoint)
+                                    else 5.0
+                                )
                                 self.spooler.flush_pending(
                                     max_retries=1,
-                                    max_wall_sec=max(0.5, min(1.5, shutdown_deadline - time.monotonic() - 0.5)),
+                                    max_wall_sec=max(0.5, min(flush_cap, shutdown_deadline - time.monotonic() - 0.5)),
                                 )
                             except CoordinatorHTTPError as exc:
                                 if exc.status_code == 403 and _is_coordinator_json_error(exc.body) and sys.exc_info()[0] is None:
