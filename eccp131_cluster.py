@@ -2288,18 +2288,17 @@ class RadixDpStore:
 
 
 class _AsyncAuditReservoir:
-    """Thread-safe bounded audit queue with Algorithm-R reservoir replacement.
+    """Thread-safe bounded audit queue with step-weighted A-Res reservoir replacement.
 
     When queue depth < capacity, items enqueue FIFO with zero drops (preserving
-    100% deterministic auditing for low traffic and unit tests). When untrusted
-    DP arrival rate exceeds CPU walk-replay capacity (e.g. w=30 multi-GPU fleets),
-    incoming sampled DPs compete via uniform Algorithm-R reservoir replacement
-    against queued (not-yet-started) items so:
+    deterministic auditing for low traffic and unit tests). When untrusted DP
+    arrival rate exceeds CPU walk-replay capacity (e.g. w=30 multi-GPU fleets),
+    incoming sampled DPs compete via log-domain Efraimidis-Spirakis (A-Res)
+    weighted replacement so:
       1. HTTP DP uploads never block or return HTTP 503 when background CPU
          auditing is saturated.
-      2. All background audit worker threads stay 100% busy auditing a uniformly
-         random sample across ALL incoming untrusted DPs (preventing queue-fill
-         flooding attacks).
+      2. Large `steps` claims have proportionally higher audit retention without
+         collapsing float64 keys or starving normal shorter DPs.
     """
 
     def __init__(self, capacity: int, rng: secrets.SystemRandom):
@@ -2311,18 +2310,20 @@ class _AsyncAuditReservoir:
         self._buf: list[tuple] = []
         self._keys: list[float] = []
         self._active = 0
-        self._epoch_seen = 0
         self._saturated_epoch = False
         self._closed = False
         self.replaced_count = 0
 
     def _sample_key(self, weight: float) -> float:
         w = max(1.0, float(weight))
-        u = max(1e-12, self._rng.random())
-        return u ** (1.0 / w)
+        # Log-domain A-Res key: strictly monotonic with u^(1/w), full 53-bit precision up to 1e300.
+        u = 1.0 - self._rng.random()
+        if u <= 0.0:
+            u = 1e-300
+        return math.log(u) / w
 
     def enqueue(self, item: tuple, weight: float = 1.0) -> bool:
-        """Insert item using step-weighted A-Res reservoir replacement when full.
+        """Insert item using log-domain step-weighted A-Res replacement when full.
         FIFO when below capacity for deterministic low-load / unit-test behavior."""
         with self._lock:
             if self._closed:
@@ -2331,11 +2332,9 @@ class _AsyncAuditReservoir:
             if len(self._buf) < self._cap:
                 self._buf.append(item)
                 self._keys.append(key)
-                self._epoch_seen = len(self._buf)
                 self._not_empty.notify()
                 return True
             self._saturated_epoch = True
-            self._epoch_seen += 1
             self.replaced_count += 1
             min_idx = min(range(len(self._keys)), key=self._keys.__getitem__)
             if key > self._keys[min_idx]:
@@ -2351,7 +2350,8 @@ class _AsyncAuditReservoir:
             if self._closed:
                 return None
             if self._saturated_epoch and len(self._buf) > 1:
-                idx = max(range(len(self._keys)), key=self._keys.__getitem__)
+                # Uniformly sample from the step-weighted reservoir to avoid starving shorter DPs.
+                idx = self._rng.randrange(len(self._buf))
                 item = self._buf[idx]
                 self._buf[idx] = self._buf[-1]
                 self._buf.pop()
@@ -2361,7 +2361,6 @@ class _AsyncAuditReservoir:
                 item = self._buf.pop(0)
                 self._keys.pop(0)
             if not self._buf:
-                self._epoch_seen = 0
                 self._saturated_epoch = False
             self._active += 1
             return item
@@ -2383,7 +2382,6 @@ class _AsyncAuditReservoir:
             self._closed = True
             self._buf.clear()
             self._keys.clear()
-            self._epoch_seen = 0
             self._saturated_epoch = False
             self._not_empty.notify_all()
             if self._active == 0:
@@ -2668,8 +2666,8 @@ class CoordinatorState:
         self.async_audit_queue_max = async_audit_queue_max
         if type(untrusted_probation_audits) is not int or untrusted_probation_audits < 0:
             raise ValueError("untrusted_probation_audits must be an int >= 0")
-        if type(max_steps_mult) is not int or max_steps_mult < 1:
-            raise ValueError("max_steps_mult must be an int >= 1")
+        if type(max_steps_mult) is not int or not (1 <= max_steps_mult <= 1000):
+            raise ValueError("max_steps_mult must be an int in [1, 1000]")
         self.audit_workers = audit_workers
         self.max_strikes = max_strikes
         self.untrusted_probation_audits = untrusted_probation_audits
@@ -2942,13 +2940,15 @@ class CoordinatorState:
                     self._untrusted_rec_spans.append((rid, rid + cnt, wkey, lid))
                 bid_ev = int(ts // ROLLING_BUCKET_SEC)
                 if min_bid <= bid_ev <= max_bid:
-                    bid_now = self._record_rolling_dp_unlocked(ts, wkey, cnt)
+                    bid_now = self._record_rolling_dp_unlocked(ts, wkey, cnt, steps=acc_steps)
                 else:
                     bid_now = bid_ev
                 self._dp_rec_spans.append((rid, rid + cnt, wkey, lid, lease_team, bid_now))
 
             wrec = self.workers.get(wkey)
             if isinstance(wrec, dict):
+                if sa > 0:
+                    wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sa
                 prev_w_dps = int(wrec.get("dps_accepted", 0))
                 prev_w_steps = self._safe_nonneg_int(
                     wrec.get("dp_steps_accepted"), prev_w_dps * dp_weight_now
@@ -3037,6 +3037,10 @@ class CoordinatorState:
             if isinstance(raw_leases, dict)
             else {}
         )
+        if upgraded_from_legacy:
+            for l_val in self.leases.values():
+                if "walk_config_magic" not in l_val:
+                    l_val["walk_config_magic"] = LEGACY_WALK_CONFIG_MAGIC
         raw_workers = doc.get("workers", {})
         self.workers = (
             {k: v for k, v in raw_workers.items() if isinstance(k, str) and isinstance(v, dict)}
@@ -3082,15 +3086,41 @@ class CoordinatorState:
                             else:
                                 uo_cnt += ui
                 if t_cnt > 0 or uo_cnt > 0 or u_map:
+                    dp_w = 1 << self.store.w
+                    has_per_steps = ("ts" in bv or "us" in bv or "uos" in bv)
+                    if has_per_steps:
+                        ts_val = max(0, int(bv.get("ts", 0) or 0))
+                        uos_val = max(0, int(bv.get("uos", 0) or 0))
+                        raw_us = bv.get("us", {})
+                        us_map: dict[str, int] = {}
+                        if isinstance(raw_us, dict):
+                            for uwk, ust in raw_us.items():
+                                try:
+                                    ui_s = max(0, int(ust))
+                                except (TypeError, ValueError):
+                                    continue
+                                if isinstance(uwk, str) and uwk in u_map and ui_s > 0:
+                                    us_map[uwk] = ui_s
+                        st_val = ts_val + uos_val + sum(us_map.values())
+                    else:
+                        ts_val = max(0, t_cnt) * dp_w
+                        uos_val = max(0, uo_cnt) * dp_w
+                        us_map = {uwk: max(0, ui) * dp_w for uwk, ui in u_map.items()}
+                        st_val = max(0, int(bv.get("st", ts_val + uos_val + sum(us_map.values())) or 0))
                     self._recent_dp_buckets[bid] = {
                         "t": max(0, t_cnt),
                         "u": u_map,
                         "uo": max(0, uo_cnt),
+                        "ts": ts_val,
+                        "us": us_map,
+                        "uos": uos_val,
+                        "st": st_val,
                     }
         else:
             raw_recent = doc.get("recent_dp_events", [])
             if isinstance(raw_recent, list):
                 cutoff_load = now_load - ROLLING_RATE_WINDOW_SEC
+                dp_w = 1 << self.store.w
                 for ev in raw_recent[-4096:]:
                     if isinstance(ev, list) and len(ev) == 3:
                         try:
@@ -3098,7 +3128,7 @@ class CoordinatorState:
                         except (TypeError, ValueError):
                             continue
                         if math.isfinite(ev_ts) and cutoff_load <= ev_ts <= now_load + 60.0 and ev_n > 0:
-                            self._record_rolling_dp_unlocked(ev_ts, ev_wk, ev_n)
+                            self._record_rolling_dp_unlocked(ev_ts, ev_wk, ev_n, steps=ev_n * dp_w)
         self.total_steps_reported = int(doc.get("total_steps_reported", 0))
         self.total_batches_accepted = int(doc.get("total_batches_accepted", 0))
         self.total_audits_passed = int(doc.get("total_audits_passed", 0))
@@ -3163,26 +3193,38 @@ class CoordinatorState:
             self._status_cache_monotonic = 0.0
             self._status_version += 1
 
+    def _recompute_bucket_st(self, slot: dict) -> None:
+        us_map = slot.get("us")
+        us_sum = sum(int(v) for v in us_map.values()) if isinstance(us_map, dict) else 0
+        slot["st"] = max(0, int(slot.get("ts", 0)) + int(slot.get("uos", 0)) + us_sum)
+
     def _record_rolling_dp_unlocked(self, ts: float, wkey: str, count: int, steps: int = 0) -> int:
         bid = int(ts // ROLLING_BUCKET_SEC)
         if count <= 0:
             return bid
+        st_add = max(0, int(steps))
         slot = self._recent_dp_buckets.get(bid)
         if slot is None:
-            slot = {"t": 0, "u": {}, "uo": 0, "st": 0}
+            slot = {"t": 0, "u": {}, "uo": 0, "ts": 0, "us": {}, "uos": 0, "st": 0}
             self._recent_dp_buckets[bid] = slot
-        if steps > 0:
-            slot["st"] = int(slot.get("st", 0)) + int(steps)
+        us_map = slot.setdefault("us", {})
         if wkey.startswith("trusted:"):
             slot["t"] = int(slot["t"]) + count
+            slot["ts"] = int(slot.get("ts", 0)) + st_add
         else:
             u_map = slot["u"]
             if wkey in u_map:
                 u_map[wkey] = int(u_map[wkey]) + count
+                if st_add > 0:
+                    us_map[wkey] = int(us_map.get(wkey, 0)) + st_add
             elif len(u_map) < MAX_UNTRUSTED_KEYS_PER_BUCKET:
                 u_map[wkey] = count
+                if st_add > 0:
+                    us_map[wkey] = st_add
             else:
                 slot["uo"] = int(slot.get("uo", 0)) + count
+                slot["uos"] = int(slot.get("uos", 0)) + st_add
+        self._recompute_bucket_st(slot)
         return bid
 
     def _prune_rolling_buckets_unlocked(self, now: float) -> None:
@@ -3191,40 +3233,64 @@ class CoordinatorState:
         for bid in stale:
             self._recent_dp_buckets.pop(bid, None)
 
-    def _scrub_rolling_worker_unlocked(self, wkey: str, overflow_by_bid: dict[int, int] | None = None) -> None:
+    def _scrub_rolling_worker_unlocked(
+        self,
+        wkey: str,
+        overflow_by_bid: dict[int, int] | None = None,
+        overflow_steps_by_bid: dict[int, int] | None = None,
+    ) -> None:
         for bid in list(self._recent_dp_buckets.keys()):
             slot = self._recent_dp_buckets[bid]
             popped = slot["u"].pop(wkey, None)
+            us_map = slot.get("us")
+            if isinstance(us_map, dict):
+                us_map.pop(wkey, None)
             if popped is None and overflow_by_bid:
                 ov_cnt = int(overflow_by_bid.get(bid, 0))
                 if ov_cnt > 0 and int(slot.get("uo", 0)) > 0:
-                    slot["uo"] = max(0, int(slot.get("uo", 0)) - ov_cnt)
+                    slot["uo"] = max(0, int(slot["uo"]) - ov_cnt)
+                ov_st = int(overflow_steps_by_bid.get(bid, 0)) if overflow_steps_by_bid else 0
+                if ov_st > 0 and int(slot.get("uos", 0)) > 0:
+                    slot["uos"] = max(0, int(slot["uos"]) - ov_st)
+            self._recompute_bucket_st(slot)
             if int(slot["t"]) <= 0 and int(slot.get("uo", 0)) <= 0 and not slot["u"]:
                 self._recent_dp_buckets.pop(bid, None)
 
-    def _deduct_rolling_dp_unlocked(self, wkey: str, count: int, bid: int | None = None) -> None:
+    def _deduct_rolling_dp_unlocked(self, wkey: str, count: int, bid: int | None = None, steps: int = 0) -> None:
         if count <= 0 or bid is None:
             return
         slot = self._recent_dp_buckets.get(bid)
         if slot is None:
             return
+        st_rm = max(0, int(steps))
+        us_map = slot.setdefault("us", {})
         if wkey.startswith("trusted:"):
             cur = int(slot["t"])
             if cur > 0:
                 slot["t"] = max(0, cur - count)
+            if st_rm > 0:
+                slot["ts"] = max(0, int(slot.get("ts", 0)) - st_rm)
         else:
             cur = int(slot["u"].get(wkey, 0))
             if cur > 0:
                 take = min(cur, count)
                 if cur - take <= 0:
                     slot["u"].pop(wkey, None)
+                    us_map.pop(wkey, None)
                 else:
                     slot["u"][wkey] = cur - take
+                    if st_rm > 0 and wkey in us_map:
+                        us_map[wkey] = max(0, int(us_map[wkey]) - st_rm)
                 rem = count - take
+                rem_st = 0
             else:
                 rem = count
+                rem_st = st_rm
             if rem > 0 and int(slot.get("uo", 0)) > 0:
-                slot["uo"] = max(0, int(slot.get("uo", 0)) - rem)
+                slot["uo"] = max(0, int(slot["uo"]) - rem)
+            if rem_st > 0 and int(slot.get("uos", 0)) > 0:
+                slot["uos"] = max(0, int(slot["uos"]) - rem_st)
+        self._recompute_bucket_st(slot)
         if int(slot["t"]) <= 0 and int(slot.get("uo", 0)) <= 0 and not slot["u"]:
             self._recent_dp_buckets.pop(bid, None)
 
@@ -3634,6 +3700,7 @@ class CoordinatorState:
             w_cur["team_dps"] = {}
             w_cur["team_dp_steps"] = {}
             w_cur["team_last_seen"] = {}
+            w_cur["audits_passed"] = 0
             w_cur["strikes"] = int(w_cur.get("strikes", 0)) + 1
             if w_cur["strikes"] >= self.max_strikes:
                 w_cur["banned"] = True
@@ -3642,12 +3709,16 @@ class CoordinatorState:
         # so late duplicate/forged callbacks cannot double-deduct or stack strikes across rounds.
         kept_dp_spans: deque[tuple[int, int, str, str, str | None, int | None]] = deque(maxlen=65536)
         scrubbed_by_bid: dict[int, int] = {}
+        scrubbed_steps_by_bid: dict[int, int] = {}
         for sp in self._dp_rec_spans:
             r_lo, r_hi, span_wk, span_lid, span_team, span_bid = sp
             if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
                 span_n = max(0, r_hi - r_lo)
                 if span_bid is not None and span_n > 0:
                     scrubbed_by_bid[span_bid] = scrubbed_by_bid.get(span_bid, 0) + span_n
+                    scrubbed_steps_by_bid[span_bid] = scrubbed_steps_by_bid.get(span_bid, 0) + sum(
+                        self.store.read_dp_steps(r) for r in range(r_lo, r_hi)
+                    )
                 if w_cur is None and span_team:
                     affected_teams.add(span_team)
                     t_rec = self.teams.get(span_team)
@@ -3685,7 +3756,11 @@ class CoordinatorState:
                         max_ls = ols
             t_rec["last_seen"] = max_ls
 
-        self._scrub_rolling_worker_unlocked(wkey, overflow_by_bid=scrubbed_by_bid)
+        self._scrub_rolling_worker_unlocked(
+            wkey,
+            overflow_by_bid=scrubbed_by_bid,
+            overflow_steps_by_bid=scrubbed_steps_by_bid,
+        )
         # Collect and strip all records previously submitted under this untrusted principal for pruning
         bad_rids: list[int] = list(prune_rec_ids or ())
         kept_untrusted_spans: deque[tuple[int, int, str, str]] = deque(maxlen=65536)
@@ -3809,7 +3884,7 @@ class CoordinatorState:
                         cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
                         t_rec["dp_steps_accepted"] = max(0, cur_t_st - rec_steps)
                 changed = True
-        self._deduct_rolling_dp_unlocked(span_wk, 1, span_bid)
+        self._deduct_rolling_dp_unlocked(span_wk, 1, span_bid, steps=rec_steps)
         return True or changed
 
     def _penalize_trusted_bad_record_unlocked(
@@ -3894,6 +3969,7 @@ class CoordinatorState:
                 if wrec_ok is not None:
                     wrec_ok["audits_passed"] = int(wrec_ok.get("audits_passed", 0)) + 1
                 self._invalidate_leaderboard_cache()
+                self._persist_state_unlocked()
 
     def acquire_lease(
         self,
@@ -4033,6 +4109,7 @@ class CoordinatorState:
                 "dps_submitted_raw": 0,
                 "steps_reported": 0,
                 "walk_config_magic": WALK_CONFIG_MAGIC,
+                "max_steps": self.store.max_steps,
                 "lease_token_sha256": token_hash,
                 "gpu_info": safe_gpu,
             }
@@ -4096,6 +4173,11 @@ class CoordinatorState:
                 raise PermissionError(f"Public worker {info['worker_id']} is banned")
             if info["status"] != "active":
                 raise ValueError(f"Lease {lease_id} is no longer active (status={info['status']})")
+            hb_magic = info.get("walk_config_magic")
+            if hb_magic is not None and int(hb_magic) != WALK_CONFIG_MAGIC:
+                raise ValueError(
+                    f"Lease {lease_id} walk_config_magic mismatch ({int(hb_magic):#x} != {WALK_CONFIG_MAGIC:#x}); restart worker"
+                )
             lo = int(info["seed_lo"])
             hi = int(info["seed_hi"])
             prev_cur = int(info["confirmed_cursor"])
@@ -4195,6 +4277,11 @@ class CoordinatorState:
                 raise PermissionError(f"Public worker {info['worker_id']} is banned")
             if info["status"] != "active":
                 raise ValueError(f"Lease {lease_id} is not active (status={info['status']})")
+            pre_magic = info.get("walk_config_magic")
+            if pre_magic is not None and int(pre_magic) != WALK_CONFIG_MAGIC:
+                raise ValueError(
+                    f"Lease {lease_id} walk_config_magic mismatch ({int(pre_magic):#x} != {WALK_CONFIG_MAGIC:#x}); restart worker"
+                )
             last_seq = int(info["last_batch_seq"])
             if batch_seq not in (last_seq, last_seq + 1):
                 raise ValueError(f"Out-of-order batch_seq={batch_seq} (expected {last_seq + 1})")
@@ -4266,6 +4353,7 @@ class CoordinatorState:
                     bad_index=0,
                     cheated=True,
                 )
+            lease_max_steps = int(info.get("max_steps", self.store.max_steps))
             if seed_cursor is not None:
                 if type(seed_cursor) is not int or not (seed_lo <= seed_cursor <= seed_hi):
                     raise ValueError(f"seed_cursor must be an int in [{seed_lo}, {seed_hi}]")
@@ -4279,6 +4367,7 @@ class CoordinatorState:
                 enforce_seed_range=True,
                 seed_lo=seed_lo,
                 seed_hi=seed_hi,
+                max_steps_override=lease_max_steps,
             )
             seen_t: set[int] = set()
             fp_counts: dict[tuple[int, int], int] = {}
@@ -4352,7 +4441,7 @@ class CoordinatorState:
                         raise BatchValidationError(f"Record {s_idx} failed unpack during audit", code=-2, bad_index=s_idx)
                     if dp_u["steps"] > self.sync_audit_max_steps:
                         # Defer long w>=28 walk replay (both untrusted and trusted) to bounded
-                        # Algorithm-R reservoir auditor so HTTP batches return in <10 ms!
+                        # step-weighted A-Res reservoir auditor so HTTP batches return in <10 ms!
                         deferred_async_samples.append((s_idx, dp_u))
                         continue
                     ov = overrides.get(dp_u["t"]) if overrides is not None else None
@@ -4516,10 +4605,11 @@ class CoordinatorState:
                     for i in range(accepted_n):
                         tracker.mark_seen(int(t_ing[i]))
                 self._untrusted_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id))
+            min_audit_w = float(max(1, 1 << max(0, self.store.w - 4)))
             for s_idx, dp_u in eff_deferred:
                 self._async_audit_q.enqueue(
                     (wkey, lease_id, base_rec_id + s_idx, dp_u),
-                    weight=float(max(1, int(dp_u.get("steps", 1)))),
+                    weight=max(min_audit_w, float(max(1, int(dp_u.get("steps", 1))))),
                 )
 
             new_dps_accepted = int(info["dps_accepted"]) + accepted_n
@@ -4831,7 +4921,7 @@ class CoordinatorState:
                 "verified_dp_steps": act_steps,
                 "total_batches_accepted": self.total_batches_accepted,
                 "total_steps_reported": self.total_steps_reported,
-                "retention_pct": round(100.0 * float(act_steps) / float(self.total_steps_reported), 2) if self.total_steps_reported > 0 else 100.0,
+                "retention_pct": round(100.0 * float(act_steps) / float(act_dps * (1 << self.store.w)), 2) if act_dps > 0 else 0.0,
                 "mean_dp_steps": round(float(act_steps) / float(act_dps), 1) if act_dps > 0 else 0.0,
                 "active_leases": active_leases,
                 "registered_workers": len(self.workers),
@@ -4932,7 +5022,8 @@ class CoordinatorState:
             rolling_raw_sps = (float(recent_dps) * float(dp_weight)) / elapsed_win
             rolling_verified_sps = float(recent_verified_steps) / elapsed_win
             rolling_equiv_sps = rolling_verified_sps * math.sqrt(2.0)
-            retention_pct = round(100.0 * float(est_steps) / float(self.total_steps_reported), 2) if self.total_steps_reported > 0 else 100.0
+            # Unpoisonable retention metric derived purely from verified DP lengths (mean_dp_steps / 2^w).
+            retention_pct = round(100.0 * float(est_steps) / float(total_verified_dps * dp_weight), 2) if total_verified_dps > 0 else 0.0
             rolling_retention_pct = round(100.0 * rolling_verified_sps / rolling_raw_sps, 2) if rolling_raw_sps > 0 else 0.0
 
             active_leases = 0
@@ -4952,30 +5043,40 @@ class CoordinatorState:
             grouped_workers: dict[tuple[bool, str], dict] = {}
             team_members: dict[str, set[tuple[bool, str]]] = {}
             team_active_members: dict[str, set[tuple[bool, str]]] = {}
+            probation_team_dps: dict[str, int] = {}
+            probation_team_steps: dict[str, int] = {}
             active_workers_cnt = 0
             for wk, wv in self.workers.items():
                 if wv.get("banned", False):
                     continue
+                is_trusted = bool(wv.get("trusted", False))
                 dps_n = int(wv.get("dps_accepted", 0))
+                tdps = wv.get("team_dps") if isinstance(wv.get("team_dps"), dict) else {}
+                tsteps_w = wv.get("team_dp_steps") if isinstance(wv.get("team_dp_steps"), dict) else {}
+                if not is_trusted and self.untrusted_probation_audits > 0 and int(wv.get("audits_passed", 0)) < self.untrusted_probation_audits:
+                    for t_name, t_cnt in tdps.items():
+                        tc = int(t_cnt)
+                        if tc > 0:
+                            probation_team_dps[t_name] = probation_team_dps.get(t_name, 0) + tc
+                            probation_team_steps[t_name] = probation_team_steps.get(t_name, 0) + self._safe_nonneg_int(
+                                tsteps_w.get(t_name), tc * dp_weight
+                            )
+                    continue
                 row_steps = self._safe_nonneg_int(wv.get("dp_steps_accepted"), dps_n * dp_weight)
                 last_seen = float(wv.get("last_seen", 0.0))
                 is_act = (wk in active_wkeys) or ((now - last_seen) <= ROLLING_RATE_WINDOW_SEC and dps_n > 0)
                 if is_act:
                     active_workers_cnt += 1
-                is_trusted = bool(wv.get("trusted", False))
                 raw_wid = str(wv.get("worker_id", ""))
                 base_handle = self._leaderboard_handle(raw_wid)
                 member_id = (is_trusted, base_handle)
                 cur_team = wv.get("team")
-                tdps = wv.get("team_dps") if isinstance(wv.get("team_dps"), dict) else {}
                 w_lease_teams = active_lease_teams.get(wk, ())
                 for t_name, t_cnt in tdps.items():
                     if int(t_cnt) > 0:
                         team_members.setdefault(t_name, set()).add(member_id)
                         if (t_name in w_lease_teams) or (is_act and cur_team == t_name):
                             team_active_members.setdefault(t_name, set()).add(member_id)
-                if not is_trusted and self.untrusted_probation_audits > 0 and int(wv.get("audits_passed", 0)) < self.untrusted_probation_audits:
-                    continue
                 if dps_n > 0:
                     team_rank = (cur_team is not None, is_act, last_seen, row_steps, wk)
                     grp = grouped_workers.get(member_id)
@@ -5026,16 +5127,14 @@ class CoordinatorState:
                     "last_seen_unix": grp["last_seen"],
                 })
 
-            eligible_teams: list[tuple[int, int, str, dict]] = [
-                (
-                    self._safe_nonneg_int(tv.get("dp_steps_accepted"), int(tv.get("dps_accepted", 0)) * dp_weight),
-                    int(tv.get("dps_accepted", 0)),
-                    t_name,
-                    tv,
-                )
-                for t_name, tv in self.teams.items()
-                if int(tv.get("dps_accepted", 0)) > 0
-            ]
+            eligible_teams: list[tuple[int, int, str, dict]] = []
+            for t_name, tv in self.teams.items():
+                dps_adj = int(tv.get("dps_accepted", 0)) - probation_team_dps.get(t_name, 0)
+                if dps_adj <= 0:
+                    continue
+                st_raw = self._safe_nonneg_int(tv.get("dp_steps_accepted"), int(tv.get("dps_accepted", 0)) * dp_weight)
+                st_adj = max(0, st_raw - probation_team_steps.get(t_name, 0))
+                eligible_teams.append((st_adj, dps_adj, t_name, tv))
             eligible_teams.sort(key=lambda item: (-item[0], -item[1], item[2]))
             active_teams_cnt = sum(
                 1 for _, _, t_name, _ in eligible_teams if bool(team_active_members.get(t_name))
@@ -9250,7 +9349,7 @@ def main(argv: list[str] | None = None) -> int:
     ap_c.add_argument("--audit-rate-untrusted", type=float, default=0.01, help="Batch-size-invariant Bernoulli C11 spot-audit rate on untrusted DPs (default: 0.01)")
     ap_c.add_argument("--audit-samples-trusted", type=int, default=0, help="C11 spot audits per trusted private-fleet batch (default: 0)")
     ap_c.add_argument("--sync-audit-max-steps", type=int, default=200_000, help="Max walk steps audited synchronously on HTTP thread before deferring to background audit reservoir (default: 200000)")
-    ap_c.add_argument("--async-audit-queue-max", type=int, default=64, help="Bounded Algorithm-R reservoir size for background walk audits (default: 64)")
+    ap_c.add_argument("--async-audit-queue-max", type=int, default=64, help="Bounded step-weighted A-Res reservoir size for background walk audits (default: 64)")
     ap_c.add_argument("--audit-workers", type=int, default=default_audit_workers, help=f"Parallel background C11 walk-audit threads (default: {default_audit_workers})")
     ap_c.add_argument("--untrusted-probation-audits", type=int, default=0, help="Require N passing C11 audits before displaying an untrusted worker on the public leaderboard (default: 0)")
     ap_c.add_argument("--max-steps-mult", type=int, default=DEFAULT_MAX_LEN_MULT, help=f"Maximum accepted DP walk length as a multiple of 2^w (default: {DEFAULT_MAX_LEN_MULT})")

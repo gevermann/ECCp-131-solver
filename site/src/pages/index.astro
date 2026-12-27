@@ -228,7 +228,9 @@ const homeLd = {
       cryptographically verified, curve-valid distinguished points (never unverified self-reported step counters).
       Progress and birthday odds sum the exact verified walk length (<code>dp.steps</code>) of each unique archived
       checkpoint &mdash; accurately accounting for both long checkpointed runs and shorter volunteer sessions &mdash;
-      while live 15-minute search speed tracks verified checkpoint arrival rate (<code>DPs &times; 2<sup>w</sup></code>).
+      while live 15-minute search speed tracks verified checkpoint steps (<code>sum(dp.steps) / window</code>)
+      alongside DP-implied arrival rate (<code>DPs &times; 2<sup>w</sup></code>) and avg. DP length relative to
+      <code>2<sup>w</sup></code>.
       Untrusted public batches undergo C11 first-DP walk-replay spot auditing; caught cheaters are automatically
       banned and scrubbed from both individual and team totals.
     </div>
@@ -661,8 +663,8 @@ const homeLd = {
         const rateRaw = Math.max(0, finiteNum(d.rolling_raw_steps_per_sec, 0));
         const hasVerifiedRate = d.rolling_verified_steps_per_sec !== undefined && d.rolling_verified_steps_per_sec !== null;
         const rateVerified = hasVerifiedRate ? Math.max(0, finiteNum(d.rolling_verified_steps_per_sec, 0)) : rateRaw;
-        const retentionPct = (d.retention_pct !== undefined && d.retention_pct !== null) ? finiteNum(d.retention_pct, 100) : null;
-        const rollingRetPct = (d.rolling_retention_pct !== undefined && d.rolling_retention_pct !== null) ? finiteNum(d.rolling_retention_pct, 100) : null;
+        const retentionPct = (d.retention_pct !== undefined && d.retention_pct !== null) ? finiteNum(d.retention_pct, null) : null;
+        const rollingRetPct = (d.rolling_retention_pct !== undefined && d.rolling_retention_pct !== null) ? finiteNum(d.rolling_retention_pct, null) : null;
         const rawW = finiteNum(d.w, 30);
         const wBits = rawW > 0 ? rawW : 30;
         const dpStride = Math.pow(2, wBits);
@@ -684,8 +686,8 @@ const homeLd = {
         stTxt.textContent = state.demo ? "DEMO PREVIEW" : (solved ? "SOLVED!" : "LIVE SEARCH");
 
         el("k-steps").textContent = fmtStepsHuman(estSteps);
-        el("k-steps-sub").textContent = retentionPct !== null
-          ? `${fmtRatioProgress(estSteps, expSteps)} · ${retentionPct.toFixed(1)}% retained`
+        el("k-steps-sub").textContent = (retentionPct !== null && totalDps > 0)
+          ? `${fmtRatioProgress(estSteps, expSteps)} · avg DP ${retentionPct.toFixed(1)}% of 2^${wBits}`
           : `${fmtRatioProgress(estSteps, expSteps)} (${fmtStepsHuman(expSteps)})`;
         el("k-steps-gpu").textContent = `~${fmtGpuEquiv(gpuHrsDone)} of ~${gpuHrsTarget.toLocaleString()} RTX 5090-hrs`;
 
@@ -694,8 +696,8 @@ const homeLd = {
         el("k-prob-exact").textContent = fmtProbExact(d.collision_probability, solved);
 
         el("k-rate").textContent = fmtRateHuman(rateVerified);
-        el("k-rate-sub").textContent = hasVerifiedRate && rateRaw > 0
-          ? `${fmtRateHuman(rateRaw)} raw GPU · ${(rollingRetPct ?? 0).toFixed(1)}% retained`
+        el("k-rate-sub").textContent = (hasVerifiedRate && rateRaw > 0 && rollingRetPct !== null)
+          ? `~${fmtGpuEquiv(rtx5090Equiv)} 5090 eq. · ${rollingRetPct.toFixed(0)}% of DP-implied`
           : `~${fmtGpuEquiv(rtx5090Equiv)} RTX 5090 equiv. speed`;
         el("k-rate-gpu").textContent = `${activeWorkers} active worker${activeWorkers === 1 ? "" : "s"} (${activeLeases} lease${activeLeases === 1 ? "" : "s"})`;
 
@@ -859,7 +861,10 @@ const homeLd = {
           expected_progress_pct: (100 * est) / DEFAULT_EXP_STEPS,
           collision_probability: birthdayCdf(est),
           rolling_raw_steps_per_sec: 8.64e12,
+          rolling_verified_steps_per_sec: 8.64e12,
           rolling_equiv_steps_per_sec: 8.64e12 * Math.SQRT2,
+          retention_pct: 99.4,
+          rolling_retention_pct: 100.0,
           active_leases: 284,
           active_workers: 192,
           total_contributors: 348,

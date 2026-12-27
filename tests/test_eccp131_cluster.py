@@ -4776,6 +4776,138 @@ class EccP131ClusterTests(unittest.TestCase):
                     srv_an.server_close()
                     thr_an.join(timeout=5)
 
+    def test_pr37_retention_ares_probation_and_magic_hardening(self):
+        """Regression suite for PR #37 adversarial review findings."""
+        # 1. Log-domain A-Res precision at extreme weights (no float64 collapse to 1.0)
+        import math as _math
+        rng = c131.secrets.SystemRandom()
+        res = c131._AsyncAuditReservoir(2, rng)
+        keys_big = [res._sample_key(1e15) for _ in range(500)]
+        self.assertEqual(len(set(keys_big)), 500)
+        self.assertTrue(all(k < 0.0 and _math.isfinite(k) for k in keys_big))
+
+        big_kept = 0
+        for _ in range(50):
+            r2 = c131._AsyncAuditReservoir(2, rng)
+            r2.enqueue(("tiny1",), weight=100)
+            r2.enqueue(("tiny2",), weight=100)
+            if r2.enqueue(("HUGE",), weight=10_000_000):
+                popped = {r2.pop(), r2.pop()}
+                if ("HUGE",) in popped:
+                    big_kept += 1
+        self.assertGreaterEqual(big_kept, 45)
+
+        # 2. Invalid constructor args rejected
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for bad_p in (-1, True):
+                with self.assertRaises(ValueError):
+                    c131.CoordinatorState(td_p / "bp", w=8, allow_public_workers=True, untrusted_probation_audits=bad_p)
+            for bad_m in (0, 1001, True):
+                with self.assertRaises(ValueError):
+                    c131.CoordinatorState(td_p / "bm", w=8, allow_public_workers=True, max_steps_mult=bad_m)
+
+            # 3. Bucket step persistence, legacy bucket fallback, WAL replay, scrub, and deduct
+            cdir = td_p / "coord"
+            with c131.CoordinatorState(
+                cdir, w=8, auth_token="tok", allow_public_workers=True,
+                untrusted_probation_audits=2, max_steps_mult=6, max_strikes=2,
+            ) as coord:
+                self.assertEqual(coord.store.max_steps, 6 * (1 << 8))
+                self.assertEqual(coord.get_status()["retention_pct"], 0.0)
+                self.assertEqual(coord.get_leaderboard()["retention_pct"], 0.0)
+
+                now = time.time()
+                bid = coord._record_rolling_dp_unlocked(now, "public:cheater", 1, steps=5000)
+                coord._record_rolling_dp_unlocked(now, "trusted:honest", 1, steps=200)
+                self.assertEqual(coord._recent_dp_buckets[bid]["st"], 5200)
+                coord._scrub_rolling_worker_unlocked("public:cheater")
+                self.assertEqual(coord._recent_dp_buckets[bid]["st"], 200)
+
+                # Single-DP deduction removes rec_steps from trusted bucket
+                coord._deduct_rolling_dp_unlocked("trusted:honest", 1, bid, steps=200)
+                self.assertNotIn(bid, coord._recent_dp_buckets)
+
+                # Persist step-bearing bucket across restart
+                coord._record_rolling_dp_unlocked(now, "trusted:honest", 2, steps=300)
+                coord._persist_state_unlocked(immediate=True)
+
+            # Reopen and confirm bucket steps survived restart
+            with c131.CoordinatorState(
+                cdir, w=8, auth_token="tok", allow_public_workers=True,
+                untrusted_probation_audits=2, max_steps_mult=4,
+            ) as coord2:
+                lb2 = coord2.get_leaderboard()
+                self.assertGreater(lb2["rolling_verified_steps_per_sec"], 0.0)
+
+                # 4. Probation hides untrusted worker AND team AND active_workers until N audits pass
+                l_pub = coord2.acquire_lease("pub-sybil", requested_seeds=100, team="SybilTeam")["lease"]
+                lid_pub = l_pub["lease_id"]
+                tok_pub = l_pub["lease_token"]
+                self.assertEqual(coord2.leases[lid_pub]["walk_config_magic"], c131.WALK_CONFIG_MAGIC)
+                self.assertEqual(coord2.leases[lid_pub]["max_steps"], 4 * (1 << 8))
+
+                # Unpoisonable retention_pct against huge fake steps_delta on untrusted heartbeat
+                coord2.heartbeat_lease(lid_pub, tok_pub, steps_delta=(1 << 40))
+                self.assertEqual(coord2.get_status()["retention_pct"], 0.0)
+
+                wk_pub = coord2.workers["public:pub-sybil"]
+                wk_pub["dps_accepted"] = 5
+                wk_pub["dp_steps_accepted"] = 1000
+                wk_pub["team_dps"] = {"SybilTeam": 5}
+                wk_pub["team_dp_steps"] = {"SybilTeam": 1000}
+                wk_pub["audits_passed"] = 1
+                coord2.teams["SybilTeam"] = {"team": "SybilTeam", "dps_accepted": 5, "dp_steps_accepted": 1000, "last_seen": time.time()}
+                coord2._invalidate_leaderboard_cache()
+                lb_prob = coord2.get_leaderboard()
+                self.assertEqual(lb_prob["workers"], [])
+                self.assertEqual(lb_prob["teams"], [])
+                self.assertEqual(lb_prob["active_workers"], 0)
+
+                # Clearing probation reveals both worker and team
+                wk_pub["audits_passed"] = 2
+                coord2._invalidate_leaderboard_cache()
+                lb_ok = coord2.get_leaderboard()
+                self.assertEqual(len(lb_ok["workers"]), 1)
+                self.assertEqual(len(lb_ok["teams"]), 1)
+                self.assertEqual(lb_ok["active_workers"], 1)
+
+                # 5. Stale walk_config_magic rejected on precheck, heartbeat, and submit (without ban), release allowed
+                coord2.leases[lid_pub]["walk_config_magic"] = c131.LEGACY_WALK_CONFIG_MAGIC
+                with self.assertRaises(ValueError):
+                    coord2.precheck_submit_headers(lid_pub, tok_pub, 1)
+                with self.assertRaises(ValueError):
+                    coord2.heartbeat_lease(lid_pub, tok_pub, steps_delta=0)
+                with self.assertRaises(ValueError):
+                    coord2.submit_dpbin(lid_pub, tok_pub, 1, b"\x00" * 52)
+                self.assertFalse(coord2.workers["public:pub-sybil"].get("banned", False))
+                rel = coord2.release_lease(lid_pub, tok_pub)
+                self.assertTrue(rel["ok"])
+
+                # 6. Strike resets audits_passed when max_strikes > 1
+                coord2.leases[lid_pub]["walk_config_magic"] = c131.WALK_CONFIG_MAGIC
+                with coord2._lock:
+                    coord2._penalize_untrusted_cheater_unlocked("public:pub-sybil", lid_pub)
+                self.assertEqual(coord2.workers["public:pub-sybil"]["audits_passed"], 0)
+
+                # 7. WAL replay preserves steps & per-worker audits_passed
+                l_t = coord2.acquire_lease("tw", requested_seeds=100, bearer_token="tok")["lease"]
+                lid_t = l_t["lease_id"]
+                wk_t = "trusted:tw"
+                now_w = time.time()
+                coord2.workers[wk_t]["audits_passed"] = 0
+                wal_file = cdir / "state_wal.jsonl"
+                wal_file.write_text(json.dumps({
+                    "g": coord2._state_gen + 1, "op": "submit", "lid": lid_t, "wk": wk_t,
+                    "tm": None, "tr": True, "seq": 1, "sha": "0" * 64, "cnt": 0, "raw_cnt": 0,
+                    "st": 0, "rid": 0, "cur": l_t["seed_lo"], "sd": 0, "sa": 3, "t": now_w,
+                    "exp": now_w + 3600,
+                }) + "\n", encoding="utf-8")
+                with coord2._lock:
+                    bid_hi = int(now_w // c131.ROLLING_BUCKET_SEC) + 10
+                    coord2._replay_submit_wal_unlocked(coord2._state_gen, 0, bid_hi)
+                self.assertEqual(coord2.workers[wk_t]["audits_passed"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
