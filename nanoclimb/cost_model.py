@@ -44,7 +44,7 @@ ECCP131_P = 0x048E1D43F293469E33194C43186B3ABC0B
 EXPECTED_PLAIN_STEPS = math.sqrt(math.pi * ECCP131_N / 2.0)      # ~4.93435e19
 EXPECTED_NEG_MAP_STEPS = math.sqrt(math.pi * ECCP131_N / 4.0)    # ~3.48911e19
 MEDIAN_PLAIN_STEPS = math.sqrt(2.0 * math.log(2.0) * ECCP131_N)  # ~4.63494e19
-MEDIAN_NEG_MAP_STEPS = math.sqrt(2.0 * math.log(2.0) * (ECCP131_N / 2.0))  # ~3.27740e19
+MEDIAN_NEG_MAP_STEPS = math.sqrt(2.0 * math.log(2.0) * (ECCP131_N / 2.0))  # ~3.27780e19
 
 REFERENCE_TABLE_LEN = 256
 
@@ -103,7 +103,7 @@ def compute_campaign_cost(
     table_len: int = REFERENCE_TABLE_LEN,
     cycle_escapes: int = 0,
     measured_steps: int = 0,
-    snap_mask: int = 1023,
+    snap_mask: int = 4095,
     measured_unique_ratio: float | None = None,
     num_gpus: int = 1000,
     spot_rate_usd_hr: float = 0.25,

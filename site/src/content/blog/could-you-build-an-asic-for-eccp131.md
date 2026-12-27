@@ -91,7 +91,7 @@ Making individual chips on a 12-inch (300 mm) silicon wafer is surprisingly affo
 
 What costs a fortune is building the printing press *before chip #1 ever comes off the line*: roughly **75–85 photomasks** (the microscopic stencils used to print circuits onto silicon, including ~12–15 extreme-ultraviolet EUV layers), chip verification engineering, chip-design software licenses, and packaging tooling — easily **$25 million+** upfront at 5 nm.
 
-Meanwhile, **NVIDIA already paid an even larger upfront bill** for its TSMC 4NP (5 nm-class) Blackwell chips and spread that cost across tens of millions of gaming PCs and AI servers. Because our solver's live walks fit inside a GPU's fast on-chip memory (L2 cache), renting spare **RTX 5070 Ti** GPUs on spot marketplaces like Vast.ai (`$0.136/hr` lower-quartile spot pricing) costs roughly **$96,400** for the entire ECCp-131 search.
+Meanwhile, **NVIDIA already paid an even larger upfront bill** for its TSMC 4NP (5 nm-class) Blackwell chips and spread that cost across tens of millions of gaming PCs and AI servers. Because our solver's live walks fit inside a GPU's fast on-chip memory (L2 cache), renting spare **RTX 5070 Ti** GPUs on spot marketplaces like Vast.ai (`$0.136/hr` lower-quartile spot pricing) costs roughly **$96,400** for the entire ECCp-131 search *(assuming persistent off-box walk-slot checkpointing so spot preemptions do not discard partial `w = 30` walks)*.
 
 ### What About Cheaper Shared Shuttles or FPGAs?
 

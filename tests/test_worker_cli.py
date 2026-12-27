@@ -1105,6 +1105,7 @@ class TestHardwareTelemetryAndSummary(unittest.TestCase):
                 for i in range(12):
                     coord.acquire_lease(
                         worker_id=f"sybil-{i}", requested_seeds=16,
+                        client_ip=f"198.51.100.{i + 1}",
                         gpu_info={"device_name": f"SpamGPU-{i:02d}", "backend": "cuda", "platform": "linux/x86_64"},
                     )
                 hw_cap = coord.get_status()["hardware_summary"]

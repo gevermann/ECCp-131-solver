@@ -2640,6 +2640,7 @@ class RemoteCheckpointLocker:
         self._lock = threading.Lock()
         self._entries: dict[str, dict] = {}
         self._parked_lease_ids: dict[str, float] = {}
+        self._parked_slot_count: int = 0
         self._load_index()
 
     @staticmethod
@@ -2776,9 +2777,11 @@ class RemoteCheckpointLocker:
 
     def _rebuild_parked_lease_snapshot_unlocked(self) -> None:
         snap: dict[str, float] = {}
+        parked_cnt = 0
         for entry in self._entries.values():
             if entry.get("status") != "parked":
                 continue
+            parked_cnt += 1
             upd = float(entry.get("updated_at") or 0.0)
             for lid in (entry.get("lease_ids") or ()):
                 if isinstance(lid, str) and lid:
@@ -2786,6 +2789,7 @@ class RemoteCheckpointLocker:
                     if upd > prev:
                         snap[lid] = upd
         self._parked_lease_ids = snap
+        self._parked_slot_count = parked_cnt
 
     def _persist_index_unlocked(self) -> None:
         self._ensure_dir_unlocked()
@@ -3185,11 +3189,11 @@ class CoordinatorState:
         base_seed: int = 1,
         default_lease_seeds: int = 1 << 22,
         max_lease_seeds: int = 1 << 26,
-        max_untrusted_lease_seeds: int = 1 << 24,
+        max_untrusted_lease_seeds: int = 1 << 22,
         lease_ttl_sec: float = 1800.0,
         max_batch_dps: int = 4096,
         max_active_leases_per_public_worker: int = 16,
-        max_active_leases_per_public_ip: int = 64,
+        max_active_leases_per_public_ip: int = 8,
         max_public_active_leases: int = 5000,
         max_total_active_leases: int = 20000,
         audit_samples_untrusted: int = 2,
@@ -3201,6 +3205,7 @@ class CoordinatorState:
         max_strikes: int = 1,
         untrusted_probation_audits: int = 0,
         probation_after_unix: float | None = None,
+        untrusted_probation_max_steps: int = 500_000_000_000,
         max_steps_mult: int = DEFAULT_MAX_LEN_MULT,
         hot_cache_slots: int = 1 << 20,
         fsync_archive: bool = True,
@@ -3289,6 +3294,7 @@ class CoordinatorState:
         self.max_strikes = max_strikes
         self.untrusted_probation_audits = untrusted_probation_audits
         self.probation_after_unix = float(probation_after_unix) if probation_after_unix is not None else None
+        self.untrusted_probation_max_steps = max(0, int(untrusted_probation_max_steps))
         self.max_steps_mult = max_steps_mult
         self._remote_ckpt_ttl_sec = remote_ckpt_ttl_sec
         self._remote_ckpt_max_slots = remote_ckpt_max_slots
@@ -3332,6 +3338,9 @@ class CoordinatorState:
         self.teams: dict[str, dict] = {}
         self.started_at = time.time()
         self._recent_dp_buckets: dict[int, dict] = {}
+        self._banned_ips: dict[str, float] = {}
+        self._ip_probation_steps: dict[str, tuple[int, float]] = {}
+        self._worker_probation_steps: dict[str, int] = {}
         self.total_steps_reported = 0
         self.total_batches_accepted = 0
         self.total_audits_passed = 0
@@ -3604,8 +3613,9 @@ class CoordinatorState:
 
             wrec = self.workers.get(wkey)
             if isinstance(wrec, dict):
-                if sa > 0:
-                    wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sa
+                spa = int(ev.get("spa", sa))
+                if spa > 0:
+                    wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + spa
                 prev_w_dps = int(wrec.get("dps_accepted", 0))
                 prev_w_steps = self._safe_nonneg_int(
                     wrec.get("dp_steps_accepted"), prev_w_dps * dp_weight_now
@@ -3714,6 +3724,17 @@ class CoordinatorState:
         if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool) and math.isfinite(raw_started) and raw_started > 0:
             self.started_at = float(raw_started)
         now_load = time.time()
+        raw_bip = doc.get("banned_ips")
+        if isinstance(raw_bip, dict):
+            self._banned_ips = {
+                str(ip_k): float(exp_v)
+                for ip_k, exp_v in raw_bip.items()
+                if isinstance(ip_k, str)
+                and isinstance(exp_v, (int, float))
+                and not isinstance(exp_v, bool)
+                and math.isfinite(exp_v)
+                and float(exp_v) > now_load
+            }
         min_bid = int((now_load - ROLLING_RATE_WINDOW_SEC) // ROLLING_BUCKET_SEC)
         max_bid = int((now_load + 60.0) // ROLLING_BUCKET_SEC)
         raw_buckets = doc.get("recent_dp_buckets")
@@ -3910,6 +3931,9 @@ class CoordinatorState:
                 u_map[wkey] = count
                 if st_add > 0:
                     us_map[wkey] = st_add
+            elif self._is_worker_probationary_unlocked(self.workers.get(wkey)):
+                # Do not spill >256 probationary handles into anonymous uo/uos buckets
+                return bid
             else:
                 slot["uo"] = int(slot.get("uo", 0)) + count
                 slot["uos"] = int(slot.get("uos", 0)) + st_add
@@ -4090,6 +4114,9 @@ class CoordinatorState:
         d_start = max(0, d_len - 4096)
         persisted_dp_spans = [list(x) for x in itertools.islice(self._dp_rec_spans, d_start, d_len)]
         persisted_buckets = {str(bid): slot for bid, slot in self._recent_dp_buckets.items()}
+        now_p = time.time()
+        persisted_banned_ips = {ip_k: exp_v for ip_k, exp_v in self._banned_ips.items() if exp_v > now_p}
+        self._banned_ips = persisted_banned_ips
         self._state_gen += 1
         gen = self._state_gen
         payload = {
@@ -4105,6 +4132,7 @@ class CoordinatorState:
             "workers": self.workers,
             "teams": self.teams,
             "recent_dp_buckets": persisted_buckets,
+            "banned_ips": persisted_banned_ips,
             "untrusted_rec_spans": persisted_spans,
             "dp_rec_spans": persisted_dp_spans,
             "total_steps_reported": self.total_steps_reported,
@@ -4357,6 +4385,55 @@ class CoordinatorState:
             self._reap_expired_leases_unlocked(time.time(), force=True)
         return info
 
+    @staticmethod
+    def _is_loopback_ip(ip_str: str | None) -> bool:
+        return (ip_str or "").strip().lower() in ("", "127.0.0.1", "::1", "localhost")
+
+    def _prob_min_steps(self) -> int:
+        # Force async-only clearing on w>=20 (> sync_audit_max_steps) while staying well below
+        # the cold-start 500B unverified-step cap (max walk age ~32M-62M at 500B on 5090/5070/M6).
+        return max(self.sync_audit_max_steps + 1, 1_000_000) if self.store.w >= 20 else 0
+
+    def _get_ip_probation_steps_unlocked(self, ip_str: str, now_s: float) -> int:
+        if not ip_str or self._is_loopback_ip(ip_str):
+            return 0
+        rec = self._ip_probation_steps.get(ip_str)
+        if rec is None:
+            return 0
+        st_val, upd_ts = rec
+        if (now_s - upd_ts) > 1800.0:
+            self._ip_probation_steps.pop(ip_str, None)
+            return 0
+        return int(st_val)
+
+    def _add_ip_probation_steps_unlocked(self, ip_str: str, delta: int, now_s: float) -> None:
+        if delta <= 0 or not ip_str or self._is_loopback_ip(ip_str):
+            return
+        cur = self._get_ip_probation_steps_unlocked(ip_str, now_s)
+        if ip_str not in self._ip_probation_steps and len(self._ip_probation_steps) >= 4096:
+            stale = [k for k, (_, ts) in self._ip_probation_steps.items() if (now_s - ts) > 1800.0]
+            for sk in stale:
+                self._ip_probation_steps.pop(sk, None)
+            if len(self._ip_probation_steps) >= 4096:
+                oldest_k = min(self._ip_probation_steps, key=lambda k: self._ip_probation_steps[k][1])
+                self._ip_probation_steps.pop(oldest_k, None)
+        self._ip_probation_steps[ip_str] = (cur + int(delta), now_s)
+
+    def _is_worker_probationary_unlocked(self, wv: dict | None) -> bool:
+        if wv is None or bool(wv.get("trusted", False)) or self.untrusted_probation_audits <= 0:
+            return False
+        first_seen_raw = wv.get("first_seen")
+        in_probation_window = (
+            self.probation_after_unix is None
+            or (
+                isinstance(first_seen_raw, (int, float))
+                and not isinstance(first_seen_raw, bool)
+                and math.isfinite(first_seen_raw)
+                and first_seen_raw >= self.probation_after_unix
+            )
+        )
+        return in_probation_window and int(wv.get("audits_passed", 0)) < self.untrusted_probation_audits
+
     def _penalize_untrusted_cheater_unlocked(
         self, wkey: str, lease_id: str | None, prune_rec_ids: list[int] | None = None
     ) -> None:
@@ -4364,13 +4441,32 @@ class CoordinatorState:
             return
         now = time.time()
         self.total_audits_failed += 1
-        # Revoke ALL untrusted leases belonging to wkey (or lease_id) and reclaim their
-        # full [seed_lo, seed_hi) ranges (since all DPs from wkey are tombstoned below).
+        offending_lease = self.leases.get(lease_id) if lease_id is not None else None
+        offending_ip = (
+            str(offending_lease.get("client_ip") or "").strip()
+            if isinstance(offending_lease, dict)
+            else ""
+        )
+        if offending_ip and not self._is_loopback_ip(offending_ip):
+            self._banned_ips[offending_ip] = now + 86400.0
+            self._ip_probation_steps.pop(offending_ip, None)
+        self._worker_probation_steps.pop(wkey, None)
+        # Scope revocation to offending lease_id and untrusted leases from the same (worker_key, client_ip)
+        # so an unauthenticated attacker spoofing someone else's public worker_id cannot wipe their history!
+        revoked_lids: set[str] = set()
+        other_ip_active_dps = 0
         for lid_k, l_cur in self.leases.items():
             if l_cur.get("trusted", False):
                 continue
-            if l_cur.get("worker_key") != wkey and (lease_id is None or lid_k != lease_id):
+            same_lid = (lease_id is not None and lid_k == lease_id)
+            same_wk = (l_cur.get("worker_key") == wkey)
+            cur_ip = str(l_cur.get("client_ip") or "").strip()
+            same_ip_match = bool(offending_ip) and bool(cur_ip) and cur_ip == offending_ip
+            if not same_lid and not (same_wk and same_ip_match):
+                if same_wk and l_cur.get("status") != "revoked":
+                    other_ip_active_dps += int(l_cur.get("dps_accepted", 0))
                 continue
+            revoked_lids.add(lid_k)
             s_lo = int(l_cur["seed_lo"])
             s_hi = int(l_cur["seed_hi"])
             prev_c = int(l_cur["confirmed_cursor"])
@@ -4387,7 +4483,13 @@ class CoordinatorState:
 
         w_cur = self.workers.get(wkey)
         affected_teams: set[str] = set()
-        if w_cur is not None:
+        revoked_lease_dps = sum(int(self.leases[lid].get("dps_accepted", 0)) for lid in revoked_lids if lid in self.leases)
+        # Also protect historical verified credit whose older leases already rotated out of self.leases!
+        scoped_only = (
+            other_ip_active_dps > 0
+            or (w_cur is not None and int(w_cur.get("dps_accepted", 0)) > revoked_lease_dps)
+        )
+        if w_cur is not None and not scoped_only:
             # Scrub revoked/forged DPs & verified DP steps from individual and team leaderboards immediately
             raw_tdps = w_cur.get("team_dps")
             raw_tsteps = w_cur.get("team_dp_steps")
@@ -4427,29 +4529,50 @@ class CoordinatorState:
         scrubbed_steps_by_bid: dict[int, int] = {}
         for sp in self._dp_rec_spans:
             r_lo, r_hi, span_wk, span_lid, span_team, span_bid = sp
-            if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
+            match_span = (
+                (span_lid in revoked_lids)
+                or (not scoped_only and span_wk == wkey)
+                or (lease_id is not None and span_lid == lease_id)
+            )
+            if match_span:
                 span_n = max(0, r_hi - r_lo)
-                if span_bid is not None and span_n > 0:
-                    live_cnt = 0
-                    live_st = 0
+                live_cnt = 0
+                live_st = 0
+                if (span_bid is not None and span_n > 0) or (scoped_only and span_n > 0):
                     for r in range(r_lo, r_hi):
                         if (r in prune_set) or not self.store.is_record_tombstoned(r):
                             live_cnt += 1
                             live_st += self.store.read_dp_steps(r)
-                    if live_cnt > 0:
-                        scrubbed_by_bid[span_bid] = scrubbed_by_bid.get(span_bid, 0) + live_cnt
-                        scrubbed_steps_by_bid[span_bid] = scrubbed_steps_by_bid.get(span_bid, 0) + live_st
-                if w_cur is None and span_team:
+                if span_bid is not None and live_cnt > 0:
+                    scrubbed_by_bid[span_bid] = scrubbed_by_bid.get(span_bid, 0) + live_cnt
+                    scrubbed_steps_by_bid[span_bid] = scrubbed_steps_by_bid.get(span_bid, 0) + live_st
+                if scoped_only and w_cur is not None and live_cnt > 0:
+                    w_cur["dps_accepted"] = max(0, int(w_cur.get("dps_accepted", 0)) - live_cnt)
+                    if "dp_steps_accepted" in w_cur:
+                        w_cur["dp_steps_accepted"] = max(0, self._safe_nonneg_int(w_cur.get("dp_steps_accepted"), 0) - live_st)
+                    if span_team and isinstance(w_cur.get("team_dps"), dict) and span_team in w_cur["team_dps"]:
+                        w_cur["team_dps"][span_team] = max(0, int(w_cur["team_dps"][span_team]) - live_cnt)
+                        if w_cur["team_dps"][span_team] == 0:
+                            w_cur["team_dps"].pop(span_team, None)
+                            tls_w = w_cur.get("team_last_seen")
+                            if isinstance(tls_w, dict):
+                                tls_w.pop(span_team, None)
+                    if span_team and isinstance(w_cur.get("team_dp_steps"), dict) and span_team in w_cur["team_dp_steps"]:
+                        w_cur["team_dp_steps"][span_team] = max(0, self._safe_nonneg_int(w_cur["team_dp_steps"][span_team], 0) - live_st)
+                        if span_team not in (w_cur.get("team_dps") or {}):
+                            w_cur["team_dp_steps"].pop(span_team, None)
+                if (w_cur is None or scoped_only) and span_team:
                     affected_teams.add(span_team)
                     t_rec = self.teams.get(span_team)
                     if t_rec is not None:
-                        rem = int(t_rec.get("dps_accepted", 0)) - span_n
+                        rem_cnt = live_cnt if scoped_only else span_n
+                        rem = int(t_rec.get("dps_accepted", 0)) - rem_cnt
                         if rem <= 0:
                             self.teams.pop(span_team, None)
                         else:
                             t_rec["dps_accepted"] = rem
                             if "dp_steps_accepted" in t_rec:
-                                span_st = sum(self.store.read_dp_steps(r) for r in range(r_lo, r_hi))
+                                span_st = live_st if scoped_only else sum(self.store.read_dp_steps(r) for r in range(r_lo, r_hi))
                                 cur_t_st = self._safe_nonneg_int(t_rec.get("dp_steps_accepted"), 0)
                                 t_rec["dp_steps_accepted"] = max(0, cur_t_st - span_st)
             else:
@@ -4463,7 +4586,7 @@ class CoordinatorState:
                 continue
             max_ls = 0.0
             for owk, owv in self.workers.items():
-                if owk == wkey or owv.get("banned", False):
+                if (not scoped_only and owk == wkey) or owv.get("banned", False):
                     continue
                 otdps = owv.get("team_dps")
                 if isinstance(otdps, dict) and int(otdps.get(t_name, 0)) > 0:
@@ -4476,17 +4599,21 @@ class CoordinatorState:
                         max_ls = ols
             t_rec["last_seen"] = max_ls
 
-        self._scrub_rolling_worker_unlocked(
-            wkey,
-            overflow_by_bid=scrubbed_by_bid,
-            overflow_steps_by_bid=scrubbed_steps_by_bid,
-        )
-        # Collect and strip all records previously submitted under this untrusted principal for pruning
+        if not scoped_only:
+            self._scrub_rolling_worker_unlocked(
+                wkey,
+                overflow_by_bid=scrubbed_by_bid,
+                overflow_steps_by_bid=scrubbed_steps_by_bid,
+            )
+        else:
+            for s_bid, s_cnt in scrubbed_by_bid.items():
+                self._deduct_rolling_dp_unlocked(wkey, s_cnt, s_bid, steps=scrubbed_steps_by_bid.get(s_bid, 0))
+        # Collect and strip all records submitted under the revoked lease(s) for pruning
         bad_rids: list[int] = list(prune_rec_ids or ())
         kept_untrusted_spans: deque[tuple[int, int, str, str]] = deque(maxlen=65536)
         for sp_u in self._untrusted_rec_spans:
             r_lo, r_hi, span_wk, span_lid = sp_u
-            if span_wk == wkey or (lease_id is not None and span_lid == lease_id):
+            if (span_lid in revoked_lids) or (not scoped_only and span_wk == wkey) or (lease_id is not None and span_lid == lease_id):
                 bad_rids.extend(range(r_lo, r_hi))
             else:
                 kept_untrusted_spans.append(sp_u)
@@ -4689,8 +4816,15 @@ class CoordinatorState:
                     ):
                         return
                 self.total_audits_passed += 1
-                if wrec_ok is not None:
+                prob_min_steps = self._prob_min_steps()
+                if wrec_ok is not None and (wkey.startswith("trusted:") or int(dp_u["steps"]) >= prob_min_steps):
+                    was_prob = self._is_worker_probationary_unlocked(wrec_ok)
                     wrec_ok["audits_passed"] = int(wrec_ok.get("audits_passed", 0)) + 1
+                    if was_prob and not self._is_worker_probationary_unlocked(wrec_ok):
+                        self._worker_probation_steps.pop(wkey, None)
+                        l_ok_ip = str((self.leases.get(lease_id) or {}).get("client_ip") or "").strip()
+                        if l_ok_ip and not self._is_loopback_ip(l_ok_ip):
+                            self._ip_probation_steps.pop(l_ok_ip, None)
                 self._invalidate_leaderboard_cache()
                 self._persist_state_unlocked()
 
@@ -4726,6 +4860,17 @@ class CoordinatorState:
             self._check_open_unlocked()
             self._reap_expired_leases_unlocked(now)
             wrec = self.workers.get(wkey)
+            if not trusted and not self._is_loopback_ip(client_ip) and self._banned_ips.get(client_ip, 0.0) > now:
+                raise PermissionError("Client IP is temporarily banned due to failed walk audit")
+            if (
+                not trusted
+                and self.untrusted_probation_max_steps > 0
+                and not self._is_loopback_ip(client_ip)
+                and self._get_ip_probation_steps_unlocked(client_ip, now) >= self.untrusted_probation_max_steps
+            ):
+                raise ServerBusyError(
+                    "Client IP reached probationary unverified-step limit; waiting for async audit"
+                )
             if not trusted and wrec is not None and wrec.get("banned", False):
                 raise PermissionError(f"Public worker {wid} is banned due to failed walk audit")
             if self.store.solution is not None:
@@ -4896,6 +5041,9 @@ class CoordinatorState:
             wrec = self.workers.get(wkey)
             if not trusted and wrec is not None and wrec.get("banned", False):
                 raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            lease_ip_chk = str(info.get("client_ip") or "").strip()
+            if not trusted and not self._is_loopback_ip(lease_ip_chk) and self._banned_ips.get(lease_ip_chk, 0.0) > now:
+                raise PermissionError("Client IP is temporarily banned due to failed walk audit")
             if info["status"] != "active":
                 raise ValueError(f"Lease {lease_id} is no longer active (status={info['status']})")
             hb_magic = info.get("walk_config_magic")
@@ -4931,7 +5079,7 @@ class CoordinatorState:
                     if wrec is not None:
                         wrec["team"] = norm_team
                     self._invalidate_leaderboard_cache()
-            if steps_delta > 0:
+            if steps_delta > 0 and trusted:
                 info["steps_reported"] = int(info["steps_reported"]) + steps_delta
                 self.total_steps_reported += steps_delta
                 if wrec is not None:
@@ -5000,6 +5148,27 @@ class CoordinatorState:
             wrec = self.workers.get(wkey)
             if not trusted and wrec is not None and wrec.get("banned", False):
                 raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            lease_ip_chk = str(info.get("client_ip") or "").strip()
+            if not trusted and not self._is_loopback_ip(lease_ip_chk) and self._banned_ips.get(lease_ip_chk, 0.0) > now:
+                raise PermissionError("Client IP is temporarily banned due to failed walk audit")
+            if (
+                not trusted
+                and self.untrusted_probation_max_steps > 0
+                and (
+                    (
+                        self._is_worker_probationary_unlocked(wrec)
+                        and int(self._worker_probation_steps.get(wkey, 0)) >= self.untrusted_probation_max_steps
+                    )
+                    or (
+                        lease_ip_chk
+                        and not self._is_loopback_ip(lease_ip_chk)
+                        and self._get_ip_probation_steps_unlocked(lease_ip_chk, now) >= self.untrusted_probation_max_steps
+                    )
+                )
+            ):
+                raise ServerBusyError(
+                    "Untrusted worker/IP reached probationary unverified-step limit; waiting for async audit"
+                )
             if info["status"] != "active":
                 raise ValueError(f"Lease {lease_id} is not active (status={info['status']})")
             pre_magic = info.get("walk_config_magic")
@@ -5044,6 +5213,27 @@ class CoordinatorState:
             wrec = self.workers.get(wkey)
             if not trusted and wrec is not None and wrec.get("banned", False):
                 raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            lease_ip_chk = str(info.get("client_ip") or "").strip()
+            if not trusted and not self._is_loopback_ip(lease_ip_chk) and self._banned_ips.get(lease_ip_chk, 0.0) > now:
+                raise PermissionError("Client IP is temporarily banned due to failed walk audit")
+            if (
+                not trusted
+                and self.untrusted_probation_max_steps > 0
+                and (
+                    (
+                        self._is_worker_probationary_unlocked(wrec)
+                        and int(self._worker_probation_steps.get(wkey, 0)) >= self.untrusted_probation_max_steps
+                    )
+                    or (
+                        lease_ip_chk
+                        and not self._is_loopback_ip(lease_ip_chk)
+                        and self._get_ip_probation_steps_unlocked(lease_ip_chk, now) >= self.untrusted_probation_max_steps
+                    )
+                )
+            ):
+                raise ServerBusyError(
+                    "Untrusted worker/IP reached probationary unverified-step limit; waiting for async audit"
+                )
             if info["status"] != "active":
                 raise ValueError(f"Lease {lease_id} is not active (status={info['status']})")
             lease_magic = info.get("walk_config_magic")
@@ -5087,6 +5277,9 @@ class CoordinatorState:
         # Phase 2: C11 cryptographic batch verification + Two-Tier (Sync Fast + Bounded Async) Spot-Audit
         deferred_async_samples: list[tuple[int, dict]] = []
         sync_audits_done = 0
+        sync_prob_audits_done = 0
+        prob_min_steps = self._prob_min_steps()
+        is_probationary_p2 = False
         try:
             shards_c, klo_c, khi_c, t_c, steps_c = self.store.verify_dpbin_bytes(
                 raw_b,
@@ -5145,6 +5338,7 @@ class CoordinatorState:
                             i for i in range(count) if not tracker_p2.is_seen(int(t_c[i]))
                         ]
                     wrec_p2 = self.workers.get(wkey)
+                    is_probationary_p2 = self._is_worker_probationary_unlocked(wrec_p2)
                     is_first_untrusted_batch = (
                         wrec_p2 is not None and int(wrec_p2.get("dps_accepted", 0)) == 0
                     )
@@ -5155,11 +5349,20 @@ class CoordinatorState:
                 if frac > 0.0 and self._sysrand.random() < frac:
                     n_rate += 1
                 min_samples = self.audit_samples_untrusted
-                if min_samples == 0 and self.audit_rate_untrusted > 0.0 and is_first_untrusted_batch:
+                if min_samples == 0 and self.audit_rate_untrusted > 0.0 and (is_first_untrusted_batch or is_probationary_p2):
                     min_samples = 1
                 n_audit = min(n_cand, max(min_samples, n_rate))
             if n_audit > 0:
                 sample_indices = self._sysrand.sample(audit_candidates, n_audit)
+                if (
+                    not trusted
+                    and is_probationary_p2
+                    and prob_min_steps > 0
+                    and not any(int(steps_c[i]) >= prob_min_steps for i in sample_indices)
+                ):
+                    long_cands = [i for i in audit_candidates if int(steps_c[i]) >= prob_min_steps]
+                    if long_cands:
+                        sample_indices[0] = self._sysrand.choice(long_cands)
                 overrides = self.store.start_overrides
                 for s_idx in sample_indices:
                     ok_u, dp_u = unpack_dpbin_record(raw_b[s_idx * rec_sz:(s_idx + 1) * rec_sz])
@@ -5192,6 +5395,8 @@ class CoordinatorState:
                             cheated=True,
                         )
                     sync_audits_done += 1
+                    if trusted or int(dp_u["steps"]) >= prob_min_steps:
+                        sync_prob_audits_done += 1
         except BatchValidationError as exc:
             if exc.cheated and not trusted:
                 with self._lock:
@@ -5216,6 +5421,9 @@ class CoordinatorState:
             wrec = self.workers.get(wkey)
             if not trusted and wrec is not None and wrec.get("banned", False):
                 raise PermissionError(f"Public worker {info['worker_id']} is banned")
+            lease_ip_chk = str(info.get("client_ip") or "").strip()
+            if not trusted and not self._is_loopback_ip(lease_ip_chk) and self._banned_ips.get(lease_ip_chk, 0.0) > now2:
+                raise PermissionError("Client IP is temporarily banned due to failed walk audit")
             if info["status"] != "active":
                 raise ValueError(f"Lease {lease_id} expired or closed during batch verification")
             last_seq = int(info["last_batch_seq"])
@@ -5251,6 +5459,7 @@ class CoordinatorState:
             eff_deferred = deferred_async_samples
             accepted_n = count
             tracker = None
+            eff_steps_delta = steps_delta if trusted else 0
             if not trusted:
                 tracker = self._untrusted_lease_seeds.get(info["lease_id"])
                 if tracker is None:
@@ -5263,18 +5472,23 @@ class CoordinatorState:
                     info["last_batch_seq"] = batch_seq
                     info["last_batch_sha256"] = payload_sha
                     info["last_batch_accepted"] = 0
-                    info["steps_reported"] = int(info["steps_reported"]) + steps_delta
+                    info["steps_reported"] = int(info["steps_reported"]) + eff_steps_delta
                     info["expires_at"] = now2 + self.lease_ttl_sec
                     info["updated_at"] = now2
                     self.total_batches_accepted += 1
-                    self.total_steps_reported += steps_delta
+                    self.total_steps_reported += eff_steps_delta
                     if sync_audits_done > 0:
                         self.total_audits_passed += sync_audits_done
                     if wrec is not None:
-                        if sync_audits_done > 0:
-                            wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sync_audits_done
+                        if sync_prob_audits_done > 0:
+                            was_prob_0 = self._is_worker_probationary_unlocked(wrec)
+                            wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sync_prob_audits_done
+                            if was_prob_0 and not self._is_worker_probationary_unlocked(wrec):
+                                self._worker_probation_steps.pop(wkey, None)
+                                if lease_ip_chk and not self._is_loopback_ip(lease_ip_chk):
+                                    self._ip_probation_steps.pop(lease_ip_chk, None)
                         wrec["batches_accepted"] = int(wrec.get("batches_accepted", 0)) + 1
-                        wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + steps_delta
+                        wrec["steps_reported"] = int(wrec.get("steps_reported", 0)) + eff_steps_delta
                         wrec["last_seen"] = now2
                     self._state_gen += 1
                     self._append_submit_wal_unlocked({
@@ -5291,8 +5505,9 @@ class CoordinatorState:
                         "st": 0,
                         "rid": self.store.total_records,
                         "cur": int(info["confirmed_cursor"]),
-                        "sd": steps_delta,
+                        "sd": eff_steps_delta,
                         "sa": sync_audits_done,
+                        "spa": sync_prob_audits_done,
                         "t": now2,
                         "exp": float(info["expires_at"]),
                     })
@@ -5315,6 +5530,23 @@ class CoordinatorState:
                     steps_ing = (ctypes.c_uint64 * accepted_n)(*(int(steps_c[i]) for i in novel_indices))
                     idx_map = {orig_i: new_i for new_i, orig_i in enumerate(novel_indices)}
                     eff_deferred = [(idx_map[s_i], dp_u) for s_i, dp_u in deferred_async_samples if s_i in idx_map]
+                # Enforce probationary step cap BEFORE ingesting into archive.dpbin (including Batch #1!)
+                # Tracked in-memory only so coordinator restarts never deadlock waiting on dropped _async_audit_q.
+                if self.untrusted_probation_max_steps > 0 and self._is_worker_probationary_unlocked(wrec):
+                    incoming_steps = sum(int(steps_ing[i]) for i in range(accepted_n))
+                    cur_w_steps = int(self._worker_probation_steps.get(wkey, 0))
+                    cur_ip_steps = self._get_ip_probation_steps_unlocked(lease_ip_chk, now2)
+                    if (
+                        cur_w_steps + incoming_steps > self.untrusted_probation_max_steps
+                        or (
+                            lease_ip_chk
+                            and not self._is_loopback_ip(lease_ip_chk)
+                            and cur_ip_steps + incoming_steps > self.untrusted_probation_max_steps
+                        )
+                    ):
+                        raise ServerBusyError(
+                            "Untrusted worker/IP reached probationary unverified-step limit; waiting for async audit"
+                        )
 
             res = self.store.ingest_preverified_batch(
                 raw_to_ingest,
@@ -5357,18 +5589,30 @@ class CoordinatorState:
             info["last_batch_accepted"] = accepted_n
             info["dps_accepted"] = new_dps_accepted
             info["dps_submitted_raw"] = new_raw_submitted
-            info["steps_reported"] = int(info["steps_reported"]) + steps_delta
+            info["steps_reported"] = int(info["steps_reported"]) + eff_steps_delta
             info["expires_at"] = now2 + self.lease_ttl_sec
             info["updated_at"] = now2
 
             self.total_batches_accepted += 1
-            self.total_steps_reported += steps_delta
+            self.total_steps_reported += eff_steps_delta
             if sync_audits_done > 0:
                 self.total_audits_passed += sync_audits_done
-                if wrec is not None:
-                    wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sync_audits_done
+                if wrec is not None and sync_prob_audits_done > 0:
+                    was_prob_s = self._is_worker_probationary_unlocked(wrec)
+                    wrec["audits_passed"] = int(wrec.get("audits_passed", 0)) + sync_prob_audits_done
+                    if was_prob_s and not self._is_worker_probationary_unlocked(wrec):
+                        self._worker_probation_steps.pop(wkey, None)
+                        if lease_ip_chk and not self._is_loopback_ip(lease_ip_chk):
+                            self._ip_probation_steps.pop(lease_ip_chk, None)
             lease_team = info.get("team")
             accepted_steps = int(res.get("accepted_steps", 0))
+            if (
+                not trusted
+                and accepted_steps > 0
+                and self._is_worker_probationary_unlocked(wrec)
+            ):
+                self._worker_probation_steps[wkey] = int(self._worker_probation_steps.get(wkey, 0)) + accepted_steps
+                self._add_ip_probation_steps_unlocked(lease_ip_chk, accepted_steps, now2)
             if accepted_n > 0:
                 bid_now = self._record_rolling_dp_unlocked(now2, wkey, accepted_n, steps=accepted_steps)
                 self._dp_rec_spans.append((base_rec_id, base_rec_id + accepted_n, wkey, lease_id, lease_team, bid_now))
@@ -5439,8 +5683,9 @@ class CoordinatorState:
                 "st": accepted_steps,
                 "rid": base_rec_id,
                 "cur": int(info["confirmed_cursor"]),
-                "sd": steps_delta,
+                "sd": eff_steps_delta,
                 "sa": sync_audits_done,
+                "spa": sync_prob_audits_done,
                 "t": now2,
                 "exp": float(info["expires_at"]),
             })
@@ -5733,19 +5978,71 @@ class CoordinatorState:
             w = self.store.w
             dp_weight = 1 << w
             _, total_verified_dps, est_steps = self.store.stats_snapshot()
+
+            parked_snap = self.remote_locker._parked_lease_ids if self.remote_locker is not None else {}
+            active_leases = 0
+            parked_checkpoints = self.remote_locker._parked_slot_count if self.remote_locker is not None else 0
+            active_wkeys: set[str] = set()
+            active_lease_teams: dict[str, set[str]] = {}
+            for lid_doc, l_doc in self.leases.items():
+                if l_doc.get("status") != "active":
+                    continue
+                if lid_doc in parked_snap:
+                    continue
+                upd_l = float(l_doc.get("updated_at") or 0.0)
+                if (now - upd_l) > ROLLING_RATE_WINDOW_SEC:
+                    continue
+                active_leases += 1
+                wk = l_doc.get("worker_key")
+                if isinstance(wk, str):
+                    active_wkeys.add(wk)
+                    lt = l_doc.get("team")
+                    if isinstance(lt, str) and lt:
+                        active_lease_teams.setdefault(wk, set()).add(lt)
+
+            probation_wkeys: set[str] = set()
+            probation_all_dps = 0
+            probation_all_steps = 0
+            probation_team_dps: dict[str, int] = {}
+            probation_team_steps: dict[str, int] = {}
+            for wk_p, wv_p in self.workers.items():
+                if wv_p.get("banned", False):
+                    continue
+                if self._is_worker_probationary_unlocked(wv_p):
+                    probation_wkeys.add(wk_p)
+                    pd_n = int(wv_p.get("dps_accepted", 0))
+                    ps_n = self._safe_nonneg_int(wv_p.get("dp_steps_accepted"), pd_n * dp_weight)
+                    probation_all_dps += pd_n
+                    probation_all_steps += ps_n
+                    tdps_p = wv_p.get("team_dps") if isinstance(wv_p.get("team_dps"), dict) else {}
+                    tsteps_p = wv_p.get("team_dp_steps") if isinstance(wv_p.get("team_dp_steps"), dict) else {}
+                    for t_name, t_cnt in tdps_p.items():
+                        tc = int(t_cnt)
+                        if tc > 0:
+                            probation_team_dps[t_name] = probation_team_dps.get(t_name, 0) + tc
+                            probation_team_steps[t_name] = probation_team_steps.get(t_name, 0) + self._safe_nonneg_int(
+                                tsteps_p.get(t_name), tc * dp_weight
+                            )
+
+            # Exclude unverified probationary untrusted workers from global headline KPIs!
+            total_verified_dps = max(0, total_verified_dps - probation_all_dps)
+            est_steps = max(0, est_steps - probation_all_steps)
             expected_pct = (100.0 * float(est_steps)) / EXPECTED_NEG_MAP_STEPS
             median_pct = (100.0 * float(est_steps)) / MEDIAN_NEG_MAP_STEPS
             # Exact negation-map birthday CDF over verified archived dp.steps: P(collision <= S) = 1 - exp(-S^2 / n)
             ratio_sq = (float(est_steps) ** 2) / float(ECCP131_N)
             coll_prob = 1.0 if ratio_sq >= 700.0 else max(0.0, min(1.0, -math.expm1(-ratio_sq)))
 
-            recent_dps = sum(
-                int(slot["t"]) + int(slot.get("uo", 0)) + sum(int(v) for v in slot["u"].values())
-                for slot in self._recent_dp_buckets.values()
-            )
-            recent_verified_steps = sum(
-                int(slot.get("st", 0)) for slot in self._recent_dp_buckets.values()
-            )
+            recent_dps = 0
+            recent_verified_steps = 0
+            for slot in self._recent_dp_buckets.values():
+                u_map_s = slot.get("u") or {}
+                us_map_s = slot.get("us") or {}
+                prob_cnt_s = sum(int(v) for kw, v in u_map_s.items() if kw in probation_wkeys)
+                prob_st_s = sum(int(v) for kw, v in us_map_s.items() if kw in probation_wkeys)
+                slot_dps = int(slot["t"]) + int(slot.get("uo", 0)) + sum(int(v) for v in u_map_s.values())
+                recent_dps += max(0, slot_dps - prob_cnt_s)
+                recent_verified_steps += max(0, int(slot.get("st", 0)) - prob_st_s)
             elapsed_win = max(60.0, min(ROLLING_RATE_WINDOW_SEC, max(0.0, now - self.started_at)))
             rolling_raw_sps = (float(recent_dps) * float(dp_weight)) / elapsed_win
             rolling_verified_sps = float(recent_verified_steps) / elapsed_win
@@ -5754,57 +6051,17 @@ class CoordinatorState:
             retention_pct = round(100.0 * float(est_steps) / float(total_verified_dps * dp_weight), 2) if total_verified_dps > 0 else 0.0
             rolling_retention_pct = round(100.0 * rolling_verified_sps / rolling_raw_sps, 2) if rolling_raw_sps > 0 else 0.0
 
-            active_leases = 0
-            active_wkeys: set[str] = set()
-            active_lease_teams: dict[str, set[str]] = {}
-            for l_doc in self.leases.values():
-                if l_doc.get("status") == "active":
-                    active_leases += 1
-                    wk = l_doc.get("worker_key")
-                    if isinstance(wk, str):
-                        active_wkeys.add(wk)
-                        lt = l_doc.get("team")
-                        if isinstance(lt, str) and lt:
-                            active_lease_teams.setdefault(wk, set()).add(lt)
-
             denom_steps = max(1, est_steps)
             grouped_workers: dict[tuple[bool, str], dict] = {}
             team_members: dict[str, set[tuple[bool, str]]] = {}
             team_active_members: dict[str, set[tuple[bool, str]]] = {}
-            probation_team_dps: dict[str, int] = {}
-            probation_team_steps: dict[str, int] = {}
             active_workers_cnt = 0
             for wk, wv in self.workers.items():
-                if wv.get("banned", False):
+                if wv.get("banned", False) or wk in probation_wkeys:
                     continue
                 is_trusted = bool(wv.get("trusted", False))
                 dps_n = int(wv.get("dps_accepted", 0))
                 tdps = wv.get("team_dps") if isinstance(wv.get("team_dps"), dict) else {}
-                tsteps_w = wv.get("team_dp_steps") if isinstance(wv.get("team_dp_steps"), dict) else {}
-                first_seen_raw = wv.get("first_seen")
-                in_probation_window = (
-                    self.probation_after_unix is None
-                    or (
-                        isinstance(first_seen_raw, (int, float))
-                        and not isinstance(first_seen_raw, bool)
-                        and math.isfinite(first_seen_raw)
-                        and first_seen_raw >= self.probation_after_unix
-                    )
-                )
-                if (
-                    not is_trusted
-                    and self.untrusted_probation_audits > 0
-                    and in_probation_window
-                    and int(wv.get("audits_passed", 0)) < self.untrusted_probation_audits
-                ):
-                    for t_name, t_cnt in tdps.items():
-                        tc = int(t_cnt)
-                        if tc > 0:
-                            probation_team_dps[t_name] = probation_team_dps.get(t_name, 0) + tc
-                            probation_team_steps[t_name] = probation_team_steps.get(t_name, 0) + self._safe_nonneg_int(
-                                tsteps_w.get(t_name), tc * dp_weight
-                            )
-                    continue
                 row_steps = self._safe_nonneg_int(wv.get("dp_steps_accepted"), dps_n * dp_weight)
                 last_seen = float(wv.get("last_seen", 0.0))
                 is_act = (wk in active_wkeys) or ((now - last_seen) <= ROLLING_RATE_WINDOW_SEC and dps_n > 0)
@@ -5916,6 +6173,7 @@ class CoordinatorState:
                 "rolling_retention_pct": rolling_retention_pct,
                 "rolling_window_sec": elapsed_win,
                 "active_leases": active_leases,
+                "parked_checkpoints": parked_checkpoints,
                 "active_workers": active_workers_cnt,
                 "total_contributors": len(eligible_workers),
                 "active_teams": active_teams_cnt,
