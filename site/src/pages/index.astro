@@ -197,6 +197,7 @@ const homeLd = {
         <button id="join-docker" class="tab-btn" type="button" aria-pressed="false">Docker</button>
         <button id="join-vast" class="tab-btn" type="button" aria-pressed="false">Vast.ai</button>
         <button id="join-runpod" class="tab-btn" type="button" aria-pressed="false">RunPod</button>
+        <button id="join-salad" class="tab-btn" type="button" aria-pressed="false">SaladCloud</button>
         <button id="join-source" class="tab-btn" type="button" aria-pressed="false">From Source</button>
       </div>
     </div>
@@ -268,7 +269,7 @@ const homeLd = {
       const POLL_INTERVAL_MS = 10000;
       const POLL_TIMEOUT_MS = 8000;
       const RELEASE_BASE = "https://github.com/gevermann/ECCp-131-solver/releases/latest/download";
-      const JOIN_TABS = ["windows", "macos", "linux", "docker", "vast", "runpod", "source"];
+      const JOIN_TABS = ["windows", "macos", "linux", "docker", "vast", "runpod", "salad", "source"];
 
       const state = {
         lbTab: "teams",
@@ -737,7 +738,16 @@ const homeLd = {
           dk.textContent = k;
           const dv = document.createElement("div");
           dv.className = "setup-v";
-          dv.textContent = v;
+          if (v && typeof v === "object" && typeof v.href === "string") {
+            const a = document.createElement("a");
+            a.href = v.href;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = v.label || v.href;
+            dv.appendChild(a);
+          } else {
+            dv.textContent = v;
+          }
           gridEl.appendChild(dk);
           gridEl.appendChild(dv);
         });
@@ -771,13 +781,14 @@ const homeLd = {
             `cd $HOME\n` +
             `curl.exe -fsSL -o eccp131-worker.zip ${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip\n` +
             `if ($LASTEXITCODE -eq 0) { Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .; .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs} }`;
-          renderJoinSteps("Windows Pre-Built Binary (PowerShell — zero Python, CUDA, or Vulkan SDK needed)", [
-            ["Direct Download", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
+          renderJoinSteps("Windows — Microsoft Store App (Recommended) or Pre-Built PowerShell Binary", [
+            ["Microsoft Store", { href: "https://apps.microsoft.com/detail/9MVJFZFTZF99", label: "Install ECCp-131 Solver (1-click, signed MSIX, no SmartScreen)" }],
+            ["Direct CLI ZIP", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
             ["Requirements", "Windows 10/11 64-bit · NVIDIA (GTX 10/16, RTX 20–50, Driver 572.61+) OR AMD Radeon (RX Vega / RX 5000–9000, Adrenalin) OR Intel Arc"],
             ["Verify / Benchmark", "cd $HOME; .\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
             ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; re-run to resume automatically"]
           ]);
-          note = "Paste into Windows PowerShell (5.1 or 7+). Auto-detects NVIDIA CUDA (sm_61..sm_120) or AMD / Intel Vulkan 1.1 Compute with zero Python or SDK installs. Built directly from public GitHub Actions; if Windows SmartScreen prompts on an unsigned binary, click More info → Run anyway or build from source.";
+          note = "Easiest option: install the signed desktop app from the Microsoft Store (no PowerShell, Python, SDK, or SmartScreen warning). Prefer CLI? Paste the PowerShell command above to auto-detect NVIDIA CUDA (sm_61..sm_120) or AMD / Intel Vulkan 1.1 Compute.";
         } else if (state.joinTab === "macos") {
           cmd =
             `curl -fsSL ${RELEASE_BASE}/eccp131-worker-macos-arm64.tar.gz | tar -xz && \\\n` +
@@ -837,6 +848,53 @@ const homeLd = {
             ["Recommended GPUs", "RTX 5090 / 5080 / 5070 Ti / 4090 · CUDA >= 12.8 (10 GB disk)"]
           ]);
           note = "Paste the args above into Container Start Command / Args. Auto-selects B=12 on Blackwell, B=16 on Ada; check Pod Logs to verify live throughput.";
+        } else if (state.joinTab === "salad") {
+          const saladArgs = `--coordinator=${qCoord}${teamFlag}${insecureFlag} --gpus=all`;
+          const saladCmdArr = [
+            "python3",
+            "-O",
+            "-u",
+            "/app/eccp131_cluster.py",
+            "worker",
+            "--work-dir",
+            "/work",
+            `--coordinator=${coord}`,
+            ...(team ? [`--team=${team}`] : []),
+            ...(insecureFlag ? ["--allow-insecure-http"] : []),
+            "--gpus=all"
+          ];
+          const saladPayload = {
+            name: "eccp131-5080-batch",
+            autostart_policy: true,
+            restart_policy: "always",
+            replicas: 1,
+            container: {
+              image: "ghcr.io/gevermann/eccp131-worker:latest",
+              priority: "batch",
+              command: saladCmdArr,
+              resources: {
+                cpu: 1,
+                memory: 2048,
+                storage_amount: 1073741824,
+                gpu_classes: ["8065b30b-4a27-434c-8610-222e8df8fad7"]
+              }
+            }
+          };
+          const saladJson = JSON.stringify(saladPayload, null, 2).replace(/'/g, "'\\''");
+          cmd =
+            `# Deploy 1x RTX 5080 at Batch priority (set SALAD_API_KEY and replace <ORG>):\n` +
+            `curl -fsS -X POST "https://api.salad.com/api/public/organizations/<ORG>/projects/default/containers" \\\n` +
+            `  -H "Salad-Api-Key: $SALAD_API_KEY" \\\n` +
+            `  -H "Content-Type: application/json" \\\n` +
+            `  -d '${saladJson}'`;
+          renderJoinSteps("Or SaladCloud Web UI (portal.salad.com → Container Groups → Deploy)", [
+            ["Image", "ghcr.io/gevermann/eccp131-worker:latest"],
+            ["Priority", "Batch (cheapest — RTX 5080 / 5070 Ti Laptop / 5060 Laptop / 5070)"],
+            ["Resources", "1 vCPU · 2 GB RAM · 1 GB Storage"],
+            ["Args (no --worker-id)", saladArgs],
+            ["Recommended Replicas", "1+ (each container auto-uses its own unique hostname ID)"]
+          ]);
+          note = "Set priority inside container.priority (the API ignores a top-level priority field). Omit --worker-id so scaling replicas > 1 and reallocations never collide; optionally append --min-raw-bps=10.0 for RTX 5080 fleets (GPU UUID above is RTX 5080 16 GB).";
         } else {
           cmd =
             `git clone https://github.com/gevermann/ECCp-131-solver.git && cd ECCp-131-solver && make && \\\n` +
