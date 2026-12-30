@@ -525,14 +525,14 @@ header.dash-header{flex-wrap:wrap;justify-content:space-between;align-items:flex
             `cd $HOME\n` +
             `curl.exe -fsSL -o eccp131-worker.zip ${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip\n` +
             `if ($LASTEXITCODE -eq 0) { Expand-Archive -Force -ErrorAction Stop eccp131-worker.zip .; .\\eccp131-worker\\eccp131-worker.exe ${psWorkerArgs} }`;
-          renderJoinSteps("Windows — Microsoft Store App (Recommended) or Pre-Built PowerShell Binary", [
-            ["Microsoft Store", { href: "https://apps.microsoft.com/detail/9MVJFZFTZF99", label: "Install ECCp-131 Solver (1-click, signed MSIX, no SmartScreen)" }],
+          renderJoinSteps("Windows — Microsoft Store App (v0.2.9 Pending Review) or Pre-Built PowerShell Binary", [
+            ["Microsoft Store", { href: "https://apps.microsoft.com/detail/9MVJFZFTZF99", label: "ECCp-131 Solver (v0.2.8 live — update v0.2.9 pending Store review; use CLI below meanwhile)" }],
             ["Direct CLI ZIP", `${RELEASE_BASE}/eccp131-worker-windows-x86_64.zip`],
             ["Requirements", "Windows 10/11 64-bit · NVIDIA (GTX 10/16, RTX 20–50, Driver 572.61+) OR AMD Radeon (RX Vega / RX 5000–9000, Adrenalin) OR Intel Arc"],
             ["Verify / Benchmark", "cd $HOME; .\\eccp131-worker\\eccp131-worker.exe --bench   (SHA256SUMS.txt on GitHub Releases)"],
             ["Stop / Resume", "Press Ctrl+C to checkpoint cleanly; re-run to resume automatically"]
           ]);
-          note = "Easiest option: install the signed desktop app from the Microsoft Store (no PowerShell, Python, SDK, or SmartScreen warning). Prefer CLI? Paste the PowerShell command above to auto-detect NVIDIA CUDA (sm_61..sm_120) or AMD / Intel Vulkan 1.1 Compute.";
+          note = "Note: Microsoft Store v0.2.8 is incompatible with the live coordinator's upgraded checkpoint format — v0.2.9 is submitted/pending review. Meanwhile, paste the PowerShell command above for the latest pre-built binary (auto-detects NVIDIA CUDA sm_61..sm_120 or AMD / Intel Vulkan 1.1 Compute).";
         } else if (state.joinTab === "macos") {
           cmd =
             `curl -fsSL ${RELEASE_BASE}/eccp131-worker-macos-arm64.tar.gz | tar -xz && \\\n` +

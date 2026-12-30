@@ -150,7 +150,7 @@ python3 -u eccp131_cluster.py leaderboard --coordinator https://coord.example.co
 
 ## Requirements & Scope
 
-- **Windows Desktop App (Microsoft Store):** One-click signed MSIX install for Windows 10/11 64-bit — [ECCp-131 Solver on Microsoft Store](https://apps.microsoft.com/detail/9MVJFZFTZF99) (zero Python, SDK, PowerShell, or SmartScreen prompts).
+- **Windows Desktop App (Microsoft Store):** One-click signed MSIX install for Windows 10/11 64-bit — [ECCp-131 Solver on Microsoft Store](https://apps.microsoft.com/detail/9MVJFZFTZF99) *(update `v0.2.9` pending Store review for live coordinator compatibility; use the CLI ZIP below meanwhile)*.
 - **Pre-Built Standalone Binaries (GitHub Releases):** Zero Python, compiler, CUDA Toolkit, or Vulkan SDK required — download `eccp131-worker-windows-x86_64.zip` (Windows 10/11 + NVIDIA GTX 10/16, RTX 20–50 Driver 572.61+ OR AMD Radeon RX Vega / RX 5000–9000 Adrenalin OR Intel Arc), `eccp131-worker-macos-arm64.tar.gz` (Apple Silicon M1–M6 + macOS 13+), or `eccp131-worker-linux-x86_64.tar.gz` (Linux glibc 2.35+ + NVIDIA Driver R570+ OR AMD/Intel Vulkan 1.1), verify against `SHA256SUMS.txt`, and run directly.
 - **Building from source:**
   - **Python:** Python `3.9+` (standard library only; zero third-party packages).
